@@ -81,6 +81,16 @@ class SchedulerConnectionManager:
             kv_affinity_overlap_credit=(coordinator_config.scheduler_config.kv_affinity_overlap_credit),
             kv_affinity_prefill_load_scale=(coordinator_config.scheduler_config.kv_affinity_prefill_load_scale),
             kv_affinity_load_gate_topn=(coordinator_config.scheduler_config.kv_affinity_load_gate_topn),
+            kv_affinity_threshold=(coordinator_config.scheduler_config.kv_affinity_threshold),
+            kv_affinity_exploration_probability=(
+                coordinator_config.scheduler_config.kv_affinity_exploration_probability
+            ),
+            kv_affinity_max_ttft_penalty_ms=(
+                coordinator_config.scheduler_config.kv_affinity_max_ttft_penalty_ms
+            ),
+            kv_affinity_peak_prefill_throughput=(
+                coordinator_config.scheduler_config.kv_affinity_peak_prefill_throughput
+            ),
             tls_config=coordinator_config.infer_tls_config,
             on_instance_refreshed=on_instance_refreshed,
         )

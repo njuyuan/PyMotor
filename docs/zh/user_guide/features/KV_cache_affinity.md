@@ -210,6 +210,7 @@ PD 混部部署详细说明请参考 [PD 混部服务部署](../deployment/k8s/p
 | 配置项 | 取值类型 | 取值范围 | 配置说明 |
 | --- | --- | --- | --- |
 | **scheduler_type** | string | `kv_cache_affinity` | 设置为 `kv_cache_affinity` 表示采用 KV Cache 亲和性调度算法。 |
+| **kv_affinity_mode** | string | `unified` / `load_gated` / `token_aware` | 亲和子策略。`token_aware` 为粘滞到饱和的 token-aware 路由：优先走前缀命中率达到阈值的 endpoint，仅当其估计 TTFT 超过冷 endpoint 超过 `kv_affinity_max_ttft_penalty_ms` 时放开全部候选，再按前瞻 token 负载择优。 |
 
 **`motor_engine_prefill_config.engine_config.kv-events-config`（P 实例 KV 事件配置）**
 

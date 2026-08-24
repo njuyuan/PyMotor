@@ -8,7 +8,7 @@ from motor.coordinator.api_client.conductor_api_client import (
     ConductorApiClient,
     conductor_instance_id,
 )
-from motor.config.coordinator import KV_AFFINITY_MODE_LOAD_GATED
+from motor.config.coordinator import KV_AFFINITY_MODE_LOAD_GATED, KV_AFFINITY_MODE_TOKEN_AWARE
 from motor.coordinator.scheduler.runtime.scheduler_client import (
     AsyncSchedulerClient,
     SchedulerClientConfig,
@@ -228,6 +228,54 @@ async def test_select_and_allocate_role_u_load_gated_uses_affinity_top_k() -> No
 
     mock_select.assert_awaited_once()
     assert mock_select.await_args.kwargs["top_k"] == 3
+
+
+async def test_select_and_allocate_role_u_token_aware_forwards_top1() -> None:
+    """token_aware forwards the filtered set with prefill_cost, so the worker only needs top-1."""
+    client = _build_kv_client()
+    client._kv_affinity_mode = KV_AFFINITY_MODE_TOKEN_AWARE
+    req_info = Mock()
+    req_info.req_id = "req-1"
+    req_info.req_data = {}
+    req_info.req_len = 0
+
+    with patch.object(
+        client,
+        "_select_endpoint_candidates_with_policy",
+        return_value=([], "kv_cache_affinity"),
+    ) as mock_select:
+        await client.select_and_allocate(PDRole.ROLE_U, req_info)
+
+    mock_select.assert_awaited_once()
+    assert mock_select.await_args.kwargs["top_k"] == 1
+
+
+def test_kv_cache_affinity_passes_token_aware_knobs() -> None:
+    """Worker selection forwards the token_aware knobs to the affinity policy."""
+    client = _build_kv_client()
+    client._kv_affinity_mode = KV_AFFINITY_MODE_TOKEN_AWARE
+    client._kv_affinity_threshold = 0.6
+    client._kv_affinity_exploration_probability = 0.01
+    client._kv_affinity_max_ttft_penalty_ms = 5000.0
+    client._kv_affinity_peak_prefill_throughput = 20480.0
+    instance = Mock()
+    req_info = Mock()
+
+    with patch(
+        "motor.coordinator.scheduler.runtime.scheduler_client."
+        "KvCacheAffinityPolicy.select_endpoint_candidates_from_list",
+        return_value=[(instance, Mock(), 0.0)],
+    ) as mock_kva:
+        client._select_endpoint_candidates_from_list_with_policy(
+            [instance], PDRole.ROLE_P, req_info, top_k=1
+        )
+
+    kwargs = mock_kva.call_args.kwargs
+    assert kwargs["mode"] == KV_AFFINITY_MODE_TOKEN_AWARE
+    assert kwargs["affinity_threshold"] == 0.6
+    assert kwargs["exploration_probability"] == 0.01
+    assert kwargs["max_ttft_penalty_ms"] == 5000.0
+    assert kwargs["peak_prefill_throughput"] == 20480.0
 
 
 def test_kv_cache_affinity_skips_kva_for_non_kva_roles() -> None:

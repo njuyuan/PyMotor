@@ -252,11 +252,15 @@
 |--------|------|------------------|
 | scheduler_type | string | 调度类型。<ul><li>load_balance：负载均衡；</li><li>round_robin：轮询；</li><li>kv_cache_affinity：KV Cache 亲和调度。</li></ul>默认：load_balance |
 | endpoint_instance_score_weight | float | endpoint 优先负载均衡时实例平均负载权重。默认：`0.05` |
-| kv_affinity_mode | string | `scheduler_type=kv_cache_affinity` 时的子策略：`unified`（默认）或 `load_gated` |
+| kv_affinity_mode | string | `scheduler_type=kv_cache_affinity` 时的子策略：`unified`（默认）、`load_gated` 或 `token_aware` |
 | kv_affinity_load_weight | float | unified 模式下 endpoint 实时负载权重。默认：`1.0` |
 | kv_affinity_overlap_credit | float | 缓存前缀对 prefill 成本的折扣系数。默认：`1.0` |
 | kv_affinity_prefill_load_scale | float | unified 模式下（经亲和折扣后的）prefill 成本权重。默认：`1.0` |
 | kv_affinity_load_gate_topn | int | load_gated 模式下先保留负载最低的 N 个 endpoint 再做亲和择优；`0` 时回退为 `2`。默认：`0` |
+| kv_affinity_threshold | float | token_aware 模式下前缀命中率粘滞阈值（matched_tokens / prompt_tokens）。默认：`0.80` |
+| kv_affinity_exploration_probability | float | token_aware 模式下跳过粘滞过滤的概率。默认：`0` |
+| kv_affinity_max_ttft_penalty_ms | float | token_aware 模式下允许的粘滞 TTFT 惩罚（毫秒）；超过则放开全部 endpoint。`0` 表示始终粘滞。默认：`18000` |
+| kv_affinity_peak_prefill_throughput | float | token_aware 模式下标定的峰值 prefill 吞吐（token/s），用于估计 TTFT。按 (模型, 加速器, 引擎) 标定，不可跨部署直接套用。默认：`15928` |
 
 **prefill_kv_event_config 自动推导**（加载 `user_config.json` 时由 Coordinator 合并，一般无需手写）：
 

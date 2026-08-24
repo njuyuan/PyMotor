@@ -157,6 +157,9 @@ Coordinator 的 `motor_coordinator_config.scheduler_config` 中通过 `kv_conduc
 | 字段 | 层级 | 说明 |
 |------|------|------|
 | `scheduler_type` | `scheduler_config` | 设为 `"kv_cache_affinity"` 启用亲和性调度 |
+| `kv_affinity_mode` | `scheduler_config` | 子策略：`unified`（默认，亲和与负载加权）、`load_gated`（先截最少负载再比前缀）、`token_aware`（粘滞到饱和） |
+
+`token_aware` 对应 llm-d 的 sticky-until-saturated token-aware 路由：先保留前缀命中率不低于 `kv_affinity_threshold` 的 endpoint；若粘滞集合的估计 TTFT（`in_flight_tokens / kv_affinity_peak_prefill_throughput * 1000`）比最冷 endpoint 高出超过 `kv_affinity_max_ttft_penalty_ms`，则放开全部候选。在剩余集合上按前瞻 token 负载 `in_flight + prompt_tokens * (1 - hit_rate)` 择优。`kv_affinity_peak_prefill_throughput` 需按 (模型, 加速器, 引擎) 标定。
 | `kv_conductor_config` | `scheduler_config` | kv-conductor 连接、注册、查询、重注册配置（Coordinator → kv-conductor） |
 | `kv_conductor_config.store_backend` | 子配置 | 池化后端类型：`"Mooncake"` / `"Memcache"` / `"YuanRong"` |
 | `kv_conductor_config.block_size` | 子配置 | 事件广播 hash 粒度（token 数）。标准模型等于引擎 `--block-size`（默认 128）；DeepSeek V4 等混合模型需设为引擎各 KV group block_size 的 GCD（如 4）。见下方说明 |
