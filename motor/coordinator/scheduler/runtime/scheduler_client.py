@@ -46,6 +46,12 @@ from motor.coordinator.scheduler.runtime.zmq_protocol import (
 )
 from motor.common.logger import get_logger
 from motor.config.coordinator import (
+    KV_AFFINITY_DEFAULT_EXPLORATION_PROBABILITY,
+    KV_AFFINITY_DEFAULT_MAX_TTFT_PENALTY_MS,
+    KV_AFFINITY_DEFAULT_PEAK_PREFILL_THROUGHPUT,
+    KV_AFFINITY_DEFAULT_THRESHOLD,
+    KV_AFFINITY_MODE_LOAD_GATED,
+    KV_AFFINITY_MODE_TOKEN_AWARE,
     KV_AFFINITY_MODE_UNIFIED,
     KV_AFFINITY_MODES,
 )
@@ -616,7 +622,8 @@ class SchedulerClientConfig:
     client_index: int = 0
     client_count: int = 1
     endpoint_instance_score_weight: float = 0.05
-    # kv_cache_affinity tunables (see SchedulerConfig). mode = "unified" | "load_gated".
+    # kv_cache_affinity tunables (see SchedulerConfig).
+    # mode = "unified" | "load_gated" | "token_aware".
     kv_affinity_mode: str = KV_AFFINITY_MODE_UNIFIED
     kv_affinity_load_weight: float = 1.0
     kv_affinity_overlap_credit: float = 1.0
@@ -624,6 +631,10 @@ class SchedulerClientConfig:
     # Load-gated affinity: keep only the N least-loaded endpoints, then pick the best prefix
     # match among them. 0 disables it (uses the unified-score / legacy path instead).
     kv_affinity_load_gate_topn: int = 0
+    kv_affinity_threshold: float = KV_AFFINITY_DEFAULT_THRESHOLD
+    kv_affinity_exploration_probability: float = KV_AFFINITY_DEFAULT_EXPLORATION_PROBABILITY
+    kv_affinity_max_ttft_penalty_ms: float = KV_AFFINITY_DEFAULT_MAX_TTFT_PENALTY_MS
+    kv_affinity_peak_prefill_throughput: float = KV_AFFINITY_DEFAULT_PEAK_PREFILL_THROUGHPUT
     tls_config: Any | None = None
     on_instance_refreshed: OnInstanceRefreshedCallback | None = None
 
@@ -661,6 +672,12 @@ class AsyncSchedulerClient:
         self._kv_affinity_overlap_credit = max(0.0, config.kv_affinity_overlap_credit)
         self._kv_affinity_prefill_load_scale = max(0.0, config.kv_affinity_prefill_load_scale)
         self._kv_affinity_load_gate_topn = max(0, int(config.kv_affinity_load_gate_topn))
+        self._kv_affinity_threshold = min(1.0, max(0.0, config.kv_affinity_threshold))
+        self._kv_affinity_exploration_probability = min(
+            1.0, max(0.0, config.kv_affinity_exploration_probability)
+        )
+        self._kv_affinity_max_ttft_penalty_ms = max(0.0, config.kv_affinity_max_ttft_penalty_ms)
+        self._kv_affinity_peak_prefill_throughput = max(0.0, config.kv_affinity_peak_prefill_throughput)
 
         self._serializer = ZMQMessageSerializer()
         self._transport = _SchedulerTransport(config.scheduler_address, config.timeout, self._serializer)
@@ -866,15 +883,15 @@ class AsyncSchedulerClient:
             candidate_policy = self._scheduler_type or CANDIDATE_POLICY_ROUND_ROBIN
             candidate_endpoints = [{"instance_id": instance.id, "endpoint_id": endpoint.id}]
         else:
-            # Unified affinity forwards EVERY endpoint (with prefill_cost) for the scheduler's global
-            # re-rank, so the worker only needs its own top-1 locally. Only load_gated still proposes
-            # a fixed ranked alternate set the scheduler picks among, so it keeps the topK.
+            # Unified and token_aware forward scored endpoints (with prefill_cost) for the
+            # scheduler's global re-rank, so the worker only needs its own top-1 locally.
+            # load_gated still proposes a fixed ranked alternate set the scheduler picks among.
             request_top_k = (
                 _AFFINITY_CANDIDATE_TOPK
                 if (
                     role in _KVA_SELECT_ROLES
                     and (self._scheduler_type or "") == "kv_cache_affinity"
-                    and self._kv_affinity_mode != KV_AFFINITY_MODE_UNIFIED
+                    and self._kv_affinity_mode == KV_AFFINITY_MODE_LOAD_GATED
                 )
                 else 1
             )
@@ -940,10 +957,15 @@ class AsyncSchedulerClient:
             "candidate_policy": candidate_policy,
         }
         if global_affinity:
-            # Scalars the scheduler needs to recompute the unified score against its fresh load:
+            # Scalars the scheduler needs to recompute the score against its fresh load:
             # combined = prefill_load_scale * prefill_cost + load_weight * fresh_load.
-            req_data["prefill_load_scale"] = self._kv_affinity_prefill_load_scale
-            req_data["load_weight"] = self._kv_affinity_load_weight
+            # token_aware always uses 1.0/1.0 (lookahead = uncached + in-flight).
+            if self._kv_affinity_mode == KV_AFFINITY_MODE_TOKEN_AWARE:
+                req_data["prefill_load_scale"] = 1.0
+                req_data["load_weight"] = 1.0
+            else:
+                req_data["prefill_load_scale"] = self._kv_affinity_prefill_load_scale
+                req_data["load_weight"] = self._kv_affinity_load_weight
         request = SchedulerRequest(
             request_type=SchedulerRequestType.ALLOCATE_ONLY,
             request_id=request_id,
@@ -1497,6 +1519,10 @@ class AsyncSchedulerClient:
                     prefill_load_scale=self._kv_affinity_prefill_load_scale,
                     load_weight=self._kv_affinity_load_weight,
                     load_gate_topn=self._kv_affinity_load_gate_topn,
+                    affinity_threshold=self._kv_affinity_threshold,
+                    exploration_probability=self._kv_affinity_exploration_probability,
+                    max_ttft_penalty_ms=self._kv_affinity_max_ttft_penalty_ms,
+                    peak_prefill_throughput=self._kv_affinity_peak_prefill_throughput,
                     top_k=max(1, top_k),
                 )
                 if ranked:

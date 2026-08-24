@@ -8,6 +8,7 @@
 
 import json
 import os
+import random
 import threading
 from pathlib import Path
 
@@ -17,7 +18,12 @@ from motor.coordinator.domain import InstanceProvider
 from motor.coordinator.scheduler.policy.base import BaseSchedulingPolicy, WorkloadLedgerMixin
 from motor.config.coordinator import (
     CoordinatorConfig,
+    KV_AFFINITY_DEFAULT_EXPLORATION_PROBABILITY,
+    KV_AFFINITY_DEFAULT_MAX_TTFT_PENALTY_MS,
+    KV_AFFINITY_DEFAULT_PEAK_PREFILL_THROUGHPUT,
+    KV_AFFINITY_DEFAULT_THRESHOLD,
     KV_AFFINITY_MODE_LOAD_GATED,
+    KV_AFFINITY_MODE_TOKEN_AWARE,
     KV_AFFINITY_MODE_UNIFIED,
 )
 from motor.common.logger import get_logger
@@ -62,6 +68,10 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
         prefill_load_scale: float = 1.0,
         load_weight: float = 1.0,
         load_gate_topn: int = 0,
+        affinity_threshold: float = KV_AFFINITY_DEFAULT_THRESHOLD,
+        exploration_probability: float = KV_AFFINITY_DEFAULT_EXPLORATION_PROBABILITY,
+        max_ttft_penalty_ms: float = KV_AFFINITY_DEFAULT_MAX_TTFT_PENALTY_MS,
+        peak_prefill_throughput: float = KV_AFFINITY_DEFAULT_PEAK_PREFILL_THROUGHPUT,
         top_k: int = 1,
     ) -> list[tuple[Instance, Endpoint, float]] | None:
         """
@@ -73,7 +83,7 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
         workload ledger -- so spreading a burst across the top candidates is the scheduler's job,
         not a client-local in-flight overlay.
 
-        Two modes, chosen explicitly by ``mode``:
+        Three modes, chosen explicitly by ``mode``:
 
         * ``"unified"`` (default): a single score that fuses affinity and live load.
           Every reported endpoint is scored by
@@ -84,6 +94,14 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
           ``load_gate_topn`` least-loaded endpoints survive (defaulting to 2 when unset), and among
           those the longest cached prefixes rank first. A *hard* load bound -- affinity can never
           pull the request onto an endpoint outside the least-loaded set.
+        * ``"token_aware"``: sticky-until-saturated token-aware routing. Endpoints whose prefix
+          hit-rate (matched_tokens / prompt_tokens) is at least ``affinity_threshold`` form the
+          sticky set. If none qualify, every endpoint is kept. Stickiness breaks when the best
+          sticky endpoint's estimated TTFT (``in_flight_tokens / peak_prefill_throughput * 1000``)
+          exceeds the best non-sticky TTFT by more than ``max_ttft_penalty_ms``. Among the
+          remaining set, pick by lookahead token load
+          ``in_flight_tokens + prompt_tokens * (1 - hit_rate)``. With probability
+          ``exploration_probability`` the sticky filter is skipped.
 
         Fast path: a prompt shorter than one KV block can never produce a cached-prefix hit (the
         conductor indexer hashes only whole blocks), so the blocking conductor round-trip is
@@ -92,14 +110,22 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
 
         :param instances: candidate prefill instances.
         :param req_info: request whose prompt/messages drive the conductor prefix query.
-        :param mode: ``"unified"`` (default) or ``"load_gated"``; unknown values fall back to
-            ``"unified"``.
+        :param mode: ``"unified"`` (default), ``"load_gated"``, or ``"token_aware"``; unknown
+            values fall back to ``"unified"``.
         :param overlap_credit: how much a cached prefix discounts prefill work (default 1.0).
         :param prefill_load_scale: weight of the (discounted) prefill cost (default 1.0).
         :param load_weight: weight of the endpoint's current workload in the unified score
             (default 1.0); 0 makes the unified score affinity-only.
         :param load_gate_topn: number of least-loaded endpoints kept by the ``"load_gated"`` mode
-            before the affinity ranking; 0 (default) falls back to 2. Ignored by ``"unified"``.
+            before the affinity ranking; 0 (default) falls back to 2. Ignored by ``"unified"``
+            and ``"token_aware"``.
+        :param affinity_threshold: token_aware sticky hit-rate cutoff (default 0.80).
+        :param exploration_probability: token_aware chance of skipping the sticky filter
+            (default 0).
+        :param max_ttft_penalty_ms: token_aware TTFT gap (ms) that breaks stickiness
+            (default 18000). 0 keeps stickiness always.
+        :param peak_prefill_throughput: token_aware calibrated peak prefill tokens/sec
+            (default 15928).
         :param top_k: maximum number of ranked candidates to return (>=1).
         :returns: best-first ``[(instance, endpoint, score), ...]`` or ``None`` to fall back.
         """
@@ -135,6 +161,20 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
                 req_info=req_info,
             )
 
+        if mode == KV_AFFINITY_MODE_TOKEN_AWARE:
+            return KvCacheAffinityPolicy._select_token_aware(
+                instances,
+                tenant,
+                len(encoded_ids),
+                overlap_credit,
+                affinity_threshold,
+                exploration_probability,
+                max_ttft_penalty_ms,
+                peak_prefill_throughput,
+                top_k,
+                req_info=req_info,
+            )
+
         # "unified" (default); unknown modes fall through here too.
         return KvCacheAffinityPolicy._select_with_load(
             instances,
@@ -156,6 +196,10 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
         prefill_load_scale: float = 1.0,
         load_weight: float = 1.0,
         load_gate_topn: int = 0,
+        affinity_threshold: float = KV_AFFINITY_DEFAULT_THRESHOLD,
+        exploration_probability: float = KV_AFFINITY_DEFAULT_EXPLORATION_PROBABILITY,
+        max_ttft_penalty_ms: float = KV_AFFINITY_DEFAULT_MAX_TTFT_PENALTY_MS,
+        peak_prefill_throughput: float = KV_AFFINITY_DEFAULT_PEAK_PREFILL_THROUGHPUT,
     ) -> tuple[Instance, Endpoint] | None:
         """
         Single-result convenience wrapper over :meth:`select_endpoint_candidates_from_list`.
@@ -171,6 +215,10 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
             prefill_load_scale=prefill_load_scale,
             load_weight=load_weight,
             load_gate_topn=load_gate_topn,
+            affinity_threshold=affinity_threshold,
+            exploration_probability=exploration_probability,
+            max_ttft_penalty_ms=max_ttft_penalty_ms,
+            peak_prefill_throughput=peak_prefill_throughput,
             top_k=1,
         )
         if not ranked:
@@ -397,6 +445,155 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
         )
         KvCacheAffinityPolicy._stash_affinity_debug(req_info, raw)
         return [(inst, ep, load_cost) for (load_cost, _m, _p, inst, ep) in ranked]
+
+    @staticmethod
+    def _prefix_hit_rate(matched_tokens: int, isl: int) -> float:
+        """Fraction of prompt tokens already cached on an endpoint; 0 when the prompt is empty."""
+        if isl <= 0:
+            return 0.0
+        rate = matched_tokens / isl
+        if rate < 0.0:
+            return 0.0
+        if rate > 1.0:
+            return 1.0
+        return rate
+
+    @staticmethod
+    def _estimate_ttft_ms(in_flight_tokens: float, peak_prefill_throughput: float) -> float:
+        """Queueing TTFT (ms) from in-flight tokens and a calibrated peak prefill rate."""
+        if peak_prefill_throughput <= 0:
+            return 0.0
+        return in_flight_tokens / peak_prefill_throughput * 1000.0
+
+    @staticmethod
+    def _in_flight_tokens(endpoint: Endpoint) -> float:
+        """Prefill tokens already committed on this endpoint (token-aware load signal)."""
+        return float(endpoint.workload.active_tokens)
+
+    @staticmethod
+    def _filter_token_aware_pool(
+        raw: list[tuple[float, int, float, Instance, Endpoint]],
+        isl: int,
+        affinity_threshold: float,
+        exploration_probability: float,
+        max_ttft_penalty_ms: float,
+        peak_prefill_throughput: float,
+    ) -> list[tuple[float, int, float, Instance, Endpoint]]:
+        """
+        Restrict candidates to sticky endpoints unless the saturation valve opens.
+
+        Sticky = prefix hit-rate >= ``affinity_threshold``. No sticky endpoints, or an
+        exploration roll, keeps the full set. The valve opens when the best sticky
+        estimated TTFT exceeds the best non-sticky TTFT by more than ``max_ttft_penalty_ms``.
+        ``max_ttft_penalty_ms == 0`` never opens the valve.
+        """
+        if len(raw) <= 1 or affinity_threshold <= 0:
+            return raw
+        if exploration_probability > 0 and random.random() < exploration_probability:
+            return raw
+
+        sticky: list[tuple[float, int, float, Instance, Endpoint]] = []
+        non_sticky: list[tuple[float, int, float, Instance, Endpoint]] = []
+        for cand in raw:
+            _load, matched_tokens, _prefill, _inst, ep = cand
+            if KvCacheAffinityPolicy._prefix_hit_rate(matched_tokens, isl) >= affinity_threshold:
+                sticky.append(cand)
+            else:
+                non_sticky.append(cand)
+
+        if not sticky:
+            return raw
+        if max_ttft_penalty_ms > 0 and non_sticky:
+            best_sticky = min(
+                KvCacheAffinityPolicy._estimate_ttft_ms(
+                    KvCacheAffinityPolicy._in_flight_tokens(ep), peak_prefill_throughput
+                )
+                for _l, _m, _p, _i, ep in sticky
+            )
+            best_cold = min(
+                KvCacheAffinityPolicy._estimate_ttft_ms(
+                    KvCacheAffinityPolicy._in_flight_tokens(ep), peak_prefill_throughput
+                )
+                for _l, _m, _p, _i, ep in non_sticky
+            )
+            if best_sticky - best_cold > max_ttft_penalty_ms:
+                logger.debug(
+                    "token_aware: saturation valve open (sticky_ttft=%.1f cold_ttft=%.1f penalty=%.1f)",
+                    best_sticky,
+                    best_cold,
+                    max_ttft_penalty_ms,
+                )
+                return raw
+        return sticky
+
+    @staticmethod
+    def _select_token_aware(
+        instances: list[Instance],
+        tenant: dict,
+        isl: int,
+        overlap_credit: float,
+        affinity_threshold: float,
+        exploration_probability: float,
+        max_ttft_penalty_ms: float,
+        peak_prefill_throughput: float,
+        top_k: int = 1,
+        req_info: RequestInfo | None = None,
+    ) -> list[tuple[Instance, Endpoint, float]] | None:
+        """
+        Sticky-until-saturated token-aware ranking.
+
+        Filter the conductor-reported set to prefix-warm endpoints, reopen the full set
+        when staying sticky would queue past ``max_ttft_penalty_ms``, then rank by
+        lookahead token load ``in_flight + prompt_tokens * (1 - hit_rate)``. The
+        filtered set is stashed with ``prefill_cost = uncached tokens`` so the
+        scheduler can re-rank the same set by its fresh ledger.
+        """
+        raw, any_instance = KvCacheAffinityPolicy._collect_load_candidates(
+            instances, tenant, isl, overlap_credit
+        )
+        if not any_instance:
+            logger.warning("kv_cache_affinity(token-aware): no instance data")
+            return None
+        if not raw:
+            logger.warning("kv_cache_affinity(token-aware): no endpoint selected")
+            return None
+
+        pool = KvCacheAffinityPolicy._filter_token_aware_pool(
+            raw,
+            isl,
+            affinity_threshold,
+            exploration_probability,
+            max_ttft_penalty_ms,
+            peak_prefill_throughput,
+        )
+
+        # Lookahead score and the uncached term forwarded to the scheduler as prefill_cost.
+        scored: list[tuple[float, float, int, float, Instance, Endpoint]] = []
+        stash: list[tuple[float, int, float, Instance, Endpoint]] = []
+        for _blended_load, matched_tokens, _prefill, instance, ep in pool:
+            in_flight = KvCacheAffinityPolicy._in_flight_tokens(ep)
+            uncached = isl * (1.0 - KvCacheAffinityPolicy._prefix_hit_rate(matched_tokens, isl))
+            lookahead = in_flight + uncached
+            scored.append((lookahead, uncached, matched_tokens, in_flight, instance, ep))
+            stash.append((in_flight, matched_tokens, uncached, instance, ep))
+
+        ranked = sorted(scored, key=lambda c: c[0])[: max(1, top_k)]
+        top_score, _uncached, top_matched, top_load, top_inst, top_ep = ranked[0]
+        logger.debug(
+            "select_endpoint(token-aware): role=%s %s-%s matched:%s load:%.2f score:%.2f "
+            "(top%d of %d pool, %d total)",
+            top_inst.role,
+            top_inst.id,
+            top_ep.id,
+            top_matched,
+            top_load,
+            top_score,
+            len(ranked),
+            len(pool),
+            len(raw),
+        )
+        KvCacheAffinityPolicy._stash_affinity_debug(req_info, stash, with_prefill=True)
+        return [(inst, ep, score) for (score, _u, _m, _l, inst, ep) in ranked]
 
     def _select_instance(self, _: PDRole = None) -> Instance | None:
         """

@@ -1528,3 +1528,222 @@ class TestKvCacheAffinityWithToolsEndToEnd(unittest.TestCase):
         mock_query.assert_called_once()
         sent_instances, sent_ids = mock_query.call_args[0]
         self.assertEqual(sent_ids, [])
+
+
+class TestKvCacheAffinityTokenAware(unittest.TestCase):
+    """Sticky-until-saturated token-aware routing (llm-d prefix-cache-affinity + token-load)."""
+
+    @staticmethod
+    def _two_endpoint_instance(load_a: float, load_b: float, match_a: int, match_b: int):
+        ep_a = _make_endpoint(0, active_tokens=load_a)
+        ep_b = _make_endpoint(1, active_tokens=load_b)
+        mock_instance = Mock()
+        mock_instance.id = "inst"
+        mock_instance.role = PDRole.ROLE_P
+        mock_instance.endpoints = {"group": {0: ep_a, 1: ep_b}}
+        mock_instance.get_all_endpoints.return_value = (ep_a, ep_b)
+        conductor = {TENANT_ID: {"vllm-prefill-inst": {"DP": {"0": match_a, "1": match_b}}}}
+        return [mock_instance], conductor
+
+    @staticmethod
+    def _prompt_req(n_tokens: int):
+        mock_req_info = Mock()
+        mock_req_info.req_data = {"prompt": "hello"}
+        mock_req_info.kv_affinity_debug = None
+        return mock_req_info, list(range(n_tokens))
+
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor")
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager")
+    def test_sticky_wins_below_saturation(self, mock_tokenizer_manager, mock_query_conductor):
+        """Warm endpoint (hit-rate >= 0.8) is kept even when a cold endpoint has lower raw load."""
+        instances, conductor = self._two_endpoint_instance(
+            load_a=200.0, load_b=0.0, match_a=900, match_b=0
+        )
+        mock_req_info, token_ids = self._prompt_req(1000)
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = token_ids
+        mock_tokenizer_manager.return_value = mock_tokenizer
+        mock_query_conductor.return_value = conductor
+
+        # TTFT gap: 200/10000*1000=20ms << 18000ms, so stickiness holds.
+        result = KvCacheAffinityPolicy.select_endpoint_from_list(
+            instances,
+            mock_req_info,
+            mode="token_aware",
+            peak_prefill_throughput=10000.0,
+            max_ttft_penalty_ms=18000.0,
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result[1].id, 0)
+
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor")
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager")
+    def test_saturation_opens_to_cold_endpoint(self, mock_tokenizer_manager, mock_query_conductor):
+        """When the sticky TTFT gap exceeds the penalty, the cold endpoint is eligible and wins."""
+        instances, conductor = self._two_endpoint_instance(
+            load_a=100000.0, load_b=0.0, match_a=900, match_b=0
+        )
+        mock_req_info, token_ids = self._prompt_req(1000)
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = token_ids
+        mock_tokenizer_manager.return_value = mock_tokenizer
+        mock_query_conductor.return_value = conductor
+
+        # TTFT sticky=100000/10000*1000=10000ms; cold=0; penalty=5000 -> valve opens.
+        # Lookahead: warm=100000+100=100100, cold=0+1000=1000 -> cold wins.
+        result = KvCacheAffinityPolicy.select_endpoint_from_list(
+            instances,
+            mock_req_info,
+            mode="token_aware",
+            peak_prefill_throughput=10000.0,
+            max_ttft_penalty_ms=5000.0,
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result[1].id, 1)
+
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor")
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager")
+    def test_zero_penalty_never_breaks_stickiness(self, mock_tokenizer_manager, mock_query_conductor):
+        """max_ttft_penalty_ms=0 keeps the sticky set even when the warm endpoint is saturated."""
+        instances, conductor = self._two_endpoint_instance(
+            load_a=100000.0, load_b=0.0, match_a=900, match_b=0
+        )
+        mock_req_info, token_ids = self._prompt_req(1000)
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = token_ids
+        mock_tokenizer_manager.return_value = mock_tokenizer
+        mock_query_conductor.return_value = conductor
+
+        result = KvCacheAffinityPolicy.select_endpoint_from_list(
+            instances,
+            mock_req_info,
+            mode="token_aware",
+            peak_prefill_throughput=10000.0,
+            max_ttft_penalty_ms=0.0,
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result[1].id, 0)
+
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor")
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager")
+    def test_no_sticky_ranks_by_lookahead(self, mock_tokenizer_manager, mock_query_conductor):
+        """Hit-rates below the threshold keep every endpoint; lookahead token load decides."""
+        instances, conductor = self._two_endpoint_instance(
+            load_a=50.0, load_b=10.0, match_a=100, match_b=200
+        )
+        mock_req_info, token_ids = self._prompt_req(1000)
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = token_ids
+        mock_tokenizer_manager.return_value = mock_tokenizer
+        mock_query_conductor.return_value = conductor
+
+        # affinity 0.1 and 0.2, both < 0.8. Lookahead: 50+900=950 vs 10+800=810 -> ep1.
+        result = KvCacheAffinityPolicy.select_endpoint_from_list(
+            instances, mock_req_info, mode="token_aware"
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result[1].id, 1)
+
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor")
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager")
+    def test_stash_only_filtered_with_uncached_prefill_cost(
+        self, mock_tokenizer_manager, mock_query_conductor
+    ):
+        """Below saturation, only the sticky endpoint is forwarded (prefill_cost = uncached tokens)."""
+        instances, conductor = self._two_endpoint_instance(
+            load_a=200.0, load_b=0.0, match_a=900, match_b=0
+        )
+        mock_req_info, token_ids = self._prompt_req(1000)
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = token_ids
+        mock_tokenizer_manager.return_value = mock_tokenizer
+        mock_query_conductor.return_value = conductor
+
+        KvCacheAffinityPolicy.select_endpoint_from_list(
+            instances,
+            mock_req_info,
+            mode="token_aware",
+            peak_prefill_throughput=10000.0,
+            max_ttft_penalty_ms=18000.0,
+        )
+
+        debug = mock_req_info.kv_affinity_debug
+        self.assertIsInstance(debug, dict)
+        self.assertEqual(set(debug.keys()), {("inst", 0)})
+        matched, load_cost, prefill_cost = debug[("inst", 0)]
+        self.assertEqual(matched, 900)
+        self.assertEqual(load_cost, 200.0)
+        self.assertAlmostEqual(prefill_cost, 100.0)
+
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.random.random", return_value=0.0)
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor")
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager")
+    def test_exploration_skips_sticky_filter(
+        self, mock_tokenizer_manager, mock_query_conductor, _mock_random
+    ):
+        """exploration_probability=1.0 keeps the full set; lookahead can then pick the cold endpoint."""
+        # Warm load is below the 18000ms valve (200ms), so without exploration the sticky
+        # endpoint would win. Lookahead on the full set: 2000+100=2100 vs 0+1000=1000.
+        instances, conductor = self._two_endpoint_instance(
+            load_a=2000.0, load_b=0.0, match_a=900, match_b=0
+        )
+        mock_req_info, token_ids = self._prompt_req(1000)
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = token_ids
+        mock_tokenizer_manager.return_value = mock_tokenizer
+        mock_query_conductor.return_value = conductor
+        result = KvCacheAffinityPolicy.select_endpoint_from_list(
+            instances,
+            mock_req_info,
+            mode="token_aware",
+            peak_prefill_throughput=10000.0,
+            max_ttft_penalty_ms=18000.0,
+            exploration_probability=1.0,
+        )
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result[1].id, 1)
+
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor")
+    @patch("motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager")
+    def test_candidates_ranked_by_lookahead_within_sticky_set(
+        self, mock_tokenizer_manager, mock_query_conductor
+    ):
+        """Among two sticky endpoints, the lower lookahead token load ranks first."""
+        ep_a = _make_endpoint(0, active_tokens=80.0)
+        ep_b = _make_endpoint(1, active_tokens=10.0)
+        mock_instance = Mock()
+        mock_instance.id = "inst"
+        mock_instance.role = PDRole.ROLE_P
+        mock_instance.endpoints = {"group": {0: ep_a, 1: ep_b}}
+        mock_instance.get_all_endpoints.return_value = (ep_a, ep_b)
+        instances = [mock_instance]
+
+        mock_req_info, token_ids = self._prompt_req(1000)
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = token_ids
+        mock_tokenizer_manager.return_value = mock_tokenizer
+        # Both fully cached (affinity 1.0). Lookahead == in-flight; lighter first.
+        mock_query_conductor.return_value = {
+            TENANT_ID: {"vllm-prefill-inst": {"DP": {"0": 1000, "1": 1000}}}
+        }
+
+        ranked = KvCacheAffinityPolicy.select_endpoint_candidates_from_list(
+            instances, mock_req_info, mode="token_aware", top_k=2
+        )
+
+        self.assertIsNotNone(ranked)
+        self.assertEqual([ep.id for _inst, ep, _score in ranked], [1, 0])
+        self.assertAlmostEqual(ranked[0][2], 10.0)
+        self.assertAlmostEqual(ranked[1][2], 80.0)
+
+    def test_prefix_hit_rate_and_ttft_helpers(self):
+        self.assertEqual(KvCacheAffinityPolicy._prefix_hit_rate(80, 100), 0.8)
+        self.assertEqual(KvCacheAffinityPolicy._prefix_hit_rate(0, 0), 0.0)
+        self.assertEqual(KvCacheAffinityPolicy._prefix_hit_rate(200, 100), 1.0)
+        self.assertAlmostEqual(KvCacheAffinityPolicy._estimate_ttft_ms(20480, 20480), 1000.0)
+        self.assertEqual(KvCacheAffinityPolicy._estimate_ttft_ms(100, 0), 0.0)

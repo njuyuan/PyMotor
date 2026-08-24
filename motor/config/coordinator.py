@@ -141,11 +141,26 @@ class SchedulerType(Enum):
 
 
 # Sub-strategy selected by SchedulerConfig.kv_affinity_mode when scheduler_type=kv_cache_affinity.
-#   "unified"    - single score fusing affinity and live load (default).
-#   "load_gated" - keep the N least-loaded endpoints, then pick the longest cached prefix.
+#   "unified"     - single score fusing affinity and live load (default).
+#   "load_gated"  - keep the N least-loaded endpoints, then pick the longest cached prefix.
+#   "token_aware" - sticky-until-saturated: keep prefix-warm endpoints until their estimated
+#                   TTFT exceeds a cold endpoint by more than max_ttft_penalty_ms, then pick
+#                   among the remaining set by lookahead token load.
 KV_AFFINITY_MODE_UNIFIED = "unified"
 KV_AFFINITY_MODE_LOAD_GATED = "load_gated"
-KV_AFFINITY_MODES = (KV_AFFINITY_MODE_UNIFIED, KV_AFFINITY_MODE_LOAD_GATED)
+KV_AFFINITY_MODE_TOKEN_AWARE = "token_aware"
+KV_AFFINITY_MODES = (
+    KV_AFFINITY_MODE_UNIFIED,
+    KV_AFFINITY_MODE_LOAD_GATED,
+    KV_AFFINITY_MODE_TOKEN_AWARE,
+)
+
+# llm-d prefix-cache-affinity-filter shipped defaults (Qwen3-32B / 2xH100 / vLLM).
+# peakPrefillThroughput is hardware-specific; retune per (model, accelerator, engine).
+KV_AFFINITY_DEFAULT_THRESHOLD = 0.80
+KV_AFFINITY_DEFAULT_EXPLORATION_PROBABILITY = 0.0
+KV_AFFINITY_DEFAULT_MAX_TTFT_PENALTY_MS = 18000.0
+KV_AFFINITY_DEFAULT_PEAK_PREFILL_THROUGHPUT = 15928.0
 
 
 @dataclass
@@ -157,8 +172,9 @@ class SchedulerConfig:
     endpoint_instance_score_weight: float = 0.05
     # --- kv_cache_affinity tunables (affinity + load) ---
     # Which kv_cache_affinity sub-strategy to use (see KV_AFFINITY_MODES):
-    #   "unified"    - single score fusing affinity and live load, pick the minimum (default).
-    #   "load_gated" - keep the N least-loaded endpoints, then pick the longest cached prefix.
+    #   "unified"     - single score fusing affinity and live load, pick the minimum (default).
+    #   "load_gated"  - keep the N least-loaded endpoints, then pick the longest cached prefix.
+    #   "token_aware" - sticky-until-saturated prefix affinity + lookahead token load.
     kv_affinity_mode: str = KV_AFFINITY_MODE_UNIFIED
     # Weight of an endpoint's live workload in the "unified" score. 1.0 puts load on equal footing
     # with the affinity-discounted prefill cost; 0 makes the unified score affinity-only (longest
@@ -171,6 +187,17 @@ class SchedulerConfig:
     # Number of least-loaded endpoints kept by the "load_gated" mode before the affinity
     # tie-break. Only used when kv_affinity_mode="load_gated"; 0 (default) falls back to 2.
     kv_affinity_load_gate_topn: int = 0
+    # token_aware: prefix hit-rate (matched_tokens / prompt_tokens) at or above this value
+    # marks an endpoint sticky. If no endpoint clears it, the filter is a no-op.
+    kv_affinity_threshold: float = KV_AFFINITY_DEFAULT_THRESHOLD
+    # token_aware: probability of skipping the sticky filter (exploration). 0 disables it.
+    kv_affinity_exploration_probability: float = KV_AFFINITY_DEFAULT_EXPLORATION_PROBABILITY
+    # token_aware: break stickiness when best sticky TTFT exceeds best cold TTFT by more
+    # than this many milliseconds. 0 keeps stickiness always. TTFT_ms = in_flight / peak * 1000.
+    kv_affinity_max_ttft_penalty_ms: float = KV_AFFINITY_DEFAULT_MAX_TTFT_PENALTY_MS
+    # token_aware: calibrated peak prefill throughput (tokens/sec) used to estimate TTFT.
+    # Hardware-, model-, and engine-specific; do not transplant across deployments.
+    kv_affinity_peak_prefill_throughput: float = KV_AFFINITY_DEFAULT_PEAK_PREFILL_THROUGHPUT
 
 
 @dataclass
@@ -658,9 +685,36 @@ class CoordinatorConfig:
             "kv_affinity_load_gate_topn",
             allow_zero=True,
         )
+        self._validate_unit_interval(
+            self.scheduler_config.kv_affinity_threshold,
+            "kv_affinity_threshold",
+        )
+        self._validate_unit_interval(
+            self.scheduler_config.kv_affinity_exploration_probability,
+            "kv_affinity_exploration_probability",
+        )
+        self._validate_positive_number(
+            self.scheduler_config.kv_affinity_max_ttft_penalty_ms,
+            "kv_affinity_max_ttft_penalty_ms",
+            allow_zero=True,
+        )
+        self._validate_positive_number(
+            self.scheduler_config.kv_affinity_peak_prefill_throughput,
+            "kv_affinity_peak_prefill_throughput",
+            allow_zero=True,
+        )
         if self.scheduler_config.kv_affinity_mode not in KV_AFFINITY_MODES:
             self._errors.append(
                 f"kv_affinity_mode must be one of {KV_AFFINITY_MODES}, got {self.scheduler_config.kv_affinity_mode!r}"
+            )
+        if (
+            self.scheduler_config.kv_affinity_mode == KV_AFFINITY_MODE_TOKEN_AWARE
+            and self.scheduler_config.kv_affinity_max_ttft_penalty_ms > 0
+            and self.scheduler_config.kv_affinity_peak_prefill_throughput <= 0
+        ):
+            self._errors.append(
+                "kv_affinity_peak_prefill_throughput must be > 0 when kv_affinity_mode="
+                "token_aware and kv_affinity_max_ttft_penalty_ms > 0"
             )
 
         # Validate host address
@@ -838,7 +892,9 @@ class CoordinatorConfig:
             f"    ├─ Endpoint Instance Weight:   {self.scheduler_config.endpoint_instance_score_weight}\n"
             f"    ├─ KV Affinity Mode:           {self.scheduler_config.kv_affinity_mode}\n"
             f"    ├─ KV Affinity Load Weight:    {self.scheduler_config.kv_affinity_load_weight}\n"
-            f"    └─ KV Affinity Load Gate TopN: {self.scheduler_config.kv_affinity_load_gate_topn}\n"
+            f"    ├─ KV Affinity Load Gate TopN: {self.scheduler_config.kv_affinity_load_gate_topn}\n"
+            f"    ├─ KV Affinity Threshold:      {self.scheduler_config.kv_affinity_threshold}\n"
+            f"    └─ KV Affinity Peak Prefill:   {self.scheduler_config.kv_affinity_peak_prefill_throughput}\n"
             "\n"
             "  Multiprocess (Inference Workers):\n"
             f"    └─ Num Workers: {self.inference_workers_config.num_workers}\n"
@@ -872,6 +928,11 @@ class CoordinatorConfig:
             self._errors.append(f"{field_name} cannot be negative")
         elif not allow_zero and value <= 0:
             self._errors.append(f"{field_name} must be greater than 0")
+
+    def _validate_unit_interval(self, value: float, field_name: str) -> None:
+        """Validate that a number is in [0, 1]."""
+        if value < 0 or value > 1:
+            self._errors.append(f"{field_name} must be in [0, 1], got {value}")
 
     def _validate_port_range(self, port: int, field_name: str) -> None:
         """Validate that a port number is in valid range (1-65535)"""
