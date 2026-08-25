@@ -10,11 +10,11 @@
 
 建议在正式部署前先阅读上述文档，按文档完成环境准备与配置后再使用本目录中的工具进行部署。
 
-## deploy.py 使用方法
+## `deploy.py` 使用方法
 
 ### 参数说明
 
-Motor**服务部署**参数说明
+MindIE Motor服务部署参数说明如下所示：
 
 | 参数 | 简写 | 说明 |
 |------|------|------|
@@ -136,6 +136,54 @@ examples/infer_engines/
 - `motor_engine_decode_config`: Decode 引擎配置
 - `kv_cache_store_config`: KV 缓存池配置
 
+`motor_deploy_config` 支持按组件配置调度标签和 Coordinator 对外端口：
+
+| 字段 | 说明 |
+|------|------|
+| `coordinator_infer_node_port` | Coordinator 推理 Service 的 NodePort。缺省时保留模板中的 `nodePort`（当前模板默认 `31015`）；配置 `"-"` 时由 Kubernetes 自动分配；也可配置具体端口数字。 |
+| `coordinator_obs_node_port` | Coordinator 可观测性 / metrics Service 的 NodePort。缺省时保留模板中的 `nodePort`（当前模板默认 `31017`）；配置 `"-"` 时由 Kubernetes 自动分配；也可配置具体端口数字。 |
+| `controller_observability_node_port` | Controller 可观测性 Service 的 NodePort。缺省时保留模板中的 `nodePort`（当前模板默认 `31027`）；配置 `"-"` 时由 Kubernetes 自动分配；也可配置具体端口数字。 |
+| `controller_node_selector` | Controller Pod 的自定义 `nodeSelector`。 |
+| `coordinator_node_selector` | Coordinator Pod 的自定义 `nodeSelector`。 |
+| `prefill_node_selector` | Prefill Pod 的自定义 `nodeSelector`。 |
+| `decode_node_selector` | Decode Pod 的自定义 `nodeSelector`。 |
+| `kv_pool_node_selector` | KV Pool Pod 的自定义 `nodeSelector`。 |
+| `kv_conductor_node_selector` | KV Conductor Pod 的自定义 `nodeSelector`。 |
+
+Node selector 字段均为 JSON 对象。自定义标签会与 deployer 根据 `hardware_type` 生成的硬件标签合并，例如：
+
+这些组件级字段适用于 `multi_deployment` 和 `infer_service_set` 等组件分别运行在不同 Pod 的部署模式。`single_container` 模式下所有组件共享一个 Pod，因此不应用独立的组件级 node selector。
+
+```json
+{
+  "motor_deploy_config": {
+    "coordinator_infer_node_port": "-",
+    "coordinator_obs_node_port": 31017,
+    "controller_observability_node_port": 31027,
+    "controller_node_selector": {"label1": "value1"},
+    "coordinator_node_selector": {"label1": "value1"},
+    "prefill_node_selector": {"label1": "value1"},
+    "decode_node_selector": {"label1": "value1"},
+    "kv_pool_node_selector": {"label1": "value1"},
+    "kv_conductor_node_selector": {"label1": "value1"}
+  }
+}
+```
+
+#### NodePort 冲突检测
+
+`deploy.py` 在 `kubectl apply` 前会检查生成 YAML 中的 NodePort 是否已被集群占用。若冲突，交互提示（每个冲突端口一次）：
+
+- `y`：自动分配空闲 NodePort，并回写本次 `output_yamls`
+- `<port>`：使用你输入的端口号（需在建议范围内且未被占用）
+- `N`：保持冲突端口（与无此检测特性时相同），并打印修复指引；同时写入 coordinator/controller showlog 告警文件
+
+非 TTY（脚本/CI）场景按 `N` 处理。建议 NodePort 范围：`30000-32767`。
+
+同一 namespace 下由本服务自己占用的端口不算冲突，因此重复部署与 `--update_instance_num` 扩缩容不会被误判。InferServiceSet 模式下 CRD 会把 Service 重命名为 `{service_name}-{InferServiceSet 名}-{索引}-{role}`，该命名同样识别为本服务自有端口。
+
+说明：交互 remap 只修改本次部署使用的 `output_yamls`，**不会**自动回写 `user_config.json`。若需要把新端口持久化到配置里，请手动同步修改 `motor_deploy_config` 中对应的 `*_node_port` 字段。
+
 ### env.json
 
 包含环境变量配置，主要字段：
@@ -156,18 +204,17 @@ examples/infer_engines/
 
 ## Motor 自动管理的 vLLM 原生参数
 
-以下 vLLM 原生 CLI 参数由 PyMotor 在注册、组装、拉起过程中自动推导和注入，**无需在 `engine_config` 中手动指定**：
+以下 vLLM 原生 CLI 参数由 MindIE Motor 在注册、组装、拉起过程中自动推导和注入，**无需在 `engine_config` 中手动指定**：
 
 | 参数 | 自动管理方式 |
 |------|-------------|
-| `data-parallel-address` | Controller 根据组装结果确定 master DP 节点 IP，通过 `StartCmdMsg.master_dp_ip` → `--master-dp-ip` 传入 EngineServer |
-| `data-parallel-rank` | 由 Endpoint ID 决定，NodeManager Daemon 以 `--dp-rank` 传入 EngineServer |
-| `node-rank` | Controller 按 NodeManager 注册先后顺序分配（先注册 = 主节点 rank 0），通过 `StartCmdMsg.node_rank` → `--node-rank` 传入 EngineServer |
-| `master-addr` | EngineServer 在检测到跨节点 PCP 模式（`nnodes > 1` 且 `master-port` 存在）时，自动将 `master-dp-ip` 作为 `--master-addr` 注入 vLLM |
-| `headless` | EngineServer 在跨节点 PCP 模式下，对 `node-rank != 0` 的从节点自动追加 `--headless` |
+| `data-parallel-address` | Controller 根据组装结果确定 master DP 节点 IP，通过 `StartCmdMsg.master_dp_ip` 传给 Node Manager；vLLM Adapter 生成原生参数 |
+| `data-parallel-rank` | 由 Endpoint ID 决定，Node Manager 的 vLLM Adapter 直接生成原生参数 |
+| `node-rank` | Controller 按 Node Manager 注册先后顺序分配（先注册 = 主节点 rank 0），通过 `StartCmdMsg.node_rank` 传给 vLLM Adapter |
+| `master-addr` | vLLM Adapter 检测到跨节点 PCP/PP 模式（`nnodes > 1` 且 `master-port` 存在）时，自动将 `master-dp-ip` 作为 `--master-addr` 注入原生 vLLM 命令 |
+| `headless` | vLLM Adapter 在跨节点 PCP/PP 模式下，对 `node-rank != 0` 的从节点自动追加 `--headless` |
 
-> **注意**：跨节点 PCP 场景下，用户仅需在 `engine_config` 中配置 `nnodes` 和 `master-port`，其余参数由 Motor 自动处理。
+>[!NOTE]说明
+>跨节点 PCP/PP 场景下，用户仅需在 `engine_config` 中配置 `nnodes` 和 `master-port`，其余参数由 Motor 自动处理。当前不支持同一实例内 `data_parallel_size > 1` 且 `nnodes > 1`。
 
-CLI 参数与 `engine_config` 键名的完整映射关系详见：
-
-👉 **[CLI 参数与 engine_config 映射指南](../../docs/zh/user_guide/operations/cli_to_engine_config_guide.md)**
+CLI 参数与 `engine_config` 键名的完整映射关系详见 [vLLM 原生配置适配器](../../motor/node_manager/core/services/native_engine/backends/vllm/config.py) 中的 `VLLMConfig`。

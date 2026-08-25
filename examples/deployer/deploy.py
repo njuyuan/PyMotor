@@ -33,6 +33,7 @@ from lib.generator.k8s_utils import (
     update_kv_conductor_enabled_flag,
     update_engine_type_flag,
     set_user_config_path,
+    resolve_nodeports_for_yaml_files,
 )
 from lib.generator.controller import generate_yaml_controller
 from lib.generator.coordinator import generate_yaml_coordinator
@@ -93,7 +94,7 @@ def handle_update_config(user_config):
     logger.info("Configmap refreshed.")
 
 
-def handle_update_instance_num(user_config):
+def handle_update_instance_num(user_config, env_config_path=None):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
     baseline_config = get_baseline_config_from_configmap(deploy_config[C.CONFIG_JOB_ID])
     if baseline_config is None:
@@ -113,22 +114,31 @@ def handle_update_instance_num(user_config):
 
     update_kv_store_enabled_flag(user_config)
     update_engine_base_name(user_config)
+    set_env_to_shell(user_config, env_config_path, deploy_mode_arg)
 
     k8s_utils.g_generate_yaml_list = []
     paths = get_deploy_paths()
 
+    if deploy_mode_arg == C.DEPLOY_MODE_SINGLE_CONTAINER:
+        generate_yaml_single_container(
+            paths["single_container_input_yaml"], paths["single_container_output_yaml"], user_config
+        )
+        exec_all_kubectl_singer(deploy_config, paths["single_container_output_yaml"])
+        logger.info("instance num update end.")
+        return
     if deploy_mode_arg == C.DEPLOY_MODE_INFER_SERVICE_SET:
         infer_input = paths["infer_service_input_yaml"]
         infer_output = paths["infer_service_output_yaml"]
         if os.path.exists(infer_output):
             update_infer_service_replicas_only(infer_output, deploy_config)
         else:
-            init_service_domain_name(paths, deploy_config)
+            init_service_domain_name(paths, deploy_config, user_config, skip_kv_store=True)
             if not os.path.exists(infer_input):
                 raise FileNotFoundError(f"InferServiceSet template yaml not found: {infer_input}.")
-            init_infer_service_domain_name(infer_input, deploy_config)
+            init_infer_service_domain_name(infer_input, deploy_config, user_config)
             generate_yaml_infer_service_set(infer_input, infer_output, user_config)
     else:
+        init_service_domain_name(paths, deploy_config, user_config)
         if k8s_utils.g_kv_store_enabled:
             normalize_kv_cache_store_config(user_config)
         generate_yaml_engine(paths["engine_input_yaml"], paths["engine_output_yaml"], user_config)
@@ -139,7 +149,7 @@ def handle_update_instance_num(user_config):
 
 def deploy_services_multi_yaml(paths, user_config, dry_run=False):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
-    init_service_domain_name(paths, deploy_config)
+    init_service_domain_name(paths, deploy_config, user_config)
     generate_yaml_controller(paths["controller_input_yaml"], paths["controller_output_yaml"], user_config)
     generate_yaml_coordinator(paths["coordinator_input_yaml"], paths["coordinator_output_yaml"], user_config)
     # normalize_kv_cache_store_config must be called before generate_yaml_engine
@@ -153,7 +163,7 @@ def deploy_services_multi_yaml(paths, user_config, dry_run=False):
         generate_yaml_storage_pvc(
             paths["storage_pvc_input_yaml"], paths["storage_pvc_output_yaml"], user_config, storage_entries
         )
-    if kv_store_config is not None:
+    if kv_store_config is not None and k8s_utils.g_kv_store_deploy_pod:
         generate_yaml_kv_store(
             paths["kv_store_input_yaml"], paths["kv_store_output_yaml"], user_config, kv_store_config
         )
@@ -170,14 +180,14 @@ def deploy_services_multi_yaml(paths, user_config, dry_run=False):
 
 def deploy_services_infer_service_set(paths, user_config, dry_run=False):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
-    init_service_domain_name(paths, deploy_config)
+    init_service_domain_name(paths, deploy_config, user_config, skip_kv_store=True)
     infer_input = paths["infer_service_input_yaml"]
     if not os.path.exists(infer_input):
         raise FileNotFoundError(
             f"InferServiceSet template yaml not found: {infer_input}. "
             "Please ensure infer_service_template.yaml exists in yaml_template folder."
         )
-    init_infer_service_domain_name(infer_input, deploy_config)
+    init_infer_service_domain_name(infer_input, deploy_config, user_config)
     generate_yaml_infer_service_set(infer_input, paths["infer_service_output_yaml"], user_config)
     storage_entries = get_storage_entries(user_config)
     if storage_entries:
@@ -231,6 +241,20 @@ def deploy_services(user_config, env_config_path, dry_run=False, auto_log_collec
         deploy_services_multi_yaml(paths, user_config, dry_run=dry_run)
 
     if dry_run:
+        # Apply path already resolves NodePorts; dry-run must do it after yaml generation.
+        # dry_run=True: print conflicts / proposed remap only (no prompt, no rewrite).
+        if deploy_mode_arg == C.DEPLOY_MODE_SINGLE_CONTAINER:
+            resolve_nodeports_for_yaml_files(
+                deploy_config,
+                [paths["single_container_output_yaml"]],
+                dry_run=True,
+            )
+        else:
+            resolve_nodeports_for_yaml_files(
+                deploy_config,
+                k8s_utils.g_generate_yaml_list,
+                dry_run=True,
+            )
         logger.info("all deploy end (dry-run: kubectl apply skipped).")
     else:
         if auto_log_collect:
@@ -439,7 +463,7 @@ def main():
         handle_update_config(user_config)
         return
     if args.update_instance_num:
-        handle_update_instance_num(user_config)
+        handle_update_instance_num(user_config, env_config_path)
         return
 
     deploy_services(user_config, env_config_path, dry_run=args.dry_run, auto_log_collect=args.auto_log_collect)

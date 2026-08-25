@@ -142,7 +142,9 @@ def fault_manager():
     """Create a basic FaultManager instance for testing"""
     with patch("motor.controller.fault_tolerance.fault_manager.K8sClient"):
         config = ControllerConfig()
-        yield FaultManager(config)
+        mgr = FaultManager(config)
+        yield mgr
+        mgr.executor.shutdown(wait=True)
 
 
 @pytest.fixture
@@ -177,6 +179,7 @@ def fault_manager_with_instances():
         )
 
         yield manager
+        manager.executor.shutdown(wait=True)
 
 
 @pytest.fixture
@@ -1509,7 +1512,7 @@ def test_node_status_update_refreshes_all_instances(fault_manager):
 
 
 def test_instances_seperated_event_triggers_fault_refresh(fault_manager):
-    """INSTANCE_SEPERATED event triggers _refresh_instance_fault_level."""
+    """INSTANCE_SEPARATED event triggers _refresh_instance_fault_level."""
     fault_manager.instances[1] = InstanceMetadata(instance_id=1)
     fault_manager.nodes["node_a"] = NodeMetadata(
         node_name="node_a",
@@ -1537,9 +1540,9 @@ def test_instances_seperated_event_triggers_fault_refresh(fault_manager):
         mock_im_class.return_value = mock_im
         mock_im.get_instance.return_value = instance
 
-        fault_manager.update(instance, ObserverEvent.INSTANCE_SEPERATED)
+        fault_manager.update(instance, ObserverEvent.INSTANCE_SEPARATED)
 
-        # After SEPERATED + _refresh_instance_fault_level, the decode instance
+        # After SEPARATED + _refresh_instance_fault_level, the decode instance
         # should have L6 fault level from the node_reboot fault
         ins_meta = fault_manager.instances[1]
         assert ins_meta.fault_level == FaultLevel.L6
@@ -1925,17 +1928,23 @@ def test_pre_separate_l6_inactive_instances_triggers_scale_p2d(
         with patch(_FAULT_MGR_IM) as mock_fm_im_class:
             mock_fm_im = MagicMock()
             mock_fm_im_class.return_value = mock_fm_im
+            # Prevent async ScaleP2D.execute from racing: without a scale_p2d IM
+            # patch, execute aborts immediately, marks finished, and
+            # _process_instance_strategy clears strategy before assertions.
+            with patch.object(manager.executor, "submit") as mock_submit:
+                # First refresh fault level → L6 (included because node has instances)
+                manager._refresh_instance_fault_level(1)
+                # Then process strategy → should trigger ScaleP2D
+                manager._process_instance_strategy(1)
 
-            # First refresh fault level → L6 (included because node has instances)
-            manager._refresh_instance_fault_level(1)
-            # Then process strategy → should trigger ScaleP2D
-            manager._process_instance_strategy(1)
-
-    ins_meta = manager.instances[1]
-    assert ins_meta.fault_level == FaultLevel.L6, (
-        "PreSeparateNPU L6 with instances on node should set instance fault to L6"
-    )
-    assert ins_meta.strategy is not None, "PreSeparateNPU L6 with inactive instances should trigger ScaleP2D"
+                ins_meta = manager.instances[1]
+                assert ins_meta.fault_level == FaultLevel.L6, (
+                    "PreSeparateNPU L6 with instances on node should set instance fault to L6"
+                )
+                assert ins_meta.strategy is not None, (
+                    "PreSeparateNPU L6 with inactive instances should trigger ScaleP2D"
+                )
+                mock_submit.assert_called_once()
 
 
 # =============================================================================
@@ -2099,16 +2108,16 @@ def test_manually_separate_l6_not_excluded_by_affects_instance():
     )
 
     # ManuallySeparateNPU is NOT PreSeparateNPU → filter returns True
-    assert _affects_instance(FAULT_MANUALLY_SEPARATE_L6, node_with_instances) is True, (
+    assert _affects_instance(FAULT_MANUALLY_SEPARATE_L6.model_copy(), node_with_instances) is True, (
         "ManuallySeparateNPU L6 should always be included"
     )
 
     # PreSeparateNPU L6: included when instance still on node
-    assert _affects_instance(FAULT_PRE_SEPARATE_L6, node_with_instances) is True, (
+    assert _affects_instance(FAULT_PRE_SEPARATE_L6.model_copy(), node_with_instances) is True, (
         "PreSeparateNPU L6 should be included when instances remain on node"
     )
     # PreSeparateNPU L6: excluded when no instances on node (already moved)
-    assert _affects_instance(FAULT_PRE_SEPARATE_L6, node_no_instances) is False, (
+    assert _affects_instance(FAULT_PRE_SEPARATE_L6.model_copy(), node_no_instances) is False, (
         "PreSeparateNPU L6 should be excluded when instance has left the node"
     )
 
@@ -2142,3 +2151,67 @@ def test_node_has_active_instances_true_when_any_instance_active(fault_manager):
     with patch(_CORE_IM) as mock_im_class:
         mock_im_class.return_value = mock_im
         assert fault_manager._node_has_active_instances(node) is True
+
+
+def test_process_instance_strategy_escalates_after_failed_strategy(fault_manager_with_instances):
+    """A failed strategy escalates to the EngineRelaunch fallback next round."""
+    manager = fault_manager_with_instances
+    manager.instances[1].fault_level = FaultLevel.L2
+    manager.instances[1].fault_code = int(SpecialFaultCode.ENGINE_DEAD)
+    manager.instances[1].prev_strategy_failed = True
+    manager.instances[1].strategy = None
+
+    # A running (not yet finished) failed-strategy marker must trigger the fallback selection.
+    # executor.submit is mocked so the strategy stays "running" (is_finished=False) — without
+    # the mock the strategy would execute and finish instantly (mocked InstanceManager) and the
+    # completion hook would clear it, making this assertion race the executor thread.
+    with (
+        patch("motor.controller.core.instance_manager.InstanceManager") as mock_im_class,
+        patch.object(manager.executor, "submit") as mock_submit,
+    ):
+        mock_im = MagicMock()
+        mock_im_class.return_value = mock_im
+
+        manager._process_instance_strategy(1)
+
+        from motor.controller.fault_tolerance.strategy.engine_relaunch import EngineRelaunchStrategy
+
+        mock_submit.assert_called_once()
+        assert manager.instances[1].strategy is not None
+        assert isinstance(manager.instances[1].strategy, EngineRelaunchStrategy)
+
+
+def test_strategy_completion_records_failure_flag(fault_manager_with_instances):
+    """A finished failed strategy marks prev_strategy_failed on the instance."""
+    manager = fault_manager_with_instances
+
+    failed_strategy = MagicMock()
+    failed_strategy.is_finished.return_value = True
+    failed_strategy.is_failed.return_value = True
+    manager.instances[1].strategy = failed_strategy
+    manager.instances[1].strategy_fault_level = FaultLevel.L2
+
+    with patch("motor.controller.fault_tolerance.fault_manager.InstanceManager") as mock_im_class:
+        mock_im_class.return_value = MagicMock()
+        manager._process_instance_strategy(1)
+
+    assert manager.instances[1].prev_strategy_failed is True
+    assert manager.instances[1].strategy is None
+
+
+def test_strategy_completion_clears_failure_flag(fault_manager_with_instances):
+    """A finished successful strategy clears prev_strategy_failed."""
+    manager = fault_manager_with_instances
+
+    ok_strategy = MagicMock()
+    ok_strategy.is_finished.return_value = True
+    ok_strategy.is_failed.return_value = False
+    manager.instances[1].strategy = ok_strategy
+    manager.instances[1].strategy_fault_level = FaultLevel.L2
+    manager.instances[1].prev_strategy_failed = True
+
+    with patch("motor.controller.fault_tolerance.fault_manager.InstanceManager") as mock_im_class:
+        mock_im_class.return_value = MagicMock()
+        manager._process_instance_strategy(1)
+
+    assert manager.instances[1].prev_strategy_failed is False

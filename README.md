@@ -1,12 +1,15 @@
 # MindIE Motor
 
 <p align="center">
-    <img alt="MindIE PyMotor" src="./docs/zh/imgs/mindie_pymotor_title.png">
+    <img alt="MindIE Motor" src="./docs/zh/imgs/MindIE-Motor.png">
 </p>
 
 <p align="center">
     <a href="./LICENSE.md">
         <img alt="License" src="https://img.shields.io/badge/License-Mulan-blue">
+    </a>
+    <a href="https://mindie-motor.readthedocs.io/">
+        <img alt="Documentation" src="https://img.shields.io/badge/Docs-Read%20the%20Docs-8CA1AF">
     </a>
     <a href="https://meeting.ascend.osinfra.cn/">
         <img alt="TC and SIG Meetings" src="https://img.shields.io/badge/Meetings-TC%2FSIG-0A7B83">
@@ -22,22 +25,28 @@
 
 # 快速开始
 
+**在线文档**：[MindIE Motor 文档](https://mindie-motor.readthedocs.io/)
+
 **以下是代码仓库智能体，点击 "Ask AI" ，即可开启智能代码学习与问答体验！它们将帮助您更深入地理解 MindIE Motor 的运行原理，并协助解决使用过程中遇到的问题与错误！**
 
 <p align="center">
-    <a href="https://zread.ai/verylucky01/MindIE-PyMotor">
+    <a href="https://zread.ai/Ascend/MindIE-Motor">
         <img alt="Zread Ask AI" src="https://img.shields.io/badge/Zread-Ask%20AI-2F66F6">
     </a>
-    <a href="https://deepwiki.com/verylucky01/MindIE-PyMotor">
+    <a href="https://deepwiki.com/Ascend/MindIE-Motor">
         <img alt="DeepWiki Ask AI" src="https://img.shields.io/badge/DeepWiki-Ask%20AI-2F66F6">
     </a>
 </p>
 
 **环境准备**：安装前的相关软硬件环境准备，以及安装步骤，请参见[环境准备](./docs/zh/user_guide/environment_preparation.md)。
 
-**快速部署**：快速体验启动服务、接口调用、精度&性能测试和停止服务全流程，请参见[快速部署](./docs/zh/user_guide/quick_start.md)。
+**快速部署**：快速体验启动服务、接口调用、精度&性能测试和停止服务全流程，请参见[快速部署](./docs/zh/user_guide/quick_start_motor.md)。
 
 **最佳实践**：PD 分离部署请参见[PD 分离服务部署详细指导](./docs/zh/user_guide/deployment/k8s/pd_disaggregation_deployment.md)，PD 混部部署请参见[PD 混部服务部署详细指导](./docs/zh/user_guide/deployment/k8s/pd_aggregation_deployment.md)。
+
+# 版本说明书
+
+组件版本配套与兼容性说明，请参见[版本配套说明](./docs/zh/release_note_motor.md)。
 
 # 最新消息
 
@@ -51,9 +60,9 @@ MindIE 系列 TC/SIG 会议安排，请查看 [Ascend会议中心](https://meeti
 
 # 问题反馈
 
-如果您在使用过程中发现异常，建议先查看仓库的 [Issues 列表](https://gitcode.com/wumingjing/MindIE-PyMotor-README/issues)，确认是否已有相同或相近的问题。
+如果您在使用过程中发现异常，建议先查看仓库的 [Issues 列表](https://gitcode.com/Ascend/MindIE-Motor/issues)，确认是否已有相同或相近的问题。
 
-如果现有问题列表中没有对应项，可以直接 [创建新的 Issue](https://gitcode.com/wumingjing/MindIE-PyMotor-README/issues/create/choose)，并尽量补充完整的问题现象、复现步骤、日志片段和环境信息，便于快速定位。
+如果现有问题列表中没有对应项，可以直接 [创建新的 Issue](https://gitcode.com/Ascend/MindIE-Motor/issues/create/choose)，并尽量补充完整的问题现象、复现步骤、日志片段和环境信息，便于快速定位。
 
 如果问题涉及安全风险，请不要通过公开 Issue 直接披露，建议按照 [security.md](./security.md) 中的方式联系项目维护者。
 

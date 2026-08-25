@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 # MindIE is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
@@ -8,6 +7,7 @@
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
+
 import time
 from unittest.mock import patch, MagicMock
 import pytest
@@ -40,7 +40,6 @@ def create_test_instance(instance_id: int, job_name: str, pod_ips: list[str], ro
                 id=0,
                 ip=pod_ip,
                 business_port=f"80{0}{i}",
-                mgmt_port=f"80{1}{i}",
                 status=EndpointStatus.NORMAL,
                 hb_timestamp=time.time(),
             )
@@ -49,13 +48,12 @@ def create_test_instance(instance_id: int, job_name: str, pod_ips: list[str], ro
     return Instance(id=instance_id, job_name=job_name, model_name="test_model", role=role, endpoints=endpoints)
 
 
-def _create_endpoint(endpoint_id: int, ip: str, business_port: str = "9090", mgmt_port: str = "8080") -> Endpoint:
+def _create_endpoint(endpoint_id: int, ip: str, business_port: str = "9090") -> Endpoint:
     """Helper function to create an Endpoint with default values"""
     return Endpoint(
         id=endpoint_id,
         ip=ip,
         business_port=business_port,
-        mgmt_port=mgmt_port,
         status=EndpointStatus.INITIAL,
         device_infos=[],
         hb_timestamp=time.time(),
@@ -190,9 +188,7 @@ def instance_manager(test_config):
         port_temp = 8080
         endpoints[pod_ip] = {}
         for i in range(0, 8):
-            endpoints[pod_ip][i] = _create_endpoint(
-                endpoint_id=i, ip=pod_ip, business_port=str(port_temp), mgmt_port=str(port_temp + 1000)
-            )
+            endpoints[pod_ip][i] = _create_endpoint(endpoint_id=i, ip=pod_ip, business_port=str(port_temp))
             port_temp += 1
 
         d_instance.add_endpoints(pod_ip, endpoints[pod_ip])
@@ -278,7 +274,7 @@ def test_restore_data_success():
         "status": "initial",
         "parallel_config": None,
         "node_managers": [],
-        "gathered_workload": {"active_kv_cache": 0, "active_tokens": 0},
+        "gathered_workload": {"active_tokens": 0},
     }
     persistent_state = PersistentState(data={"1": instance_data}, version=1, timestamp=time.time(), checksum="")
     persistent_state.checksum = persistent_state.calculate_checksum()
@@ -327,7 +323,7 @@ def test_restore_data_invalid_checksum():
                     "status": "initial",
                     "parallel_config": None,
                     "node_managers": [],
-                    "gathered_workload": {"active_kv_cache": 0, "active_tokens": 0},
+                    "gathered_workload": {"active_tokens": 0},
                 }
             },
             version=1,
@@ -556,6 +552,22 @@ def test_state_transitions(instance_manager, test_config):
     heartbeat_msg3 = get_mock_heartbeat_msg("prefill-0", 0, pod_ips[1], {0: EndpointStatus.ABNORMAL})
     instance_manager.handle_heartbeat(heartbeat_msg3)
     assert instance.status == InsStatus.INACTIVE
+
+
+def test_initial_instance_activates_with_ready_master_and_live_headless_worker():
+    """A headless worker's process liveness is sufficient only when the routable master is ready."""
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(205, "test_headless_worker", ["192.168.1.1", "192.168.1.2"])
+    worker = instance.endpoints["192.168.1.2"][0]
+    worker.headless = True
+    manager.add_instance(instance)
+    instance.endpoints["192.168.1.1"][0].status = EndpointStatus.NORMAL
+    worker.status = EndpointStatus.WAIT2START
+
+    result = manager._handle_state_transition(instance)
+
+    assert result is True
+    assert instance.status == InsStatus.ACTIVE
 
 
 def test_inactive_with_mixed_paused_normal_goes_to_paused(instance_manager):
@@ -1268,3 +1280,100 @@ def test_restore_data_with_malformed_numeric_data():
 
         # Instance should not be created due to validation error
         assert len(manager.instances) == 0
+
+
+def test_stale_heartbeat_blocks_reactivation(instance_manager):
+    """All endpoints NORMAL by status, but one endpoint's heartbeat timed out:
+    the surviving NM's heartbeat must NOT flip the instance ACTIVE.
+    """
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(301, "test_stale", ["192.168.1.1", "192.168.1.2"])
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.INACTIVE)
+
+    for ep in instance.endpoints["192.168.1.1"].values():
+        ep.status = EndpointStatus.NORMAL
+        ep.hb_timestamp = time.time() - 60  # NM 1 is gone
+    for ep in instance.endpoints["192.168.1.2"].values():
+        ep.status = EndpointStatus.NORMAL
+        ep.hb_timestamp = time.time()  # NM 2 alive
+
+    result = manager._handle_state_transition(instance)
+
+    assert result is True
+    assert instance.status == InsStatus.INACTIVE, (
+        f"Expected INACTIVE but got {instance.status} — stale heartbeats must block ACTIVE"
+    )
+
+
+def test_fresh_heartbeats_still_activate(instance_manager):
+    """With all heartbeats fresh, the NORMAL transition works as before."""
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(302, "test_fresh", ["192.168.1.1", "192.168.1.2"])
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.INACTIVE)
+
+    for ep in instance.endpoints["192.168.1.1"].values():
+        ep.status = EndpointStatus.NORMAL
+        ep.hb_timestamp = time.time()
+    for ep in instance.endpoints["192.168.1.2"].values():
+        ep.status = EndpointStatus.NORMAL
+        ep.hb_timestamp = time.time()
+
+    result = manager._handle_state_transition(instance)
+
+    assert result is True
+    assert instance.status == InsStatus.ACTIVE
+
+
+def test_check_node_managers_status_probes_all_before_returning(instance_manager):
+    """An abnormal NM earlier in the list must not drop the later reachable survivors."""
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(305, "test_probe_all", ["192.168.1.1", "192.168.1.2"])
+    manager.add_instance(instance)
+
+    nm_abnormal = MagicMock(pod_ip="192.168.1.1", port="8080")
+    nm_normal = MagicMock(pod_ip="192.168.1.2", port="8080")
+    with (
+        patch.object(Instance, "get_node_managers", return_value=[nm_abnormal, nm_normal]),
+        patch("motor.controller.core.instance_manager.NodeManagerApiClient") as mock_client_cls,
+    ):
+        mock_client_cls.query_status.side_effect = [{"status": False}, {"status": True}]
+
+        has_abnormal, reachable = manager._check_node_managers_status(instance)
+
+    assert has_abnormal is True
+    # the survivor behind the abnormal NM is still discovered
+    assert reachable == [nm_normal]
+
+
+def test_partial_loss_dispatches_stop_with_dedup(instance_manager):
+    """Partial loss dispatches stop to the reachable NM once per episode; the
+    dedup marker clears when the instance recovers to ACTIVE.
+    """
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(303, "test_loss", ["192.168.1.1", "192.168.1.2"])
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.ACTIVE)
+
+    reachable = [MagicMock(pod_ip="192.168.1.2", port="8080")]
+    with (
+        patch.object(manager, "_check_node_managers_status", return_value=(True, reachable)),
+        patch("motor.controller.core.instance_manager.NodeManagerApiClient") as mock_client_cls,
+    ):
+        mock_client_cls.stop.return_value = True
+
+        manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT, instance)
+        assert mock_client_cls.stop.call_count == 1
+        mock_client_cls.stop.assert_called_once_with(reachable[0])
+
+        # second episode round in the same episode: deduped
+        manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT, instance)
+        assert mock_client_cls.stop.call_count == 1
+
+        # instance recovers (INACTIVE -> ACTIVE via _handle_active)
+        manager._handle_active(InsStatus.INACTIVE, InsConditionEvent.INSTANCE_NORMAL, instance)
+
+        # a new loss episode dispatches again
+        manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT, instance)
+        assert mock_client_cls.stop.call_count == 2

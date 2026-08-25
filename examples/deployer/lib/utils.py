@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -232,6 +233,89 @@ def modify_log_mount(deployment_data, user_config, app_type):
     for volume in deployment_data[C.SPEC][C.TEMPLATE][C.SPEC]["volumes"]:
         if volume["name"] == C.LOG_PATH:
             volume["hostPath"]["path"] = host_log_dir
+
+
+def get_scheduling_queue(deploy_config):
+    queue_name = deploy_config.get(C.SCHEDULING_QUEUE)
+    if isinstance(queue_name, str):
+        queue_name = queue_name.strip()
+    return queue_name or None
+
+
+def apply_volcano_queue_annotations(metadata, deploy_config):
+    queue_name = get_scheduling_queue(deploy_config)
+    if not queue_name:
+        return
+    annotations = metadata.setdefault(C.ANNOTATIONS, {})
+    annotations[C.VOLCANO_QUEUE_ANNOTATION] = queue_name
+
+
+def get_coordinator_service_name(deploy_config):
+    service_name = deploy_config.get(C.COORDINATOR_SERVICE_NAME)
+    if isinstance(service_name, str):
+        service_name = service_name.strip()
+    return service_name or "mindie-motor-coordinator-infer"
+
+
+def is_observability_service_name(service_name: str) -> bool:
+    """Match observability / obs Service names without false hits like 'robust'."""
+    name = (service_name or "").lower()
+    if "observability" in name:
+        return True
+    return re.search(r"(^|[-_])obs($|[-_])", name) is not None
+
+
+def get_deploy_node_port(deploy_config, config_key, default=None):
+    """Read a NodePort from motor_deploy_config; '-' clears nodePort from the Service."""
+    node_port = deploy_config.get(config_key, default)
+    if node_port is None:
+        return default
+    if isinstance(node_port, str):
+        node_port = node_port.strip()
+        if node_port == "-":
+            return None
+        if not node_port:
+            return default
+    try:
+        return int(node_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{C.MOTOR_DEPLOY_CONFIG}.{config_key} must be an integer or '-'") from exc
+
+
+def get_coordinator_infer_node_port(deploy_config, default=None):
+    return get_deploy_node_port(deploy_config, C.COORDINATOR_INFER_NODE_PORT, default=default)
+
+
+def apply_service_node_port(service_data, deploy_config, config_key):
+    ports = service_data.get(C.SPEC, {}).get(C.PORTS, [])
+    if not ports:
+        raise ValueError(f"Service ports not found when applying {config_key}")
+    node_port = get_deploy_node_port(deploy_config, config_key, default=ports[0].get(C.NODE_PORT))
+    if node_port is None:
+        ports[0].pop(C.NODE_PORT, None)
+    else:
+        ports[0][C.NODE_PORT] = node_port
+
+
+def apply_coordinator_infer_node_port(service_data, deploy_config):
+    apply_service_node_port(service_data, deploy_config, C.COORDINATOR_INFER_NODE_PORT)
+
+
+def apply_coordinator_obs_node_port(service_data, deploy_config):
+    apply_service_node_port(service_data, deploy_config, C.COORDINATOR_OBS_NODE_PORT)
+
+
+def apply_controller_observability_node_port(service_data, deploy_config):
+    apply_service_node_port(service_data, deploy_config, C.CONTROLLER_OBSERVABILITY_NODE_PORT)
+
+
+def apply_node_selector_override(pod_spec, deploy_config, selector_key):
+    selector = deploy_config.get(selector_key, {})
+    if not selector:
+        return
+    if not isinstance(selector, dict):
+        raise ValueError(f"{C.MOTOR_DEPLOY_CONFIG}.{selector_key} must be a JSON object")
+    pod_spec.setdefault(C.NODE_SELECTOR, {}).update(selector)
 
 
 def set_env_to_shell(user_config, env_config_path, deploy_mode):

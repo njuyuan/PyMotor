@@ -13,6 +13,7 @@ import json
 import re
 import ipaddress
 import tempfile
+from pathlib import Path
 from typing import Optional, Any
 from enum import Enum
 from dataclasses import dataclass, field, asdict, is_dataclass
@@ -26,6 +27,7 @@ from motor.config.standby import StandbyConfig
 from motor.config.tls_config import TLSConfig
 from motor.config.config_utils import (
     ConfigKey,
+    MOTOR_ENGINE_UNION_CONFIG,
     apply_config_path_metadata,
     apply_standby_persistence_rule,
     finalize_json_config_load,
@@ -37,6 +39,7 @@ from motor.config.config_utils import (
     _update_tls_config,
     _update_instances_num,
     _update_prefill_kv_event_config,
+    _redirect_prefill_kv_event_config,
     MGMT_TLS_CONFIG,
     INFER_TLS_CONFIG,
     ETCD_TLS_CONFIG,
@@ -61,6 +64,67 @@ SLO_TPOT = "slo_tpot"
 
 logger = get_logger(__name__)
 
+MGMT_API_KEY_HEADER = "X-Motor-Management-Key"
+
+
+def _require_engine_config(engine_section: dict[str, Any], *, source: str) -> dict[str, Any]:
+    if ENGINE_CONFIG not in engine_section:
+        raise KeyError(
+            f"'{ENGINE_CONFIG}' not found in {source} config. Available keys: {sorted(engine_section.keys())}"
+        )
+    return normalize_keys(engine_section[ENGINE_CONFIG])
+
+
+def _require_max_model_len(engine_cfg: dict[str, Any], *, source: str) -> Any:
+    if MAX_MODEL_LEN not in engine_cfg:
+        raise KeyError(
+            f"'{MAX_MODEL_LEN}' not found in {source} engine_config. Available keys: {sorted(engine_cfg.keys())}"
+        )
+    return engine_cfg[MAX_MODEL_LEN]
+
+
+def _apply_aigw_common_fields(aigw: dict[str, Any], *, model_id: str) -> None:
+    aigw.setdefault(AIGW_ID, model_id)
+    aigw.setdefault(AIGW_OBJECT, AIGW_OBJECT_MODEL)
+    aigw.setdefault(AIGW_OWNED_BY, AIGW_OWNED_BY_MOTOR)
+    aigw.setdefault(SLO_TTFT, 1000)
+    aigw.setdefault(SLO_TPOT, 50)
+
+
+def _build_aigw_model_metadata(cfg: dict[str, Any], user_config_data: dict[str, Any]) -> None:
+    """Fill ``cfg['aigw']`` from engine sections when possible.
+
+    Preference: complete PD (prefill+decode) over PD-hybrid union. Only missing
+    ``aigw`` keys are filled; explicit user values in ``motor_coordinator_config.aigw``
+    are preserved.
+    """
+    prefill = user_config_data.get(ConfigKey.MOTOR_ENGINE_PREFILL.value)
+    decode = user_config_data.get(ConfigKey.MOTOR_ENGINE_DECODE.value)
+    union = user_config_data.get(MOTOR_ENGINE_UNION_CONFIG)
+
+    if prefill and decode:
+        prefill_engine = _require_engine_config(prefill, source="prefill")
+        decode_engine = _require_engine_config(decode, source="decode")
+        if AIGW not in cfg:
+            cfg[AIGW] = {}
+        prefill_resolver = ConfigResolver(prefill)
+        _apply_aigw_common_fields(cfg[AIGW], model_id=prefill_resolver.get_model_name(""))
+        cfg[AIGW].setdefault(AIGW_P_MAX_SEQLEN, _require_max_model_len(prefill_engine, source="prefill"))
+        cfg[AIGW].setdefault(AIGW_D_MAX_SEQLEN, _require_max_model_len(decode_engine, source="decode"))
+        return
+
+    if isinstance(union, dict) and union:
+        union_engine = _require_engine_config(union, source="union")
+        if AIGW not in cfg:
+            cfg[AIGW] = {}
+        union_resolver = ConfigResolver(union)
+        _apply_aigw_common_fields(cfg[AIGW], model_id=union_resolver.get_model_name(""))
+        max_model_len = _require_max_model_len(union_engine, source="union")
+        # Hybrid has one engine; expose the same limit on both P/D fields for API parity.
+        cfg[AIGW].setdefault(AIGW_P_MAX_SEQLEN, max_model_len)
+        cfg[AIGW].setdefault(AIGW_D_MAX_SEQLEN, max_model_len)
+
+
 # Role shm and heartbeat (Coordinator Daemon liveness).
 # Not configurable; use these constants so Daemon and Mgmt stay in sync.
 ROLE_SHM_NAME = "coordinator_standby_role"
@@ -83,10 +147,11 @@ def _default_skip_paths() -> set[str]:
         "/redoc",
         "/openapi.json",
         "/favicon.ico",
+        "/v1/metaserver",
     }
 
 
-def _default_rate_limit_skip_paths() -> list[str]:
+def default_rate_limit_skip_paths() -> list[str]:
     return [
         "/liveness",
         "/readiness",
@@ -96,6 +161,7 @@ def _default_rate_limit_skip_paths() -> list[str]:
         "/openapi.json",
         "/favicon.ico",
         "/startup",
+        "/v1/metaserver",
     ]
 
 
@@ -140,12 +206,164 @@ class SchedulerType(Enum):
             return None
 
 
-# Sub-strategy selected by SchedulerConfig.kv_affinity_mode when scheduler_type=kv_cache_affinity.
+# Sub-strategy selected by SchedulerConfig.kv_affinity.mode when scheduler_type=kv_cache_affinity.
 #   "unified"    - single score fusing affinity and live load (default).
 #   "load_gated" - keep the N least-loaded endpoints, then pick the longest cached prefix.
 KV_AFFINITY_MODE_UNIFIED = "unified"
 KV_AFFINITY_MODE_LOAD_GATED = "load_gated"
 KV_AFFINITY_MODES = (KV_AFFINITY_MODE_UNIFIED, KV_AFFINITY_MODE_LOAD_GATED)
+
+CONTEXT_BUDGET_MODE = "context_budget_mode"
+CONTEXT_BUDGET_OFF = "off"
+CONTEXT_BUDGET_ON = "on"
+CONTEXT_BUDGET_MODES = (
+    CONTEXT_BUDGET_OFF,
+    CONTEXT_BUDGET_ON,
+)
+
+# Legacy flat scheduler_config keys → nested kv_affinity field names.
+_LEGACY_KV_AFFINITY_FLAT_KEYS = {
+    "kv_affinity_mode": "mode",
+    "kv_affinity_load_weight": "load_weight",
+    "kv_affinity_overlap_credit": "overlap_credit",
+    "kv_affinity_prefill_load_scale": "prefill_load_scale",
+    "kv_affinity_load_gate_topn": "load_gate_topn",
+    "kv_affinity_w_npu": "w_npu",
+    "kv_affinity_w_cpu": "w_cpu",
+    "kv_affinity_w_disk": "w_disk",
+}
+
+
+def _migrate_legacy_kv_affinity_flat_keys(scheduler_dict: dict[str, Any]) -> None:
+    """Move deprecated flat ``kv_affinity_*`` keys into ``scheduler_config.kv_affinity``.
+
+    Nested ``kv_affinity`` values win when both forms are present.
+    """
+    legacy: dict[str, Any] = {}
+    for old_key, new_key in _LEGACY_KV_AFFINITY_FLAT_KEYS.items():
+        if old_key in scheduler_dict:
+            legacy[new_key] = scheduler_dict.pop(old_key)
+    if not legacy:
+        return
+    logger.warning(
+        "scheduler_config.kv_affinity_* flat keys are deprecated; "
+        "migrate to scheduler_config.kv_affinity.{mode,load_weight,...}"
+    )
+    nested = scheduler_dict.setdefault("kv_affinity", {})
+    if not isinstance(nested, dict):
+        scheduler_dict["kv_affinity"] = dict(legacy)
+        return
+    for key, value in legacy.items():
+        nested.setdefault(key, value)
+
+
+@dataclass
+class KvConductorConfig:
+    """KV cache event registration configuration for kv-conductor.
+
+    Controls how the Coordinator connects to and registers endpoints with
+    the kv-conductor.  Behaviour varies by ``store_backend``:
+
+    - Mooncake / Memcache: register the pool once (``pool_endpoint``) +
+      per-DP HBM via ``npu_endpoint``.
+    - YuanRong: per-DP multi-port via ``npu/cpu/disk_endpoint`` patterns.
+
+    Endpoint patterns use ``*`` as IP placeholder and add ``dp_rank``
+    to the port, e.g. ``"tcp://*:15557"`` resolves to
+    ``tcp://<endpoint_ip>:<15557 + dp_rank>``.
+
+    This config replaces the legacy ``prefill_kv_event_config`` —
+    connection info (``conductor_service``, ``http_server_port``) and
+    engine metadata (``engine_type``, ``model_path``) are now part of
+    this unified config.
+    """
+
+    # ── Conductor connection ──────────────────────────────────────────
+    conductor_service: str = field(default_factory=lambda: Env.conductor_service or "")
+    """kv-conductor hostname / IP. Empty disables the KV conductor."""
+
+    http_server_port: int = 13333
+    """kv-conductor HTTP API port."""
+
+    query_encoding: str = "msgpack"
+    """Wire encoding for ``/query`` requests to the kv-conductor.
+
+    - ``"msgpack"`` (default): MessagePack body + ``application/msgpack``
+      Content-Type; ~2× faster decode and ~50% smaller payloads on
+      long-context (1M+ token) queries.
+    - ``"json"``: legacy JSON encoding (for older kv-conductor versions).
+    """
+
+    # ── KV cache identity ─────────────────────────────────────────────
+    store_backend: str = ""
+    """KV cache pooling backend: "Mooncake", "Memcache", "YuanRong"."""
+
+    block_size: int = 128
+    """KV block size in tokens — determines token→hash granularity.
+    Must match the engine's ``--block-size``.  Default 128."""
+
+    engine_type: str = "vLLM"
+    """Inference engine type, sent to conductor on registration."""
+
+    model_path: str = ""
+    """Model path / name, used as ``modelname`` in registration."""
+
+    # ── Endpoint patterns ─────────────────────────────────────────────
+    pool_endpoint: str = ""
+    """Pool service endpoint for centralized backends, e.g. "tcp://kvp-master:5557"."""
+
+    npu_endpoint: str = ""
+    """Per-DP HBM ZMQ PUB endpoint pattern, e.g. "tcp://*:50090"."""
+
+    xpu_endpoint: str = ""
+    """Deprecated alias of ``npu_endpoint``; used when ``npu_endpoint`` is empty."""
+
+    cpu_endpoint: str = ""
+    """Per-DP CPU/DDR ZMQ PUB endpoint pattern, e.g. "tcp://*:15558"."""
+
+    disk_endpoint: str = ""
+    """Per-DP DISK/SSD ZMQ PUB endpoint pattern, e.g. "tcp://*:15558"."""
+
+    endpoint: str = ""
+    """Legacy fallback endpoint pattern for all media."""
+
+    replay_endpoint: str = ""
+    """Per-DP replay endpoint pattern, e.g. "tcp://*:6667".
+    vLLM's ZMQ ROUTER for re-broadcasting buffered KV events on
+    conductor restart recovery. Resolved via IP + dp_rank like other endpoints."""
+
+    re_register_interval_sec: int = 0
+    """Interval in seconds for periodic KV instance re-registration.
+    0 or negative disables the re-registration timer."""
+
+
+@dataclass
+class KvAffinityConfig:
+    """Tunables for ``scheduler_type=kv_cache_affinity``.
+
+    Nested under ``scheduler_config.kv_affinity`` in user JSON.
+    """
+
+    # Which kv_cache_affinity sub-strategy to use (see KV_AFFINITY_MODES):
+    #   "unified"    - single score fusing affinity and live load, pick the minimum (default).
+    #   "load_gated" - keep the N least-loaded endpoints, then pick the longest cached prefix.
+    mode: str = KV_AFFINITY_MODE_UNIFIED
+    # Weight of an endpoint's live workload in the "unified" score. 1.0 puts load on equal footing
+    # with the affinity-discounted prefill cost; 0 makes the unified score affinity-only (longest
+    # prefix wins, load-blind).
+    load_weight: float = 1.0
+    # How much a cached prefix discounts prefill work (default 1.0).
+    overlap_credit: float = 1.0
+    # Weight of the (affinity-discounted) prefill cost in the unified score (default 1.0).
+    prefill_load_scale: float = 1.0
+    # Number of least-loaded endpoints kept by the "load_gated" mode before the affinity
+    # tie-break. Only used when mode="load_gated"; 0 (default) falls back to 2.
+    load_gate_topn: int = 0
+    # Weights for exclusive per-medium matched blocks from kv-conductor.
+    # Defaults ignore Disk when scoring affinity.
+    w_npu: float = 1.0
+    w_cpu: float = 1.0
+    w_disk: float = 0.0
 
 
 @dataclass
@@ -155,22 +373,10 @@ class SchedulerConfig:
     # Weight of the instance average workload in endpoint-first load balancing.
     # 0 means pure global endpoint minimum; small values preserve instance pressure awareness.
     endpoint_instance_score_weight: float = 0.05
-    # --- kv_cache_affinity tunables (affinity + load) ---
-    # Which kv_cache_affinity sub-strategy to use (see KV_AFFINITY_MODES):
-    #   "unified"    - single score fusing affinity and live load, pick the minimum (default).
-    #   "load_gated" - keep the N least-loaded endpoints, then pick the longest cached prefix.
-    kv_affinity_mode: str = KV_AFFINITY_MODE_UNIFIED
-    # Weight of an endpoint's live workload in the "unified" score. 1.0 puts load on equal footing
-    # with the affinity-discounted prefill cost; 0 makes the unified score affinity-only (longest
-    # prefix wins, load-blind).
-    kv_affinity_load_weight: float = 1.0
-    # How much a cached prefix discounts prefill work (default 1.0).
-    kv_affinity_overlap_credit: float = 1.0
-    # Weight of the (affinity-discounted) prefill cost in the unified score (default 1.0).
-    kv_affinity_prefill_load_scale: float = 1.0
-    # Number of least-loaded endpoints kept by the "load_gated" mode before the affinity
-    # tie-break. Only used when kv_affinity_mode="load_gated"; 0 (default) falls back to 2.
-    kv_affinity_load_gate_topn: int = 0
+    # kv_cache_affinity tunables (affinity + load + per-medium weights).
+    kv_affinity: KvAffinityConfig = field(default_factory=KvAffinityConfig)
+    # KV event registration config for kv-conductor.
+    kv_conductor_config: KvConductorConfig = field(default_factory=KvConductorConfig)
 
 
 @dataclass
@@ -187,13 +393,19 @@ class PrometheusMetricsConfig:
 
 
 @dataclass
+class RescheduleConfig:
+    # Cache token IDs so a streaming request can be rescheduled after a transient transport failure.
+    # Engine-side recompute is independent of this switch.
+    enable: bool = False
+
+
+@dataclass
 class ExceptionConfig:
     """Exception handling configuration class"""
 
+    reschedule_config: RescheduleConfig = field(default_factory=RescheduleConfig)
+
     max_retry: int = 5
-    # Cache token IDs so a streaming request can be rescheduled after a transient transport failure.
-    # Engine-side recompute is independent of this switch.
-    reschedule_enabled: bool = True
     transport_max_retry: int | None = None
     retry_delay: float = 0.2
     first_token_timeout: int = 600  # 10 minutes
@@ -206,18 +418,17 @@ class ExceptionConfig:
         return self.transport_max_retry if self.transport_max_retry is not None else self.max_retry
 
     @property
-    def recompute_enabled(self) -> bool:
-        """Deprecated compatibility alias for ``reschedule_enabled``."""
-        return self.reschedule_enabled
+    def reschedule_enabled(self) -> bool:
+        return self.reschedule_config.enable
 
-    @recompute_enabled.setter
-    def recompute_enabled(self, value: bool) -> None:
-        self.reschedule_enabled = value
+    @reschedule_enabled.setter
+    def reschedule_enabled(self, value: bool) -> None:
+        self.reschedule_config.enable = value
 
 
 @dataclass
-class TokenSamplingConfig:
-    """Periodic token-ID and logprob sampling per PD instance group.
+class PrecisionDetectionConfig:
+    """Precision detection configuration for online token/logprob sampling per PD instance group.
 
     For each PD instance group (keyed by D instance ID or P+D instance ID pair),
     at most one full request's token_ids and logprobs are sampled within
@@ -232,6 +443,7 @@ class TokenSamplingConfig:
     # 1 → repetition; >=3 → +garbled; >=5 → +rare characters (requires multiple keys)
     precision_check_enabled: bool = False  # Master switch: enables sampling + precision detection/probe/alarm
     precision_issue_threshold: int = 10  # Consecutive precision anomaly count before triggering probe and alarm
+    precision_clear_threshold: int = 10  # Consecutive valid normal samples before clearing an active alarm
     probe_max_attempts: int = 3  # Number of probe attempts
     probe_timeout_seconds: float = (
         600.0  # Single probe request timeout (seconds); no extra interval between consecutive probes
@@ -272,8 +484,30 @@ class APIKeyConfig:
 
 
 @dataclass
+class MgmtAPIKeyConfig:
+    """Shared-secret authentication for privileged management APIs."""
+
+    enable_api_key: bool = False
+    api_key_file: str = ""
+
+    def load_api_key(self) -> str:
+        """Read the management API key without exposing it in JSON configuration."""
+        try:
+            api_key = Path(self.api_key_file).read_text(encoding=FILE_ENCODING).strip()
+        except OSError as e:
+            raise ValueError(f"Failed to read management API key file '{self.api_key_file}': {e}") from e
+        if not api_key:
+            raise ValueError("Management API key file cannot be empty")
+        if "\n" in api_key or "\r" in api_key:
+            raise ValueError("Management API key file must contain exactly one line")
+        return api_key
+
+
+@dataclass
 class InferenceWorkersConfig:
     num_workers: int = 4  # Number of inference API worker processes; >1 = multiprocess
+    # Base port for per-worker metaserver; 0=disabled. Worker i listens on base+i.
+    worker_metaserver_base_port: int = 12000
 
 
 @dataclass
@@ -312,9 +546,11 @@ class RateLimitConfig:
     max_requests: int = 1000
     window_size: int = 60
     scope: str = "global"
-    skip_paths: list[str] = field(default_factory=_default_rate_limit_skip_paths)
+    skip_paths: list[str] = field(default_factory=default_rate_limit_skip_paths)
     error_message: str = "too many requests, please try again later"
     error_status_code: int = 429
+    # Maximum request body size, in MB (1 MB = 1024*1024 bytes), supports decimal values (e.g., 0.5 means 0.5 MB); <= 0 means no limit.
+    max_request_body_size: float = 0
 
     olc_config_path: str = ""
 
@@ -381,6 +617,10 @@ class PrefillKvEventConfig:
 class CoordinatorConfig:
     """Coordinator configuration class with validation, reload and error handling support"""
 
+    # Tokenize the prompt once and clamp the client output budget before routing.
+    # Applies uniformly to every scheduler type.
+    context_budget_mode: str = CONTEXT_BUDGET_OFF
+
     logging_config: LoggingConfig = field(default_factory=LoggingConfig)
     prometheus_metrics_config: PrometheusMetricsConfig = field(default_factory=PrometheusMetricsConfig)
     exception_config: ExceptionConfig = field(default_factory=ExceptionConfig)
@@ -391,6 +631,7 @@ class CoordinatorConfig:
     etcd_tls_config: TLSConfig = field(default_factory=TLSConfig)
     timeout_config: TimeoutConfig = field(default_factory=TimeoutConfig)
     api_key_config: APIKeyConfig = field(default_factory=APIKeyConfig)
+    mgmt_api_key_config: MgmtAPIKeyConfig = field(default_factory=MgmtAPIKeyConfig)
     rate_limit_config: RateLimitConfig = field(default_factory=RateLimitConfig)
     standby_config: StandbyConfig = field(default_factory=StandbyConfig)
 
@@ -400,7 +641,7 @@ class CoordinatorConfig:
     deploy_config: DeployConfig = field(default_factory=DeployConfig)
     tracer_config: TracerConfig = field(default_factory=TracerConfig)
     prefill_kv_event_config: PrefillKvEventConfig = field(default_factory=PrefillKvEventConfig)
-    token_sampling_config: TokenSamplingConfig = field(default_factory=TokenSamplingConfig)
+    precision_detection_config: PrecisionDetectionConfig = field(default_factory=PrecisionDetectionConfig)
     port_allocator_config: PortAllocatorConfig = field(default_factory=PortAllocatorConfig)
 
     # internal fields
@@ -408,6 +649,7 @@ class CoordinatorConfig:
     last_modified: float | None = field(default=None, init=False)
     _errors: list[str] = field(default_factory=list, init=False)
     worker_index: int | None = field(default=None, repr=False)
+    worker_metaserver_port: int | None = field(default=None, repr=False)
 
     def __post_init__(self):
         """Validate configuration after initialization"""
@@ -438,6 +680,7 @@ class CoordinatorConfig:
                         ]
                         _update_tls_config(tls_configs, cfg, raw)
                         _update_instances_num(cfg, raw)
+                        _redirect_prefill_kv_event_config(cfg, raw)
                         _update_prefill_kv_event_config(cfg, raw)
                         _merge_kv_store_metrics_config(cfg, raw)
         except (json.JSONDecodeError, Exception) as e:
@@ -474,17 +717,17 @@ class CoordinatorConfig:
             exception_config_data = cfg.get("exception_config", {})
 
             def set_deprecated_recompute_enabled(obj, _key, value):
-                if "reschedule_enabled" in exception_config_data:
+                if "reschedule_config" in exception_config_data:
                     logger.warning(
                         "exception_config.recompute_enabled is deprecated and ignored because "
-                        "reschedule_enabled is also configured"
+                        "reschedule_config is also configured"
                     )
                     return
                 logger.warning(
-                    "exception_config.recompute_enabled is deprecated; use reschedule_enabled. "
+                    "exception_config.recompute_enabled is deprecated; use reschedule_config. "
                     "Engine-side recompute is not controlled by Coordinator."
                 )
-                obj.reschedule_enabled = value
+                obj.reschedule_config.enable = value
 
             def ignore_removed_recompute_retry(_obj, _key, _value):
                 logger.warning(
@@ -502,33 +745,7 @@ class CoordinatorConfig:
             # whether the user wrote an "aigw" key in motor_coordinator_config.
             if user_config_data:
                 try:
-                    prefill = user_config_data.get(ConfigKey.MOTOR_ENGINE_PREFILL.value)
-                    decode = user_config_data.get(ConfigKey.MOTOR_ENGINE_DECODE.value)
-                    if prefill and decode:
-                        if AIGW not in cfg:
-                            cfg[AIGW] = {}
-                        prefill_resolver = ConfigResolver(prefill)
-                        cfg[AIGW][AIGW_ID] = prefill_resolver.get_model_name("")
-                        cfg[AIGW][AIGW_OBJECT] = AIGW_OBJECT_MODEL
-                        cfg[AIGW][AIGW_OWNED_BY] = AIGW_OWNED_BY_MOTOR
-                        prefill_engine = normalize_keys(prefill[ENGINE_CONFIG])
-                        decode_engine = normalize_keys(decode[ENGINE_CONFIG])
-
-                        if MAX_MODEL_LEN not in prefill_engine:
-                            raise KeyError(
-                                f"'{MAX_MODEL_LEN}' not found in prefill engine_config. "
-                                f"Available keys: {sorted(prefill_engine.keys())}"
-                            )
-                        if MAX_MODEL_LEN not in decode_engine:
-                            raise KeyError(
-                                f"'{MAX_MODEL_LEN}' not found in decode engine_config. "
-                                f"Available keys: {sorted(decode_engine.keys())}"
-                            )
-
-                        cfg[AIGW][AIGW_P_MAX_SEQLEN] = prefill_engine[MAX_MODEL_LEN]
-                        cfg[AIGW][AIGW_D_MAX_SEQLEN] = decode_engine[MAX_MODEL_LEN]
-                        cfg[AIGW].setdefault(SLO_TTFT, 1000)
-                        cfg[AIGW].setdefault(SLO_TPOT, 50)
+                    _build_aigw_model_metadata(cfg, user_config_data)
                 except Exception as e:
                     logger.warning("Failed to build aigw model metadata: %s", e)
 
@@ -541,6 +758,7 @@ class CoordinatorConfig:
                 ("inference_workers_config", config.inference_workers_config, None),
                 ("timeout_config", config.timeout_config, None),
                 ("api_key_config", config.api_key_config, None),
+                ("mgmt_api_key_config", config.mgmt_api_key_config, None),
                 ("rate_limit_config", config.rate_limit_config, None),
                 ("standby_config", config.standby_config, None),
                 ("etcd_config", config.etcd_config, None),
@@ -551,13 +769,25 @@ class CoordinatorConfig:
                 ("deploy_config", config.deploy_config, None),
                 ("tracer_config", config.tracer_config, None),
                 ("prefill_kv_event_config", config.prefill_kv_event_config, None),
-                ("token_sampling_config", config.token_sampling_config, None),
+                ("precision_detection_config", config.precision_detection_config, None),
                 ("port_allocator_config", config.port_allocator_config, None),
             ]
+
+            if "scheduler_config" in cfg and isinstance(cfg["scheduler_config"], dict):
+                _migrate_legacy_kv_affinity_flat_keys(cfg["scheduler_config"])
 
             for section_name, config_obj, special_handlers in config_mappings:
                 if section_name in cfg:
                     update_config_from_dict(config_obj, cfg[section_name], special_handlers)
+
+            if CONTEXT_BUDGET_MODE in cfg:
+                config.context_budget_mode = cfg[CONTEXT_BUDGET_MODE]
+
+            if "precision_detection_config" not in cfg and "token_sampling_config" in cfg:
+                logger.warning(
+                    "token_sampling_config is deprecated; use precision_detection_config for precision detection."
+                )
+                update_config_from_dict(config.precision_detection_config, cfg["token_sampling_config"])
 
             if "aigw" in cfg:
                 config.aigw_model = dict(cfg["aigw"])
@@ -631,6 +861,7 @@ class CoordinatorConfig:
             self.inference_workers_config.num_workers,
             "num_workers",
         )
+        self._validate_worker_metaserver_ports()
 
         # Validate scheduler score configuration
         self._validate_positive_number(
@@ -638,29 +869,70 @@ class CoordinatorConfig:
             "endpoint_instance_score_weight",
             allow_zero=True,
         )
+        affinity = self.scheduler_config.kv_affinity
         self._validate_positive_number(
-            self.scheduler_config.kv_affinity_load_weight,
-            "kv_affinity_load_weight",
+            affinity.load_weight,
+            "kv_affinity.load_weight",
             allow_zero=True,
         )
         self._validate_positive_number(
-            self.scheduler_config.kv_affinity_overlap_credit,
-            "kv_affinity_overlap_credit",
+            affinity.overlap_credit,
+            "kv_affinity.overlap_credit",
             allow_zero=True,
         )
         self._validate_positive_number(
-            self.scheduler_config.kv_affinity_prefill_load_scale,
-            "kv_affinity_prefill_load_scale",
+            affinity.prefill_load_scale,
+            "kv_affinity.prefill_load_scale",
             allow_zero=True,
         )
         self._validate_positive_number(
-            self.scheduler_config.kv_affinity_load_gate_topn,
-            "kv_affinity_load_gate_topn",
+            affinity.load_gate_topn,
+            "kv_affinity.load_gate_topn",
             allow_zero=True,
         )
-        if self.scheduler_config.kv_affinity_mode not in KV_AFFINITY_MODES:
+        self._validate_positive_number(
+            affinity.w_npu,
+            "kv_affinity.w_npu",
+            allow_zero=True,
+        )
+        self._validate_positive_number(
+            affinity.w_cpu,
+            "kv_affinity.w_cpu",
+            allow_zero=True,
+        )
+        self._validate_positive_number(
+            affinity.w_disk,
+            "kv_affinity.w_disk",
+            allow_zero=True,
+        )
+        if affinity.mode not in KV_AFFINITY_MODES:
+            self._errors.append(f"kv_affinity.mode must be one of {KV_AFFINITY_MODES}, got {affinity.mode!r}")
+        if self.context_budget_mode not in CONTEXT_BUDGET_MODES:
             self._errors.append(
-                f"kv_affinity_mode must be one of {KV_AFFINITY_MODES}, got {self.scheduler_config.kv_affinity_mode!r}"
+                f"context_budget_mode must be one of {CONTEXT_BUDGET_MODES}, got {self.context_budget_mode!r}"
+            )
+        if self.context_budget_mode == CONTEXT_BUDGET_ON:
+            model_path = self.scheduler_config.kv_conductor_config.model_path or getattr(
+                self.prefill_kv_event_config, "model_path", ""
+            )
+            if not model_path:
+                self._errors.append("kv_conductor_config.model_path is required when context_budget_mode='on'")
+            aigw_model = self.get_aigw_models() or {}
+            context_limits = (
+                aigw_model.get(AIGW_P_MAX_SEQLEN),
+                aigw_model.get(AIGW_D_MAX_SEQLEN),
+            )
+            if not any(
+                isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in context_limits
+            ):
+                self._errors.append("aigw.p_max_seqlen or aigw.d_max_seqlen is required when context_budget_mode='on'")
+
+        # Validate kv-conductor query wire encoding
+        valid_query_encodings = ["msgpack", "json"]
+        query_encoding = self.scheduler_config.kv_conductor_config.query_encoding
+        if query_encoding not in valid_query_encodings:
+            self._errors.append(
+                f"kv_conductor_config.query_encoding must be one of {valid_query_encodings}, got {query_encoding!r}"
             )
 
         # Validate host address
@@ -669,6 +941,8 @@ class CoordinatorConfig:
         # Validate rate limit configuration
         self._validate_positive_number(self.rate_limit_config.max_requests, "max_requests")
         self._validate_positive_number(self.rate_limit_config.window_size, "window_size")
+        if self.rate_limit_config.max_request_body_size < 0:
+            self._errors.append("max_request_body_size cannot be negative")
 
         if not (100 <= self.rate_limit_config.error_status_code <= 599):
             self._errors.append("error_status_code must be in range 100-599")
@@ -710,21 +984,26 @@ class CoordinatorConfig:
         self._validate_positive_number(self.etcd_config.etcd_timeout, "etcd_timeout")
         self._validate_ip_or_hostname(self.etcd_config.etcd_host, "etcd_host")
 
-        # Validate token_sampling_config (fields always validated for positive values)
+        # Validate precision_detection_config (fields always validated for positive values)
         self._validate_positive_number(
-            self.token_sampling_config.interval_seconds, "token_sampling_config.interval_seconds"
+            self.precision_detection_config.interval_seconds, "precision_detection_config.interval_seconds"
         )
         self._validate_positive_number(
-            self.token_sampling_config.logprobs_count, "token_sampling_config.logprobs_count"
+            self.precision_detection_config.logprobs_count, "precision_detection_config.logprobs_count"
         )
         self._validate_positive_number(
-            self.token_sampling_config.precision_issue_threshold, "token_sampling_config.precision_issue_threshold"
+            self.precision_detection_config.precision_issue_threshold,
+            "precision_detection_config.precision_issue_threshold",
         )
         self._validate_positive_number(
-            self.token_sampling_config.probe_max_attempts, "token_sampling_config.probe_max_attempts"
+            self.precision_detection_config.precision_clear_threshold,
+            "precision_detection_config.precision_clear_threshold",
         )
         self._validate_positive_number(
-            self.token_sampling_config.probe_timeout_seconds, "token_sampling_config.probe_timeout_seconds"
+            self.precision_detection_config.probe_max_attempts, "precision_detection_config.probe_max_attempts"
+        )
+        self._validate_positive_number(
+            self.precision_detection_config.probe_timeout_seconds, "precision_detection_config.probe_timeout_seconds"
         )
 
         # Note: TLS certificate file validation is handled by the TLS configuration's check_files flag
@@ -738,6 +1017,9 @@ class CoordinatorConfig:
                 self._errors.append("header_name cannot be empty when api_key authentication is enabled")
             if not self.api_key_config.key_prefix:
                 self._errors.append("key_prefix cannot be empty when api_key authentication is enabled")
+
+        if self.mgmt_api_key_config.enable_api_key and not self.mgmt_api_key_config.api_key_file:
+            self._errors.append("api_key_file cannot be empty when management api_key authentication is enabled")
 
         if self._errors:
             error_msg = "Configuration validation failed:\n" + "\n".join(f"  - {error}" for error in self._errors)
@@ -836,18 +1118,25 @@ class CoordinatorConfig:
             "  Scheduler Configuration:\n"
             f"    ├─ Scheduler Type:             {self.scheduler_config.scheduler_type.value}\n"
             f"    ├─ Endpoint Instance Weight:   {self.scheduler_config.endpoint_instance_score_weight}\n"
-            f"    ├─ KV Affinity Mode:           {self.scheduler_config.kv_affinity_mode}\n"
-            f"    ├─ KV Affinity Load Weight:    {self.scheduler_config.kv_affinity_load_weight}\n"
-            f"    └─ KV Affinity Load Gate TopN: {self.scheduler_config.kv_affinity_load_gate_topn}\n"
+            f"    ├─ KV Affinity Mode:           {self.scheduler_config.kv_affinity.mode}\n"
+            f"    ├─ KV Affinity Load Weight:    {self.scheduler_config.kv_affinity.load_weight}\n"
+            f"    ├─ KV Affinity Load Gate TopN: {self.scheduler_config.kv_affinity.load_gate_topn}\n"
+            f"    ├─ KV Affinity W NPU:          {self.scheduler_config.kv_affinity.w_npu}\n"
+            f"    ├─ KV Affinity W CPU:          {self.scheduler_config.kv_affinity.w_cpu}\n"
+            f"    ├─ KV Affinity W Disk:         {self.scheduler_config.kv_affinity.w_disk}\n"
+            f"    └─ Context Budget Mode:        {self.context_budget_mode}\n"
             "\n"
             "  Multiprocess (Inference Workers):\n"
-            f"    └─ Num Workers: {self.inference_workers_config.num_workers}\n"
+            f"    ├─ Num Workers: {self.inference_workers_config.num_workers}\n"
+            f"    └─ Worker Metaserver Base: "
+            f"{self.inference_workers_config.worker_metaserver_base_port or 'disabled'}\n"
             "\n"
             "  Security:\n"
             f"    ├─ Infer TLS:           {'Enabled' if self.infer_tls_config.enable_tls else 'Disabled'}\n"
             f"    ├─ Management TLS:      {'Enabled' if self.mgmt_tls_config.enable_tls else 'Disabled'}\n"
             f"    ├─ Etcd TLS:            {'Enabled' if self.etcd_tls_config.enable_tls else 'Disabled'}\n"
             f"    ├─ API Key Auth:        {'Enabled' if self.api_key_config.enable_api_key else 'Disabled'}\n"
+            f"    ├─ Mgmt API Key Auth:   {'Enabled' if self.mgmt_api_key_config.enable_api_key else 'Disabled'}\n"
             f"    └─ Rate Limiting:       {'Enabled' if self.rate_limit_config.enable_rate_limit else 'Disabled'}\n"
             "\n"
             "  High Availability:\n"
@@ -872,6 +1161,18 @@ class CoordinatorConfig:
             self._errors.append(f"{field_name} cannot be negative")
         elif not allow_zero and value <= 0:
             self._errors.append(f"{field_name} must be greater than 0")
+
+    def _validate_worker_metaserver_ports(self) -> None:
+        """Allow 0 (disabled); otherwise each worker port must fit in 1-65535."""
+        base_port = self.inference_workers_config.worker_metaserver_base_port
+        if base_port == 0:
+            return
+        if not isinstance(base_port, int) or isinstance(base_port, bool) or base_port < 1:
+            self._errors.append("worker_metaserver_base_port must be 0 or a TCP port in 1-65535")
+            return
+        last_port = base_port + self.inference_workers_config.num_workers - 1
+        if last_port > 65535:
+            self._errors.append("worker_metaserver_base_port + num_workers - 1 must be in range 1-65535")
 
     def _validate_port_range(self, port: int, field_name: str) -> None:
         """Validate that a port number is in valid range (1-65535)"""

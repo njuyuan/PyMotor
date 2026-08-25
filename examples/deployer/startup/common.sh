@@ -97,42 +97,43 @@ if [ -n "$ENABLE_GEN_CERT" ] && [ "$ENABLE_GEN_CERT" = "true" ]; then
 fi
 
 setup_motor_log_path() {
-    if [ -n "$MOTOR_LOG_ROOT_PATH" ] && [ -n "$MODEL_NAME" ] && [ -n "$SERVICE_ID" ]; then
-        chmod 750 "$MOTOR_LOG_ROOT_PATH"
-        if [ ! -d "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/motor" ]; then
-            mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/motor"
-        fi
+    # Default aligns with env.json motor_common_env.MOTOR_LOG_ROOT_PATH
+    MOTOR_LOG_ROOT_PATH="${MOTOR_LOG_ROOT_PATH:-/root/ascend/log}"
+    if [ -n "$MODEL_NAME" ] && [ -n "$SERVICE_ID" ]; then
+        mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH"
+        mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/motor"
         export MOTOR_LOG_PATH="$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/motor"
     fi
 }
 
 setup_ascend_work_path() {
-    if [ -n "$MOTOR_LOG_ROOT_PATH" ] && [ -n "$MODEL_NAME" ] && [ -n "$SERVICE_ID" ]; then
-        chmod 750 "$MOTOR_LOG_ROOT_PATH"
-        if [ ! -d "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_work_path" ];then
-            mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_work_path"
-        fi
+    MOTOR_LOG_ROOT_PATH="${MOTOR_LOG_ROOT_PATH:-/root/ascend/log}"
+    if [ -n "$MODEL_NAME" ] && [ -n "$SERVICE_ID" ]; then
+        mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH"
+        mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_work_path"
         export ASCEND_WORK_PATH="$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_work_path"
     fi
 }
 
 setup_ascend_cache_path() {
-    if [ -n "$MOTOR_LOG_ROOT_PATH" ] && [ -n "$MODEL_NAME" ] && [ -n "$SERVICE_ID" ]; then
-        chmod 750 "$MOTOR_LOG_ROOT_PATH"
-        if [ ! -d "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_cache_path" ];then
-            mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_cache_path"
-        fi
+    MOTOR_LOG_ROOT_PATH="${MOTOR_LOG_ROOT_PATH:-/root/ascend/log}"
+    if [ -n "$MODEL_NAME" ] && [ -n "$SERVICE_ID" ]; then
+        mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH"
+        mkdir -p -m 750 "$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_cache_path"
         export ASCEND_CACHE_PATH="$MOTOR_LOG_ROOT_PATH/$MODEL_NAME/$SERVICE_ID/ascend_cache_path"
     fi
 }
 
-apply_shuffle_safetensors_patch() {
-    local patch_script="${MOTOR_PATCH_ROOT}/patch_apply_shuffle_safetensors.py"
+apply_patches() {
+    local patch_script="${MOTOR_PATCH_ROOT}/patch_apply.py"
     if [ ! -f "$patch_script" ]; then
-        echo "Warning: shuffle safetensors patch script not found: $patch_script"
+        echo "Warning: patch orchestrator not found: $patch_script"
         return 0
     fi
-    python3 "$patch_script"
+    if ! python3 "$patch_script"; then
+        echo "ERROR: patch application failed (see log above); KV events may be silently dropped"
+        return 1
+    fi
 }
 
 setup_jemalloc() {
@@ -181,33 +182,53 @@ sync_user_config() {
 }
 
 sync_mmc_local_config() {
-    # ConfigMap files are symlinks; memcache rejects symlinks, so copy to a real file.
-    # dram.size, max.dram.size, and protocol are set at runtime by daemon.py.
-    local mmc_dst="$CONFIG_PATH/mmc-local.conf"
+    # ConfigMap files are symlinks; memcache rejects symlinks, so copy to real files.
+    # Sync both templates unconditionally — the daemon selects the right path at runtime.
+    _sync_one_mmc_conf() {
+        local _template="$1"
+        local _dst="$CONFIG_PATH/mmc-$_template.conf"
+        local _src="$CONFIGMAP_PATH/kv_store_backends.memcache.mmc-$_template.conf"
 
-    # Single unified template — protocol (rdma/sdma) chosen by Python daemon
-    local mmc_src="$CONFIGMAP_PATH/kv_store_backends.memcache.mmc-local.conf"
+        if [ ! -f "$_src" ]; then
+            echo "Warning: mmc config template not found ($_src)"
+            return 1
+        fi
 
-    if [ ! -f "$mmc_src" ]; then
-        echo "Warning: mmc local config not found in ConfigMap ($mmc_src)"
-        return
-    fi
+        if [ ! -f "$_dst" ] || ! cmp -s "$_src" "$_dst"; then
+            cp -f "$_src" "$_dst"
+            chmod 640 "$_dst"
+        fi
 
-    # Copy to real file (vLLM / in-process LocalService reads this)
-    if [ ! -f "$mmc_dst" ] || ! cmp -s "$mmc_src" "$mmc_dst"; then
-        cp -f "$mmc_src" "$mmc_dst"
-        chmod 640 "$mmc_dst"
-    fi
-    export MMC_LOCAL_CONFIG_PATH="$mmc_dst"
+        # Replace hardcoded DNS name with the actual K8s service FQDN
+        if [ -n "$KVS_MASTER_SERVICE" ]; then
+            local _host="$KVS_MASTER_SERVICE"
+            if [[ "$_host" == *:* && "$_host" != \[*\] ]]; then
+                _host="[$_host]"
+            fi
+            sed -E -i.bak "s|tcp://[^[:space:]]+:([0-9]+)|tcp://${_host}:\1|g" "$_dst"
+            rm -f "${_dst}.bak"
+        fi
 
-    echo "MMC_LOCAL_CONFIG_PATH=$mmc_dst"
+        # Replace backend_id placeholder with the Pod IP (kv_event node identity).
+        # On non-K8s (bare-metal) deploys POD_IP may be unset: replace with an
+        # empty value instead of leaving the literal "<POD_IP>" — memcache then
+        # falls back to MMC_LOCAL_SERVICE_BACKEND_ID / logs a warning, rather
+        # than broadcasting "<POD_IP>" as a bogus backend_id that silently
+        # breaks IpOnly matching.
+        local _backend_id="${POD_IP:-}"
+        sed -E -i.bak "s|^(ock\.mmc\.local_service\.backend_id)\s*=.*|\1 = ${_backend_id}|" "$_dst"
+        rm -f "${_dst}.bak"
+    }
 
-    # Replace hardcoded DNS name with the actual K8s service FQDN
-    if [ -n "$KVS_MASTER_SERVICE" ]; then
-        sed -i "s|tcp://[^:]*:|tcp://${KVS_MASTER_SERVICE}:|g" "$mmc_dst"
-    fi
+    _sync_one_mmc_conf "local-inprocess" || return
+    _sync_one_mmc_conf "local-standalone"
+
+    # Default path for vLLM workers; standalone LS overrides at runtime.
+    export MMC_LOCAL_CONFIG_PATH="$CONFIG_PATH/mmc-local-inprocess.conf"
+    echo "MMC_LOCAL_CONFIG_PATH=$MMC_LOCAL_CONFIG_PATH"
 
 }
+
 
 sync_user_config
 if [ -f "$USER_CONFIG_FILE" ]; then

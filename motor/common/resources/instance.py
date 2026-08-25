@@ -340,10 +340,38 @@ class Instance(BaseModel):
             return True
 
     def is_all_endpoints_ready(self) -> bool:
+        """Return whether routable endpoints and their headless workers are ready.
+
+        Headless PCP workers expose no HTTP readiness endpoint. Their
+        ``WAIT2START`` status confirms process liveness without advertising a
+        routable service; the non-headless master remains the readiness gate.
+        """
+        with self._lock:
+            has_routable_endpoint = False
+            for pod_endpoints in self.endpoints.values():
+                for endpoint in pod_endpoints.values():
+                    if endpoint.headless:
+                        if endpoint.status not in (EndpointStatus.NORMAL, EndpointStatus.WAIT2START):
+                            return False
+                        continue
+                    has_routable_endpoint = True
+                    if endpoint.status != EndpointStatus.NORMAL:
+                        return False
+            return has_routable_endpoint
+
+    def is_all_endpoints_heartbeat_fresh(self, timeout: float = DEFAULT_ACTIVE_HEARTBEAT_TIMEOUT) -> bool:
+        """True when every endpoint's last heartbeat is within ``timeout`` seconds.
+
+        Complements ``is_all_endpoints_ready``: the status field alone goes
+        stale when a NodeManager dies (nobody updates its endpoints), so an
+        instance must not flip ACTIVE on a lone surviving NodeManager's
+        heartbeat while another NodeManager's heartbeats have timed out.
+        """
+        now = time.time()
         with self._lock:
             for pod_endpoints in self.endpoints.values():
                 for endpoint in pod_endpoints.values():
-                    if endpoint.status != EndpointStatus.NORMAL:
+                    if not endpoint.is_alive(now, timeout):
                         return False
             return True
 
@@ -415,9 +443,9 @@ class Instance(BaseModel):
                 return True
             else:
                 # Pod sending heartbeat for an IP not registered in this instance's
-                # endpoints (e.g. stale engine-server after scale-down / pod eviction).
-                # The caller raises HTTPException so the engine-server knows to
-                # re-register.  Throttle to avoid flooding the log every heartbeat cycle.
+                # endpoints (e.g. a stale NodeManager after scale-down / Pod eviction).
+                # The caller raises HTTPException so the NodeManager knows to
+                # re-register. Throttle to avoid flooding the log every heartbeat cycle.
                 _rl.error_window(
                     f"hb_unknown_ip:{self.id}:{ip}",
                     "Instance %s not found endpoints for pod_ip %s" % (self.id, ip),

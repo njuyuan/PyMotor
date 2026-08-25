@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 # MindIE is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
@@ -18,6 +16,8 @@ Using FastAPI TestClient for testing
 # pylint: disable=attribute-defined-outside-init,reimported
 
 import json
+import os
+import tempfile
 import pytest
 from fastapi.testclient import TestClient
 from fastapi.responses import JSONResponse
@@ -28,16 +28,18 @@ from fastapi import FastAPI
 
 from motor.common.standby.standby_manager import StandbyRole, StandbyManager
 from motor.coordinator.api_server.management_server import ManagementServer
+from motor.coordinator.domain.instance_manager import InstanceIdConflictError
 from motor.coordinator.domain.probe import RoleHeartbeatResult
 from motor.coordinator.api_server.inference_server import InferenceServer, _validate_anthropic_request
 from motor.coordinator.domain.request_manager import RequestManager
 from motor.config.coordinator import CoordinatorConfig, RateLimitConfig
 from motor.coordinator.domain import InstanceReadiness
 from motor.common.http.key_encryption import encrypt_api_key, set_default_key_encryption_by_name
+from motor.common.resources import Endpoint, Instance, InsStatus, PDRole
 from motor.coordinator.models.constants import OpenAIField
 from motor.coordinator.middleware.fastapi_middleware import (
     SimpleRateLimitMiddleware,
-    create_simple_rate_limit_middleware,
+    RateLimitConfigHolder,
 )
 
 
@@ -81,18 +83,25 @@ def create_unified_app_for_test(
     if not getattr(unified.state, "request_manager", None):
         unified.state.request_manager = inf._request_manager
     if rate_limit_config and rate_limit_config.enable_rate_limit:
-        middleware = create_simple_rate_limit_middleware(
-            app=unified,
-            max_requests=rate_limit_config.max_requests,
-            window_size=rate_limit_config.window_size,
-        )
-        unified.add_middleware(
-            SimpleRateLimitMiddleware,
-            rate_limiter=middleware.rate_limiter,
+        from motor.coordinator.middleware.rate_limiter import SimpleRateLimiter
+
+        holder = RateLimitConfigHolder(
             skip_paths=rate_limit_config.skip_paths,
             error_message=rate_limit_config.error_message,
             error_status_code=rate_limit_config.error_status_code,
+            max_request_body_size=rate_limit_config.max_request_body_size,
         )
+        rate_limiter = SimpleRateLimiter(
+            max_requests=rate_limit_config.max_requests,
+            window_size=rate_limit_config.window_size,
+        )
+        holder.rate_limiter = rate_limiter
+        unified.add_middleware(
+            SimpleRateLimitMiddleware,
+            rate_limiter=rate_limiter,
+            config_holder=holder,
+        )
+        inf._rate_limit_config = holder
     return unified
 
 
@@ -164,21 +173,26 @@ class TestCoordinatorServer:
         im_instance.has_required_instances.return_value = True
         im_instance.get_required_instances_status.return_value = InstanceReadiness.REQUIRED_MET
         im_instance.refresh_instances = AsyncMock(return_value=None)
+        im_instance.validate_refresh_instances = AsyncMock(return_value=None)
+        im_instance.snapshot_instances = AsyncMock(return_value=[])
         im_mock_cls.return_value = im_instance
 
         # Mock handle_request to return appropriate JSON response
-        async def mock_handle_request(request, config, scheduler=None, request_manager=None):
+        async def mock_handle_request(request, config, scheduler=None, request_manager=None, request_json=None):
             """Mock handle_request that returns JSON response matching test expectations"""
-            try:
-                # Try to get JSON from request (cached if already parsed)
-                body_json = await request.json()
-            except Exception:
-                # Fallback: try to read body directly
+            if request_json is not None:
+                body_json = request_json
+            else:
                 try:
-                    request_body = await request.body()
-                    body_json = json.loads(request_body.decode("utf-8"))
+                    # Try to get JSON from request (cached if already parsed)
+                    body_json = await request.json()
                 except Exception:
-                    body_json = {}
+                    # Fallback: try to read body directly
+                    try:
+                        request_body = await request.body()
+                        body_json = json.loads(request_body.decode("utf-8"))
+                    except Exception:
+                        body_json = {}
 
             # Extract input_data based on request type
             input_data = ""
@@ -200,17 +214,42 @@ class TestCoordinatorServer:
                 request_type = "completions"
             elif request.url.path.endswith("/chat/completions"):
                 request_type = "chat_completions"
+            elif request.url.path.endswith("/responses"):
+                request_type = "responses"
 
             # Generate request_id (simulate)
             import hashlib
 
             request_id = f"req-{hashlib.md5(str(body_json).encode()).hexdigest()[:8]}"
 
-            response_data = {
-                "request_id": request_id,
-                "status": "success",
-                "data": {"input_data": input_data, "is_stream": bool(is_stream), "request_type": request_type},
-            }
+            # /v1/responses returns OpenAI-native response format (engine passthrough)
+            if request_type == "responses":
+                import time
+
+                response_data = {
+                    "id": request_id,
+                    "object": "response",
+                    "created": int(time.time()),
+                    "model": body_json.get("model", ""),
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": str(body_json.get("input", "")),
+                                }
+                            ],
+                        }
+                    ],
+                }
+            else:
+                response_data = {
+                    "request_id": request_id,
+                    "status": "success",
+                    "data": {"input_data": input_data, "is_stream": bool(is_stream), "request_type": request_type},
+                }
 
             return JSONResponse(content=response_data)
 
@@ -385,6 +424,68 @@ class TestCoordinatorServer:
         data = response.json()
         assert data["service"] == "Motor Coordinator Management Server"
         assert data["version"] == "1.0.0"
+        assert "GET /instances" in data["endpoints"]
+
+    def test_list_instances_empty(self):
+        response = self.mgmt_client.get("/instances")
+        assert response.status_code == 200
+        data = response.json()
+        assert data == {"count": 0, "instances": []}
+
+    def test_management_api_key_protects_privileged_routes_but_not_probes(self):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False) as key_file:
+            key_file.write("test-management-key\n")
+            api_key_file = key_file.name
+        try:
+            config = CoordinatorConfig()
+            config.mgmt_api_key_config.enable_api_key = True
+            config.mgmt_api_key_config.api_key_file = api_key_file
+            server = ManagementServer(config=config)
+            client = TestClient(server.management_app)
+
+            assert client.get("/startup").status_code == 200
+            assert client.get("/instances").status_code == 401
+            assert client.get("/instances", headers={"X-Motor-Management-Key": "wrong"}).status_code == 403
+            assert (
+                client.get("/instances", headers={"X-Motor-Management-Key": "test-management-key"}).status_code == 200
+            )
+            assert client.post("/instances/refresh", json={}).status_code == 401
+        finally:
+            os.remove(api_key_file)
+
+    def test_list_instances_summarizes_registered_instances(self):
+        endpoint = Endpoint(id=0, ip="10.0.0.1", business_port="8000", headless=False)
+        instance = Instance(
+            job_name="qwen-prefill-10.0.0.1-8000",
+            model_name="Qwen3-8B",
+            id=42,
+            role=PDRole.ROLE_P,
+            status=InsStatus.ACTIVE,
+            endpoints={"10.0.0.1": {0: endpoint}},
+        )
+        decode = Instance(
+            job_name="qwen-decode-10.0.0.2-8000",
+            model_name="Qwen3-8B",
+            id=7,
+            role=PDRole.ROLE_D,
+            status=InsStatus.ACTIVE,
+            endpoints={"10.0.0.2": {0: Endpoint(id=0, ip="10.0.0.2", business_port="8000")}},
+        )
+        self.coordinator_server.instance_manager.snapshot_instances = AsyncMock(return_value=[instance, decode])
+
+        response = self.mgmt_client.get("/instances")
+        assert response.status_code == 200
+        data = response.json()
+        assert data["count"] == 2
+        assert [item["role"] for item in data["instances"]] == ["decode", "prefill"]
+        assert data["instances"][1] == {
+            "id": 42,
+            "role": "prefill",
+            "job_name": "qwen-prefill-10.0.0.1-8000",
+            "model_name": "Qwen3-8B",
+            "status": "active",
+            "endpoints": [{"id": 0, "ip": "10.0.0.1", "business_port": "8000", "headless": False}],
+        }
 
     def test_list_models_exception(self):
         """Test list_models endpoints"""
@@ -507,6 +608,39 @@ class TestCoordinatorServer:
             assert "input_data" in data["data"], "Response data missing input_data"
             assert "is_stream" in data["data"], "Response data missing is_stream"
             assert "request_type" in data["data"], "Response data missing request_type"
+
+    def test_openai_responses_api(self):
+        """Test OpenAI Responses API — standard /v1/responses path.
+
+        The Coordinator is a transparent proxy for /v1/responses:
+        it accepts the request and forwards it to the backend engine
+        (e.g. vLLM 0.22+), which returns the OpenAI-native format.
+        The Coordinator does NOT wrap the response in request_id/status/data.
+        """
+        response = self.openai_client.post(
+            "/v1/responses",
+            json={
+                "model": "gpt-4o-mini",
+                "input": "Hello there!",
+                "max_tokens": 64,
+            },
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+
+        assert response.status_code == 200, f"Responses API failed: {response.status_code}"
+
+        data = response.json()
+        # OpenAI-native response format: id, object, created, model, output
+        assert "id" in data, "Response missing id"
+        assert "object" in data, "Response missing object"
+        assert data["object"] == "response", f"Expected object='response', got '{data['object']}'"
+        assert "created" in data, "Response missing created"
+        assert "model" in data, "Response missing model"
+        assert "output" in data, "Response missing output"
+        assert isinstance(data["output"], list), "output must be an array"
+        assert len(data["output"]) > 0, "output must not be empty"
+        assert data["output"][0]["type"] == "message"
+        assert data["output"][0]["role"] == "assistant"
 
     def test_streaming_requests(self):
         """Test streaming requests"""
@@ -690,21 +824,13 @@ class TestFastAPIMiddleware:
 
     def setup_method(self):
         """Setup test fixtures"""
-        from motor.coordinator.middleware.fastapi_middleware import (
-            SimpleRateLimitMiddleware,
-            SimpleRateLimitConfig,
-            load_rate_limit_config,
-            create_simple_rate_limit_middleware,
-        )
+        from motor.coordinator.middleware.fastapi_middleware import SimpleRateLimitMiddleware
         from motor.coordinator.middleware.rate_limiter import SimpleRateLimiter
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
         self.app = FastAPI()
         self.SimpleRateLimitMiddleware = SimpleRateLimitMiddleware
-        self.SimpleRateLimitConfig = SimpleRateLimitConfig
-        self.load_rate_limit_config = load_rate_limit_config
-        self.create_simple_rate_limit_middleware = create_simple_rate_limit_middleware
         self.SimpleRateLimiter = SimpleRateLimiter
         self.TestClient = TestClient
         self._report_alarms_patcher = patch(
@@ -715,125 +841,6 @@ class TestFastAPIMiddleware:
 
     def teardown_method(self):
         self._report_alarms_patcher.stop()
-
-    def test_simple_rate_limit_config(self):
-        """Test SimpleRateLimitConfig dataclass"""
-        config = self.SimpleRateLimitConfig()
-        assert config.enabled is True, "Default enabled should be True"
-        assert config.max_requests == 100, "Default max_requests should be 100"
-        assert config.window_size == 60, "Default window_size should be 60"
-        assert config.scope == "per_ip", "Default scope should be per_ip"
-        assert config.skip_paths is not None, "skip_paths should be initialized"
-        assert "/liveness" in config.skip_paths, "/liveness should be in skip_paths"
-
-    def test_load_rate_limit_config_default(self):
-        """Test load_rate_limit_config with default values"""
-        import os
-
-        # Save original env if exists
-        original_enabled = os.getenv("RATE_LIMIT_ENABLED")
-        original_max = os.getenv("RATE_LIMIT_MAX_REQUESTS")
-        original_window = os.getenv("RATE_LIMIT_WINDOW_SIZE")
-
-        try:
-            # Remove env vars to test defaults
-            if "RATE_LIMIT_ENABLED" in os.environ:
-                del os.environ["RATE_LIMIT_ENABLED"]
-            if "RATE_LIMIT_MAX_REQUESTS" in os.environ:
-                del os.environ["RATE_LIMIT_MAX_REQUESTS"]
-            if "RATE_LIMIT_WINDOW_SIZE" in os.environ:
-                del os.environ["RATE_LIMIT_WINDOW_SIZE"]
-
-            config = self.load_rate_limit_config()
-            assert config.enabled, "Should use default enabled=True"
-            assert config.max_requests == 100, "Should use default max_requests=100"
-            assert config.window_size == 60, "Should use default window_size=60"
-        finally:
-            # Restore original env
-            if original_enabled:
-                os.environ["RATE_LIMIT_ENABLED"] = original_enabled
-            if original_max:
-                os.environ["RATE_LIMIT_MAX_REQUESTS"] = original_max
-            if original_window:
-                os.environ["RATE_LIMIT_WINDOW_SIZE"] = original_window
-
-    def test_load_rate_limit_config_from_env(self):
-        """Test load_rate_limit_config from environment variables"""
-        import os
-
-        # Save original env
-        original_enabled = os.getenv("RATE_LIMIT_ENABLED")
-        original_max = os.getenv("RATE_LIMIT_MAX_REQUESTS")
-        original_window = os.getenv("RATE_LIMIT_WINDOW_SIZE")
-        original_scope = os.getenv("RATE_LIMIT_SCOPE")
-        original_skip_paths = os.getenv("RATE_LIMIT_SKIP_PATHS")
-
-        try:
-            # Set env vars
-            os.environ["RATE_LIMIT_ENABLED"] = "false"
-            os.environ["RATE_LIMIT_MAX_REQUESTS"] = "200"
-            os.environ["RATE_LIMIT_WINDOW_SIZE"] = "30"
-            os.environ["RATE_LIMIT_SCOPE"] = "global"
-            os.environ["RATE_LIMIT_SKIP_PATHS"] = "/liveness,/health"
-
-            config = self.load_rate_limit_config()
-            assert not config.enabled, "Should load enabled from env"
-            assert config.max_requests == 200, "Should load max_requests from env"
-            assert config.window_size == 30, "Should load window_size from env"
-            assert config.scope == "global", "Should load scope from env"
-            assert "/liveness" in config.skip_paths, "Should load skip_paths from env"
-            assert "/health" in config.skip_paths, "Should load skip_paths from env"
-        finally:
-            # Restore original env
-            if original_enabled:
-                os.environ["RATE_LIMIT_ENABLED"] = original_enabled
-            elif "RATE_LIMIT_ENABLED" in os.environ:
-                del os.environ["RATE_LIMIT_ENABLED"]
-            if original_max:
-                os.environ["RATE_LIMIT_MAX_REQUESTS"] = original_max
-            elif "RATE_LIMIT_MAX_REQUESTS" in os.environ:
-                del os.environ["RATE_LIMIT_MAX_REQUESTS"]
-            if original_window:
-                os.environ["RATE_LIMIT_WINDOW_SIZE"] = original_window
-            elif "RATE_LIMIT_WINDOW_SIZE" in os.environ:
-                del os.environ["RATE_LIMIT_WINDOW_SIZE"]
-            if original_scope:
-                os.environ["RATE_LIMIT_SCOPE"] = original_scope
-            elif "RATE_LIMIT_SCOPE" in os.environ:
-                del os.environ["RATE_LIMIT_SCOPE"]
-            if original_skip_paths:
-                os.environ["RATE_LIMIT_SKIP_PATHS"] = original_skip_paths
-            elif "RATE_LIMIT_SKIP_PATHS" in os.environ:
-                del os.environ["RATE_LIMIT_SKIP_PATHS"]
-
-    def test_load_rate_limit_config_from_file(self):
-        """Test load_rate_limit_config from file"""
-        import os
-        import json
-        import tempfile
-
-        # Create temporary config file
-        config_data = {
-            "enabled": False,
-            "max_requests": 300,
-            "window_size": 45,
-            "scope": "per_ip",
-            "error_message": "Custom error message",
-            "error_status_code": 429,
-        }
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            json.dump(config_data, f)
-            config_file = f.name
-
-        try:
-            config = self.load_rate_limit_config(config_file=config_file)
-            assert not config.enabled, "Should load enabled from file"
-            assert config.max_requests == 300, "Should load max_requests from file"
-            assert config.window_size == 45, "Should load window_size from file"
-            assert config.error_message == "Custom error message", "Should load error_message from file"
-        finally:
-            os.unlink(config_file)
 
     def test_rate_limit_middleware_skip_paths(self):
         """Test rate limit middleware skip paths"""
@@ -885,15 +892,6 @@ class TestFastAPIMiddleware:
         assert response.status_code == 200, "Should allow request when error occurs"
         assert middleware.stats["allowed_requests"] > 0, "Should increment allowed_requests on error"
 
-    def test_create_simple_rate_limit_middleware(self):
-        """Test create_simple_rate_limit_middleware function"""
-        middleware = self.create_simple_rate_limit_middleware(app=self.app, max_requests=50, window_size=30)
-
-        assert middleware is not None, "Middleware should be created"
-        assert middleware.rate_limiter.max_requests == 50, "Should set max_requests"
-        assert middleware.rate_limiter.window_size == 30, "Should set window_size"
-        assert middleware.skip_paths is not None, "Should set skip_paths"
-
     def test_rate_limit_middleware_stats(self):
         """Test rate limit middleware statistics"""
 
@@ -928,21 +926,26 @@ class TestCoordinatorServerAdvanced:
         im_instance.has_required_instances.return_value = True
         im_instance.get_required_instances_status.return_value = InstanceReadiness.REQUIRED_MET
         im_instance.refresh_instances = AsyncMock(return_value=None)
+        im_instance.validate_refresh_instances = AsyncMock(return_value=None)
+        im_instance.snapshot_instances = AsyncMock(return_value=[])
         im_mock_cls.return_value = im_instance
 
         # Mock handle_request to return appropriate JSON response
-        async def mock_handle_request(request, config, scheduler=None, request_manager=None):
+        async def mock_handle_request(request, config, scheduler=None, request_manager=None, request_json=None):
             """Mock handle_request that returns JSON response matching test expectations"""
-            try:
-                # Try to get JSON from request (cached if already parsed)
-                body_json = await request.json()
-            except Exception:
-                # Fallback: try to read body directly
+            if request_json is not None:
+                body_json = request_json
+            else:
                 try:
-                    request_body = await request.body()
-                    body_json = json.loads(request_body.decode("utf-8"))
+                    # Try to get JSON from request (cached if already parsed)
+                    body_json = await request.json()
                 except Exception:
-                    body_json = {}
+                    # Fallback: try to read body directly
+                    try:
+                        request_body = await request.body()
+                        body_json = json.loads(request_body.decode("utf-8"))
+                    except Exception:
+                        body_json = {}
 
             # Extract input_data based on request type
             input_data = ""
@@ -964,17 +967,42 @@ class TestCoordinatorServerAdvanced:
                 request_type = "completions"
             elif request.url.path.endswith("/chat/completions"):
                 request_type = "chat_completions"
+            elif request.url.path.endswith("/responses"):
+                request_type = "responses"
 
             # Generate request_id (simulate)
             import hashlib
 
             request_id = f"req-{hashlib.md5(str(body_json).encode()).hexdigest()[:8]}"
 
-            response_data = {
-                "request_id": request_id,
-                "status": "success",
-                "data": {"input_data": input_data, "is_stream": bool(is_stream), "request_type": request_type},
-            }
+            # /v1/responses returns OpenAI-native response format (engine passthrough)
+            if request_type == "responses":
+                import time
+
+                response_data = {
+                    "id": request_id,
+                    "object": "response",
+                    "created": int(time.time()),
+                    "model": body_json.get("model", ""),
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": str(body_json.get("input", "")),
+                                }
+                            ],
+                        }
+                    ],
+                }
+            else:
+                response_data = {
+                    "request_id": request_id,
+                    "status": "success",
+                    "data": {"input_data": input_data, "is_stream": bool(is_stream), "request_type": request_type},
+                }
 
             return JSONResponse(content=response_data)
 
@@ -1040,7 +1068,11 @@ class TestCoordinatorServerAdvanced:
                     "role": "prefill",
                     "endpoints": {
                         "192.168.1.1": {
-                            "0": {"id": 0, "ip": "192.168.1.1", "business_port": "8080", "mgmt_port": "18080"}
+                            "0": {
+                                "id": 0,
+                                "ip": "192.168.1.1",
+                                "business_port": "8080",
+                            }
                         }
                     },
                 }
@@ -1054,6 +1086,73 @@ class TestCoordinatorServerAdvanced:
         assert data["status"] == "success", f"Refresh instances status abnormal: {data}"
         assert "request_id" in data, "Response missing request_id"
         assert "data" in data, "Response missing data field"
+
+    def test_refresh_instances_rejects_duplicate_ids(self):
+        """Duplicate IDs must be rejected before list-to-dict conversion can drop an instance."""
+        instance = {
+            "job_name": "test-job",
+            "model_name": "test-model",
+            "id": 1,
+            "role": "prefill",
+            "endpoints": {},
+        }
+
+        response = self.mgmt_client.post(
+            "/instances/refresh",
+            json={"event": "set", "instances": [instance, {**instance, "job_name": "other-job"}]},
+        )
+
+        assert response.status_code == 400
+        assert "duplicate instance IDs" in response.json()["detail"]
+
+    def test_refresh_instances_returns_409_before_scheduler_on_id_conflict(self):
+        """Existing-state ID collisions are reported as conflicts before Scheduler forwarding."""
+        self.coordinator_server._mgmt.instance_manager.validate_refresh_instances.side_effect = InstanceIdConflictError(
+            "instance ID 1 already belongs to another instance"
+        )
+        scheduler_client = MagicMock()
+        scheduler_client.refresh_instances = AsyncMock()
+        self.coordinator_server._mgmt._scheduler_connection.get_client.return_value = scheduler_client
+        body = {
+            "event": "add",
+            "instances": [
+                {
+                    "job_name": "test-job",
+                    "model_name": "test-model",
+                    "id": 1,
+                    "role": "prefill",
+                    "endpoints": {},
+                }
+            ],
+        }
+
+        response = self.mgmt_client.post("/instances/refresh", json=body)
+
+        assert response.status_code == 409
+        scheduler_client.refresh_instances.assert_not_awaited()
+
+    def test_refresh_instances_does_not_update_mgmt_when_scheduler_rejects(self):
+        """Mgmt mirror must remain unchanged when Scheduler rejects the authoritative update."""
+        scheduler_client = MagicMock()
+        scheduler_client.refresh_instances = AsyncMock(return_value=False)
+        self.coordinator_server._mgmt._scheduler_connection.get_client.return_value = scheduler_client
+        body = {
+            "event": "add",
+            "instances": [
+                {
+                    "job_name": "test-job",
+                    "model_name": "test-model",
+                    "id": 1,
+                    "role": "prefill",
+                    "endpoints": {},
+                }
+            ],
+        }
+
+        response = self.mgmt_client.post("/instances/refresh", json=body)
+
+        assert response.status_code == 503
+        self.coordinator_server._mgmt.instance_manager.refresh_instances.assert_not_awaited()
 
     def test_refresh_instances_empty_body(self):
         """Test refresh_instances with empty body"""
@@ -1091,6 +1190,60 @@ class TestCoordinatorServerAdvanced:
 
         # Should return 400 for no body
         assert response.status_code == 400, f"Expected 400 for no body, got: {response.status_code}"
+
+    def test_precision_alarm_cleared_success(self):
+        """Test precision alarm clear returns dismissed when scheduler state is cleared."""
+        scheduler_client = MagicMock()
+        scheduler_client.dismiss_precision_alarm_state = AsyncMock(return_value=True)
+        self.coordinator_server._mgmt._scheduler_connection.get_client.return_value = scheduler_client
+
+        response = self.mgmt_client.post(
+            "/precision/alarm_cleared",
+            json={"p_instance_id": 1, "d_instance_id": 2},
+        )
+
+        assert response.status_code == 200, f"Expected 200, got: {response.status_code}"
+        data = response.json()
+        assert data["status"] == "success"
+        assert data["data"]["dismissed"] is True
+        scheduler_client.dismiss_precision_alarm_state.assert_awaited_once_with(
+            p_instance_id=1,
+            d_instance_id=2,
+        )
+
+    def test_precision_alarm_cleared_fails_without_scheduler_client(self):
+        """Test precision alarm clear does not report success when scheduler client is unavailable."""
+        self.coordinator_server._mgmt._scheduler_connection.get_client.return_value = None
+
+        response = self.mgmt_client.post(
+            "/precision/alarm_cleared",
+            json={"p_instance_id": 1, "d_instance_id": 2},
+        )
+
+        assert response.status_code == 503, f"Expected 503, got: {response.status_code}"
+
+    def test_precision_alarm_cleared_fails_when_scheduler_rejects(self):
+        """Test precision alarm clear does not report success when scheduler rejects the request."""
+        scheduler_client = MagicMock()
+        scheduler_client.dismiss_precision_alarm_state = AsyncMock(return_value=False)
+        self.coordinator_server._mgmt._scheduler_connection.get_client.return_value = scheduler_client
+
+        response = self.mgmt_client.post(
+            "/precision/alarm_cleared",
+            json={"p_instance_id": 1, "d_instance_id": 2},
+        )
+
+        assert response.status_code == 503, f"Expected 503, got: {response.status_code}"
+
+    def test_precision_alarm_cleared_rejects_non_object_body(self):
+        """Test precision alarm clear returns 400 when body is not a JSON object."""
+        response = self.mgmt_client.post(
+            "/precision/alarm_cleared",
+            content=b"[1, 2]",
+            headers={"Content-Type": "application/json"},
+        )
+
+        assert response.status_code == 400, f"Expected 400, got: {response.status_code}"
 
     def test_create_unified_app(self):
         """Test create_unified_app method"""
@@ -1212,6 +1365,162 @@ class TestCoordinatorServerAdvanced:
 
         assert response.status_code == 400, f"Expected 400 for empty messages, got: {response.status_code}"
 
+    def test_validate_openai_request_empty_messages_manage_false_session_target_rejected(self):
+        """Empty messages must be rejected when manage=false even if a session-targeted edit is present."""
+        invalid_data = {
+            "model": "gpt-3.5-turbo",
+            "messages": [],
+            "agent_hint": {
+                "context_management": {
+                    "manage_request": False,
+                    "edits": [{"type": "evict", "target": "session"}],
+                }
+            },
+        }
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/chat/completions",
+            json=invalid_data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, (
+            f"Expected 400 for empty messages with manage=false + target=session, got: {response.status_code}"
+        )
+        assert "must be a non-empty array" in response.text
+
+    def test_validate_openai_request_empty_messages_manage_true_messages_target_rejected(self):
+        """Empty messages must be rejected when manage=true but target is messages (not session)."""
+        invalid_data = {
+            "model": "gpt-3.5-turbo",
+            "messages": [],
+            "agent_hint": {
+                "context_management": {
+                    "manage_request": True,
+                    "edits": [{"type": "evict", "target": "messages"}],
+                }
+            },
+        }
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/chat/completions",
+            json=invalid_data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, (
+            f"Expected 400 for empty messages with manage=true + target=messages, got: {response.status_code}"
+        )
+        assert "must be a non-empty array" in response.text
+
+    def test_validate_openai_request_empty_messages_manage_true_tools_target_rejected(self):
+        """Empty messages must be rejected when manage=true but target is tools (not session)."""
+        invalid_data = {
+            "model": "gpt-3.5-turbo",
+            "messages": [],
+            "agent_hint": {
+                "context_management": {
+                    "manage_request": True,
+                    "edits": [{"type": "evict", "target": "tools"}],
+                }
+            },
+        }
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/chat/completions",
+            json=invalid_data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, (
+            f"Expected 400 for empty messages with manage=true + target=tools, got: {response.status_code}"
+        )
+        assert "must be a non-empty array" in response.text
+
+    def test_validate_openai_request_empty_messages_manage_true_session_target_allowed(self):
+        """Empty messages is the only valid bypass: manage=true AND target=session."""
+        data = {
+            "model": "gpt-3.5-turbo",
+            "messages": [],
+            "agent_hint": {
+                "context_management": {
+                    "manage_request": True,
+                    "edits": [{"type": "evict", "target": "session"}],
+                }
+            },
+        }
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/chat/completions",
+            json=data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 200, (
+            f"Empty messages with manage=true + target=session must bypass the non-empty check "
+            f"and reach the mocked handle_request (200), got {response.status_code}: {response.text}"
+        )
+
+    def test_validate_openai_request_empty_messages_session_control_allowed(self):
+        """session_control pause/stop/compact/resume must bypass the empty-messages check."""
+        data = {
+            "model": "gpt-3.5-turbo",
+            "messages": [],
+            "agent_hint": {"session_control": {"type": "stop"}},
+        }
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/chat/completions",
+            json=data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 200, (
+            f"Empty messages with session_control must bypass the non-empty check "
+            f"and reach the mocked handle_request (200), got {response.status_code}: {response.text}"
+        )
+
+    def test_validate_openai_request_empty_messages_session_control_start_rejected(self):
+        """'start' carries no context semantics, so empty messages must still be rejected."""
+        data = {
+            "model": "gpt-3.5-turbo",
+            "messages": [],
+            "agent_hint": {"session_control": {"type": "start"}},
+        }
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/chat/completions",
+            json=data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, (
+            f"Expected 400 for empty messages with session_control=start, got: {response.status_code}"
+        )
+
+    def test_validate_openai_request_empty_messages_session_control_invalid_cm_allowed(self):
+        """session_control=stop with an INVALID raw context_management (manage_request=False)
+        must still bypass the empty-messages check.
+
+        Regression: previously the mere presence of ``context_management`` triggered the
+        mutual-exclusion branch in ``_resolve_session_control`` and dropped session_control,
+        so a request like ``session_control=stop`` + ``context_management={manage_request: False}``
+        fell through to plain inference and was rejected for empty messages — silently
+        downgrading the client's ``stop`` intent.
+        """
+        data = {
+            "model": "gpt-3.5-turbo",
+            "messages": [],
+            "agent_hint": {
+                "session_control": {"type": "stop"},
+                "context_management": {"manage_request": False, "edits": [{"type": "evict", "target": "session"}]},
+            },
+        }
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/chat/completions",
+            json=data,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 200, (
+            f"Invalid raw context_management must NOT block session_control=stop; "
+            f"expected 200 (reaches handle_request), got {response.status_code}: {response.text}"
+        )
+
     def test_validate_openai_request_invalid_message_format(self):
         """Test _validate_openai_request with invalid message format"""
         invalid_data = {
@@ -1260,6 +1569,56 @@ class TestCoordinatorServerAdvanced:
         )
 
         assert response.status_code == 400, f"Expected 400 for invalid role, got: {response.status_code}"
+
+    def test_validate_responses_input_empty_array(self):
+        """Test _validate_openai_request rejects empty input array on /v1/responses."""
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/responses",
+            json={"model": "gpt-4o-mini", "input": []},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, f"Expected 400 for empty input array, got: {response.status_code}"
+
+    def test_validate_responses_input_elements_not_dict(self):
+        """Test _validate_openai_request rejects input array with non-dict elements."""
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/responses",
+            json={"model": "gpt-4o-mini", "input": [1, 2, 3]},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, f"Expected 400 for non-dict input elements, got: {response.status_code}"
+
+    def test_validate_responses_input_missing_role_or_content(self):
+        """Test _validate_openai_request rejects input element missing role or content."""
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/responses",
+            json={"model": "gpt-4o-mini", "input": [{"role": "user"}]},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, f"Expected 400 for missing content, got: {response.status_code}"
+
+    def test_validate_responses_input_invalid_role(self):
+        """Test _validate_openai_request rejects input element with invalid role."""
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/responses",
+            json={"model": "gpt-4o-mini", "input": [{"role": "invalid", "content": "x"}]},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 400, f"Expected 400 for invalid role, got: {response.status_code}"
+
+    def test_validate_responses_input_string_is_valid(self):
+        """Test _validate_openai_request accepts string input (non-array) on /v1/responses."""
+        inference_client = TestClient(self.coordinator_server.inference_app)
+        response = inference_client.post(
+            "/v1/responses",
+            json={"model": "gpt-4o-mini", "input": "Hello there!"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valid_api_key}"},
+        )
+        assert response.status_code == 200, f"Expected 200 for string input, got: {response.status_code}"
 
     def test_handle_openai_request_unavailable_instances(self):
         """Test _handle_openai_request when instances are unavailable (503)."""
@@ -1327,11 +1686,23 @@ class TestCoordinatorServerAdvanced:
                     "role": "prefill",
                     "endpoints": {
                         "192.168.1.3": {
-                            "0": {"id": 0, "ip": "192.168.1.3", "business_port": "8080", "mgmt_port": "18080"},
-                            "1": {"id": 1, "ip": "192.168.1.3", "business_port": "8081", "mgmt_port": "18081"},
+                            "0": {
+                                "id": 0,
+                                "ip": "192.168.1.3",
+                                "business_port": "8080",
+                            },
+                            "1": {
+                                "id": 1,
+                                "ip": "192.168.1.3",
+                                "business_port": "8081",
+                            },
                         },
                         "192.168.1.4": {
-                            "2": {"id": 2, "ip": "192.168.1.4", "business_port": "9000", "mgmt_port": "19000"}
+                            "2": {
+                                "id": 2,
+                                "ip": "192.168.1.4",
+                                "business_port": "9000",
+                            }
                         },
                     },
                 }
@@ -1436,11 +1807,8 @@ class TestCoordinatorServerAdvanced:
 
     def test_setup_rate_limiting_with_exception(self):
         """Test setup_rate_limiting exception handling"""
-        # Mock create_simple_rate_limit_middleware to raise exception
-        with patch(
-            "motor.coordinator.middleware.fastapi_middleware.create_simple_rate_limit_middleware"
-        ) as mock_create:
-            mock_create.side_effect = Exception("Test exception")
+        with patch("motor.coordinator.api_server.inference_server.SimpleRateLimiter") as mock_limiter:
+            mock_limiter.side_effect = Exception("Test exception")
             coordinator_server = _TestServerShell(config=CoordinatorConfig())
             coordinator_server.instance_manager = MagicMock()
             coordinator_server.setup_rate_limiting()
@@ -1448,11 +1816,8 @@ class TestCoordinatorServerAdvanced:
 
     def test_create_unified_app_with_exception(self):
         """Test create_unified_app exception handling"""
-        # Mock create_simple_rate_limit_middleware to raise exception
-        with patch(
-            "motor.coordinator.middleware.fastapi_middleware.create_simple_rate_limit_middleware"
-        ) as mock_create:
-            mock_create.side_effect = Exception("Test exception")
+        with patch("motor.coordinator.api_server.inference_server.SimpleRateLimiter") as mock_limiter:
+            mock_limiter.side_effect = Exception("Test exception")
             unified_app = self.coordinator_server.create_unified_app()
             assert unified_app is not None, "Unified app should be created even with exceptions"
 
@@ -1513,21 +1878,13 @@ class TestFastAPIMiddlewareAdvanced:
 
     def setup_method(self):
         """Setup test fixtures"""
-        from motor.coordinator.middleware.fastapi_middleware import (
-            SimpleRateLimitMiddleware,
-            SimpleRateLimitConfig,
-            load_rate_limit_config,
-            create_simple_rate_limit_middleware,
-        )
+        from motor.coordinator.middleware.fastapi_middleware import SimpleRateLimitMiddleware
         from motor.coordinator.middleware.rate_limiter import SimpleRateLimiter
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
         self.app = FastAPI()
         self.SimpleRateLimitMiddleware = SimpleRateLimitMiddleware
-        self.SimpleRateLimitConfig = SimpleRateLimitConfig
-        self.load_rate_limit_config = load_rate_limit_config
-        self.create_simple_rate_limit_middleware = create_simple_rate_limit_middleware
         self.SimpleRateLimiter = SimpleRateLimiter
         self.TestClient = TestClient
         self._report_alarms_patcher = patch(
@@ -1625,44 +1982,6 @@ class TestFastAPIMiddlewareAdvanced:
         # Second request may be rate limited
         response4 = client.get("/test")
         assert response4.status_code in [200, 429], "Second request may be rate limited"
-
-    def test_load_rate_limit_config_file_not_found(self):
-        """Test load_rate_limit_config with non-existent file"""
-        config = self.load_rate_limit_config(config_file="/nonexistent/config.json")
-        assert config is not None, "Should return default config when file not found"
-        assert config.enabled, "Should use default enabled value"
-
-    def test_load_rate_limit_config_invalid_json(self):
-        """Test load_rate_limit_config with invalid JSON file"""
-        import tempfile
-        import os
-
-        # Create temporary file with invalid JSON
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-            f.write("invalid json content")
-            config_file = f.name
-
-        try:
-            config = self.load_rate_limit_config(config_file=config_file)
-            assert config is not None, "Should return default config when JSON is invalid"
-        finally:
-            os.unlink(config_file)
-
-    def test_simple_rate_limit_config_post_init(self):
-        """Test SimpleRateLimitConfig __post_init__"""
-        config = self.SimpleRateLimitConfig()
-        assert config.skip_paths is not None, "skip_paths should be initialized"
-        assert "/liveness" in config.skip_paths, "/liveness should be in skip_paths"
-        assert "/ready" in config.skip_paths, "/ready should be in skip_paths"
-        assert "/metrics" in config.skip_paths, "/metrics should be in skip_paths"
-
-    def test_create_simple_rate_limit_middleware_defaults(self):
-        """Test create_simple_rate_limit_middleware with default parameters"""
-        middleware = self.create_simple_rate_limit_middleware(app=self.app)
-
-        assert middleware is not None, "Middleware should be created"
-        assert middleware.rate_limiter.max_requests == 100, "Should use default max_requests"
-        assert middleware.rate_limiter.window_size == 60, "Should use default window_size"
 
 
 @pytest.mark.asyncio
@@ -1885,14 +2204,19 @@ class TestAnthropicEndpoints:
         im_instance.has_required_instances.return_value = True
         im_instance.get_required_instances_status.return_value = InstanceReadiness.REQUIRED_MET
         im_instance.refresh_instances = AsyncMock(return_value=None)
+        im_instance.validate_refresh_instances = AsyncMock(return_value=None)
+        im_instance.snapshot_instances = AsyncMock(return_value=[])
         im_mock_cls.return_value = im_instance
 
         # Mock handle_request to return appropriate response
-        async def mock_handle_request(request, config, scheduler=None, request_manager=None):
-            try:
-                body_json = await request.json()
-            except Exception:
-                body_json = {}
+        async def mock_handle_request(request, config, scheduler=None, request_manager=None, request_json=None):
+            if request_json is not None:
+                body_json = request_json
+            else:
+                try:
+                    body_json = await request.json()
+                except Exception:
+                    body_json = {}
 
             if "messages" in body_json:
                 json.dumps(body_json["messages"], ensure_ascii=False)

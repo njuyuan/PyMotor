@@ -7,13 +7,22 @@
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
+from __future__ import annotations
+
 import json
 import os
+import re
 import shutil
 import subprocess
 
 import lib.constant as C
-from lib.utils import logger, safe_exec_cmd, load_yaml, pipe_kubectl
+from lib.utils import (
+    get_coordinator_service_name,
+    logger,
+    safe_exec_cmd,
+    load_yaml,
+    pipe_kubectl,
+)
 
 g_controller_service = "mindie-motor-controller-service"
 g_coordinator_service = "mindie-motor-coordinator-mgmt"
@@ -22,19 +31,36 @@ g_coordinator_obs_service = "mindie-motor-coordinator-obs"
 g_kv_store_service = "mindie-motor-kvs-master"
 g_kv_conductor_service = "kv-conductor"
 g_kv_store_enabled = False
+g_kv_store_deploy_pod = True
 g_kv_conductor_enabled = False
 g_kv_cache_store_port = C.DEFAULT_KV_CACHE_STORE_PORT
 g_kv_store_backend = C.DEFAULT_KV_STORE_BACKEND
 g_mmc_config_store_port = C.DEFAULT_MMC_CONFIG_STORE_PORT
 g_mmc_metrics_port = C.DEFAULT_MMC_METRICS_PORT
 g_mmc_local_service_mode = ""  # 空 → 由 common.sh 按硬件默认
-g_mmc_dram_size = ""  # 空 → daemon 使用默认 10GB
 g_engine_base_name = "mindie-server"
 g_generate_yaml_list = []
 g_user_config_path = None
 g_mf_store_service = "mf_store"
 g_mf_store_enabled = False
 g_engine_type = "vllm"
+
+
+def resolve_nodeports_for_yaml_files(
+    deploy_config,
+    yaml_files: list[str] | None = None,
+    dry_run: bool = False,
+) -> None:
+    """Detect cluster NodePort conflicts and rewrite generated yaml before apply."""
+    from lib.nodeport_allocator import resolve_and_rewrite_nodeports
+
+    files = list(yaml_files) if yaml_files is not None else list(g_generate_yaml_list)
+    job_id = deploy_config[C.CONFIG_JOB_ID]
+    resolve_and_rewrite_nodeports(
+        files,
+        job_id,
+        dry_run=dry_run,
+    )
 
 
 def set_user_config_path(path):
@@ -51,8 +77,15 @@ def build_kv_store_env_items():
     if g_kv_store_backend == C.MMC_STORE_BACKEND:
         # memcache C++ layer reads this env var directly at engine startup
         items.append(
-            {C.NAME: C.ENV_MMC_LOCAL_CONFIG_PATH, C.VALUE: C.DEFAULT_MMC_LOCAL_CONFIG_PATH},
+            {
+                C.NAME: C.ENV_MMC_LOCAL_CONFIG_PATH,
+                C.VALUE: C.DEFAULT_MMC_LOCAL_CONFIG_PATH,
+            },
         )
+        if g_mmc_local_service_mode:
+            items.append(
+                {C.NAME: C.ENV_MMC_LOCAL_SERVICE_MODE, C.VALUE: g_mmc_local_service_mode},
+            )
     return items
 
 
@@ -98,13 +131,44 @@ def set_engine_base_name(engine_name):
 
 def update_kv_store_enabled_flag(user_config):
     global g_kv_store_enabled
+    global g_kv_store_deploy_pod
     g_kv_store_enabled = False
+    g_kv_store_deploy_pod = True
 
     engine_section = user_config.get(C.MOTOR_ENGINE_PREFILL_CONFIG) or user_config.get(C.MOTOR_ENGINE_UNION_CONFIG, {})
     kv_connector = engine_section.get(C.ENGINE_CONFIG, {}).get(C.KV_TRANSFER_CONFIG, {}).get(C.KV_CONNECTOR, "")
     kv_store_cfg = user_config.get(C.KV_CACHE_STORE_CONFIG)
     if kv_connector == C.MULTI_CONNECTOR or (isinstance(kv_store_cfg, dict) and kv_store_cfg):
         g_kv_store_enabled = True
+
+
+def kv_store_reusable(namespace, service_name):
+    """Return True if kv_store Service and at least one Running Pod exist in namespace."""
+    try:
+        kubectl = _get_kubectl_path()
+        run_cmd_get_output([kubectl, "get", "svc", service_name, "-n", namespace, "-o", "name"])
+        pods = run_cmd_get_output(
+            [
+                kubectl,
+                "get",
+                "pods",
+                "-l",
+                f"app={C.KV_STORE_APP_LABEL}",
+                "-n",
+                namespace,
+                "--field-selector",
+                "status.phase=Running",
+                "-o",
+                "name",
+            ]
+        )
+        return bool(pods)
+    except FileNotFoundError:
+        logger.warning("kubectl executable not found, cannot check kv_store reusability")
+        return False
+    except RuntimeError as exc:
+        logger.warning("kubectl command failed while checking kv_store reusability: %s", exc)
+        return False
 
 
 def update_kv_conductor_enabled_flag(user_config):
@@ -160,10 +224,9 @@ def _pick_coordinator_services(docs: list[dict]):
     return result
 
 
-def init_service_domain_name(paths, deploy_config):
+def init_service_domain_name(paths, deploy_config, user_config=None, skip_kv_store=False):
     controller_data = load_yaml(paths["controller_input_yaml"], False)
     coordinator_data = load_yaml(paths["coordinator_input_yaml"], False)
-    kv_store_data = load_yaml(paths["kv_store_input_yaml"], False)
     kv_conductor_data = load_yaml(paths["kv_conductor_input_yaml"], False)
     mf_store_data = load_yaml(paths["mf_store_input_yaml"], False)
 
@@ -174,12 +237,6 @@ def init_service_domain_name(paths, deploy_config):
             break
 
     coord_services = _pick_coordinator_services(coordinator_data)
-
-    kv_store_service_data = None
-    for doc in kv_store_data:
-        if doc.get(C.KIND) == C.SERVICE:
-            kv_store_service_data = doc
-            break
 
     kv_conductor_service_data = None
     for doc in kv_conductor_data:
@@ -201,14 +258,17 @@ def init_service_domain_name(paths, deploy_config):
     mgmt_svc = coord_services.get(1026)
     obs_svc = coord_services.get(1027)
     if infer_svc:
-        set_coordinator_infer_service(f"{infer_svc[C.METADATA][C.NAME]}.{ns}.svc.cluster.local")
+        infer_service_name = get_coordinator_service_name(deploy_config)
+        set_coordinator_infer_service(f"{infer_service_name}.{ns}.svc.cluster.local")
     if mgmt_svc:
         set_coordinator_service(f"{mgmt_svc[C.METADATA][C.NAME]}.{ns}.svc.cluster.local")
     if obs_svc:
         set_coordinator_obs_service(f"{obs_svc[C.METADATA][C.NAME]}.{ns}.svc.cluster.local")
 
-    kv_store_svc_name = kv_store_service_data[C.METADATA][C.NAME]
-    set_kv_store_service(f"{kv_store_svc_name}.{deploy_config[C.CONFIG_JOB_ID]}.svc.cluster.local")
+    if not skip_kv_store:
+        from lib.generator.kv_cache_store import apply_kv_store_service_domain  # pylint: disable=cyclic-import
+
+        apply_kv_store_service_domain(deploy_config, user_config, paths=paths)
     kv_conductor_name = kv_conductor_service_data[C.METADATA][C.NAME]
     set_kv_conductor_service(f"{kv_conductor_name}.{deploy_config[C.CONFIG_JOB_ID]}.svc.cluster.local")
     mf_store_name = mf_store_service_data[C.METADATA][C.NAME]
@@ -299,7 +359,11 @@ def get_accelerator_type_from_cluster(hardware_type):
             )
         accelerator_type = _resolve_accelerator_type_from_nodes(nodes, hardware_type)
     else:
-        known = [*sorted(C.HARDWARE_TYPE_A2), *sorted(C.HARDWARE_TYPE_A3), *C.HARDWARE_TYPE_950I_A5]
+        known = [
+            *sorted(C.HARDWARE_TYPE_A2),
+            *sorted(C.HARDWARE_TYPE_A3),
+            *C.HARDWARE_TYPE_950I_A5,
+        ]
         raise ValueError(f"Unknown hardware_type '{hardware_type}'. Supported values: {known}")
 
     logger.info(
@@ -316,7 +380,16 @@ def get_baseline_config_from_configmap(job_id):
     """Get current deployed user_config from cluster ConfigMap. Returns None if CM missing or no user_config."""
     try:
         out = run_cmd_get_output(
-            ["kubectl", "get", "configmap", C.MOTOR_CONFIG_CONFIGMAP_NAME, "-n", job_id, "-o", "json"]
+            [
+                "kubectl",
+                "get",
+                "configmap",
+                C.MOTOR_CONFIG_CONFIGMAP_NAME,
+                "-n",
+                job_id,
+                "-o",
+                "json",
+            ]
         )
         data = json.loads(out)
         if C.DATA not in data or "user_config.json" not in data[C.DATA]:
@@ -383,11 +456,19 @@ def set_services_namespace(service_list, namespace):
         service_data[C.METADATA][C.NAMESPACE] = namespace
 
 
+def prune_metadata_annotations(metadata, key):
+    annotations = metadata.get(C.ANNOTATIONS)
+    if not isinstance(annotations, dict):
+        return
+    annotations.pop(key, None)
+    if not annotations:
+        metadata.pop(C.ANNOTATIONS, None)
+
+
 def apply_sp_block_annotation(metadata, sp_block_num, hardware_type):
     """Apply sp_block annotation based on hardware type"""
     if hardware_type in C.HARDWARE_TYPE_A2:
-        if C.ANNOTATIONS in metadata:
-            del metadata[C.ANNOTATIONS]
+        prune_metadata_annotations(metadata, C.SP_BLOCK)
         return
     annotations = metadata.setdefault(C.ANNOTATIONS, {})
     if C.SP_BLOCK in annotations:
@@ -404,8 +485,7 @@ def apply_sp_block_annotation(metadata, sp_block_num, hardware_type):
 def modify_sp_block_num(data, pd_flag, config):
     hardware_type = config.get(C.HARDWARE_TYPE, C.HARDWARE_TYPE_800I_A2)
     if hardware_type in C.HARDWARE_TYPE_A2:
-        if C.ANNOTATIONS in data[C.SPEC][C.TEMPLATE][C.METADATA]:
-            del data[C.SPEC][C.TEMPLATE][C.METADATA][C.ANNOTATIONS]
+        prune_metadata_annotations(data[C.SPEC][C.TEMPLATE][C.METADATA], C.SP_BLOCK)
         return
     if pd_flag == C.NODE_TYPE_E:
         sp_block_num = int(config[C.SINGER_E_INSTANCES_NUM]) * int(config[C.E_POD_NPU_NUM])
@@ -443,6 +523,13 @@ def _user_config_path_for_configmap(user_config=None, effective_deploy_mode=None
 def create_motor_config_configmap(job_id, user_config=None, effective_deploy_mode=None):
     """Create or update ConfigMap motor-config with all mounted files (scripts + user_config.json)."""
     config_path = _user_config_path_for_configmap(user_config, effective_deploy_mode)
+    os.makedirs(C.OUTPUT_ROOT_PATH, exist_ok=True)
+    coordinator_conflict = os.path.join(C.OUTPUT_ROOT_PATH, C.NODEPORT_CONFLICT_COORDINATOR_FILE)
+    controller_conflict = os.path.join(C.OUTPUT_ROOT_PATH, C.NODEPORT_CONFLICT_CONTROLLER_FILE)
+    for path in (coordinator_conflict, controller_conflict):
+        if not os.path.exists(path):
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("")
     apply_configmap(
         [
             "kubectl",
@@ -460,7 +547,8 @@ def create_motor_config_configmap(job_id, user_config=None, effective_deploy_mod
             f"--from-file=kv_store_backends.mooncake.mooncake.sh=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/mooncake/mooncake.sh",
             f"--from-file=kv_store_backends.memcache.memcache.sh=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/memcache.sh",
             f"--from-file=kv_store_backends.memcache.memcache_meta_service.py=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/memcache_meta_service.py",
-            f"--from-file=kv_store_backends.memcache.mmc-local.conf=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/mmc-local.conf",
+            f"--from-file=kv_store_backends.memcache.mmc-local-inprocess.conf=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/mmc-local-inprocess.conf",
+            f"--from-file=kv_store_backends.memcache.mmc-local-standalone.conf=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/mmc-local-standalone.conf",
             f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/kv_conductor.sh",
             f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/mf_store.sh",
             f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/all_combine_in_single_container.sh",
@@ -469,6 +557,8 @@ def create_motor_config_configmap(job_id, user_config=None, effective_deploy_mod
             "--from-file=./prestop/prestop.sh",
             "--from-file=./prestop/prestop.py",
             f"--from-file=user_config.json={config_path}",
+            f"--from-file={C.NODEPORT_CONFLICT_COORDINATOR_FILE}={coordinator_conflict}",
+            f"--from-file={C.NODEPORT_CONFLICT_CONTROLLER_FILE}={controller_conflict}",
             "-n",
             job_id,
         ]
@@ -484,6 +574,11 @@ def exec_all_kubectl_multi(
     """Execute kubectl commands for multi-deployment or infer-service-set mode."""
     job_id = deploy_config[C.CONFIG_JOB_ID]
     out_deploy_yaml_path = C.OUTPUT_ROOT_PATH
+
+    # Resolve NodePorts before any cluster mutation (configmap / apply).
+    # Also cover --update_instance_num: same kubectl entry as deploy.
+    resolve_nodeports_for_yaml_files(deploy_config, g_generate_yaml_list)
+
     create_motor_config_configmap(job_id, user_config=user_config, effective_deploy_mode=deploy_mode_arg)
 
     if baseline_config is None:
@@ -500,8 +595,136 @@ def exec_all_kubectl_multi(
 def exec_all_kubectl_singer(deploy_config, yaml_file):
     """Execute kubectl commands for single container deployment."""
     job_id = deploy_config[C.CONFIG_JOB_ID]
+    # Resolve NodePorts before any cluster mutation (configmap / apply).
+    resolve_nodeports_for_yaml_files(deploy_config, [yaml_file])
     create_motor_config_configmap(job_id)
     safe_exec_cmd(["kubectl", "apply", "-f", yaml_file, "-n", job_id])
+
+
+def get_engine_deployment_name(node_type, index):
+    return f"{g_engine_base_name}-{node_type}{index}"
+
+
+def delete_engine_deployment(job_id, node_type, index, yaml_path):
+    deployment_name = get_engine_deployment_name(node_type, index)
+    safe_exec_cmd(
+        [
+            "kubectl",
+            "delete",
+            "deployment",
+            deployment_name,
+            "-n",
+            job_id,
+            "--ignore-not-found=true",
+        ]
+    )
+    if os.path.exists(yaml_path):
+        os.remove(yaml_path)
+
+
+def get_pending_engine_instance_indices(job_id, node_type):
+    """Return indices whose pods are Pending, or None when the query fails."""
+    pod_index_pattern = re.compile(rf"^{re.escape(g_engine_base_name)}-{re.escape(node_type)}(\d+)(?:-|$)")
+    try:
+        kubectl = _get_kubectl_path()
+        stdout = run_cmd_get_output([kubectl, "get", "pods", "-n", job_id, "-o", "json"], timeout=30)
+        pods_data = json.loads(stdout)
+    except (RuntimeError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to get pod status: %s, skip pending priority", exc)
+        return None
+
+    pending_indices = set()
+    for item in pods_data.get("items", []):
+        pod_name = item.get("metadata", {}).get("name", "")
+        phase = item.get("status", {}).get("phase", "")
+        match = pod_index_pattern.search(pod_name)
+        if match and phase == "Pending":
+            pending_indices.add(int(match.group(1)))
+    return pending_indices
+
+
+def _scale_in_delete_priority(index, pending_indices):
+    """Lower sort key means delete first: Pending before Running, high index before low."""
+    tier = 0 if index in pending_indices else 1
+    return (tier, -index)
+
+
+def compute_scale_in_delete_indices(existing_indices, target_total, pending_indices, num_to_delete):
+    """Pick indices to remove from the live cluster index set."""
+    if num_to_delete <= 0:
+        return []
+
+    return sorted(
+        existing_indices,
+        key=lambda idx: _scale_in_delete_priority(idx, pending_indices),
+    )[:num_to_delete]
+
+
+def compute_scale_out_add_indices(existing_indices, target_total, num_to_add):
+    """Pick indices to create within [0, target_total)."""
+    if num_to_add <= 0:
+        return []
+
+    missing_indices = [idx for idx in range(target_total) if idx not in existing_indices]
+    return missing_indices[:num_to_add]
+
+
+def get_instance_scale_in_delete_order(job_id, node_type, base, total):
+    """
+    Return engine-instance indices to delete during scale-in.
+
+    Use the live cluster index set as source of truth. Delete priority:
+    1. Pending pods, highest index first
+    2. remaining instances, highest index first
+
+    Fall back to the legacy config-range order when deployment query fails.
+    """
+    if base <= total:
+        return []
+
+    existing_indices = get_existing_engine_instance_indices(job_id, node_type)
+    if existing_indices is None:
+        return list(reversed(range(base)))[: base - total]
+
+    num_to_delete = len(existing_indices) - total
+    if num_to_delete <= 0:
+        return []
+
+    pending_indices = get_pending_engine_instance_indices(job_id, node_type)
+    if pending_indices is None:
+        pending_indices = set()
+
+    return compute_scale_in_delete_indices(existing_indices, total, pending_indices, num_to_delete)
+
+
+def get_existing_engine_instance_indices(job_id, node_type):
+    """Return indices of existing engine Deployments, or None when the query fails."""
+    deployment_pattern = re.compile(rf"^{re.escape(g_engine_base_name)}-{re.escape(node_type)}(\d+)$")
+    try:
+        kubectl = _get_kubectl_path()
+        stdout = run_cmd_get_output([kubectl, "get", "deployments", "-n", job_id, "-o", "json"], timeout=30)
+        deployments_data = json.loads(stdout)
+    except (RuntimeError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to get deployments: %s, use count-based scale-out order", exc)
+        return None
+
+    indices = set()
+    for item in deployments_data.get("items", []):
+        deployment_name = item.get("metadata", {}).get("name", "")
+        match = deployment_pattern.fullmatch(deployment_name)
+        if match:
+            indices.add(int(match.group(1)))
+    return indices
+
+
+def get_instance_scale_out_indices(job_id, node_type, base, total):
+    """Return missing engine indices to create until the target count is reached."""
+    existing_indices = get_existing_engine_instance_indices(job_id, node_type)
+    if existing_indices is None:
+        return list(range(base, total))
+
+    num_to_add = max(0, total - len(existing_indices))
+    return compute_scale_out_add_indices(existing_indices, total, num_to_add)
 
 
 def scale_engine_by_type(deploy_config, baseline_deploy_config, out_deploy_yaml_path, node_type):
@@ -519,14 +742,20 @@ def scale_engine_by_type(deploy_config, baseline_deploy_config, out_deploy_yaml_
         base = bases[1]
     if total < base:
         logger.info("Scale-in %s instance, %s -> %s", node_type, base, total)
-        for index in reversed(range(total, base)):
+        if node_type in (C.NODE_TYPE_P, C.NODE_TYPE_D, C.NODE_TYPE_U):
+            delete_indices = get_instance_scale_in_delete_order(job_id, node_type, base, total)
+        else:
+            delete_indices = list(reversed(range(total, base)))
+        for index in delete_indices:
             yaml_path = os.path.join(out_deploy_yaml_path, f"{g_engine_base_name}_{node_type}{index}.yaml")
-            safe_exec_cmd(["kubectl", "delete", "-f", yaml_path, "-n", job_id])
-            if os.path.exists(yaml_path):
-                os.remove(yaml_path)
+            delete_engine_deployment(job_id, node_type, index, yaml_path)
     if total > base:
         logger.info("Scale-out %s instance, %s -> %s", node_type, base, total)
-        for index in range(base, total):
+        if node_type in (C.NODE_TYPE_P, C.NODE_TYPE_D, C.NODE_TYPE_U):
+            scale_out_indices = get_instance_scale_out_indices(job_id, node_type, base, total)
+        else:
+            scale_out_indices = list(range(base, total))
+        for index in scale_out_indices:
             yaml_path = os.path.join(out_deploy_yaml_path, f"{g_engine_base_name}_{node_type}{index}.yaml")
             safe_exec_cmd(["kubectl", "apply", "-f", yaml_path, "-n", job_id])
 
@@ -541,14 +770,18 @@ def scale_engine_e_by_type(deploy_config, baseline_deploy_config, out_deploy_yam
     if total < base:
         logger.info("Scale-in %s instance, %s -> %s", C.NODE_TYPE_E, base, total)
         for index in reversed(range(total, base)):
-            yaml_path = os.path.join(out_deploy_yaml_path, f"{g_engine_base_name}_{C.NODE_TYPE_E}{index}.yaml")
-            safe_exec_cmd(["kubectl", "delete", "-f", yaml_path, "-n", job_id])
-            if os.path.exists(yaml_path):
-                os.remove(yaml_path)
+            yaml_path = os.path.join(
+                out_deploy_yaml_path,
+                f"{g_engine_base_name}_{C.NODE_TYPE_E}{index}.yaml",
+            )
+            delete_engine_deployment(job_id, C.NODE_TYPE_E, index, yaml_path)
     if total > base:
         logger.info("Scale-out %s instance, %s -> %s", C.NODE_TYPE_E, base, total)
         for index in range(base, total):
-            yaml_path = os.path.join(out_deploy_yaml_path, f"{g_engine_base_name}_{C.NODE_TYPE_E}{index}.yaml")
+            yaml_path = os.path.join(
+                out_deploy_yaml_path,
+                f"{g_engine_base_name}_{C.NODE_TYPE_E}{index}.yaml",
+            )
             safe_exec_cmd(["kubectl", "apply", "-f", yaml_path, "-n", job_id])
 
 

@@ -30,6 +30,7 @@ from motor.config.coordinator import CoordinatorConfig
 from motor.coordinator.domain import (
     UpdateWorkloadParams,
 )
+from motor.coordinator.domain.workload_calculator import calculate_committed_workload
 from motor.coordinator.domain.circuit_breaker import (
     CircuitBreakerManager,
 )
@@ -56,6 +57,17 @@ from motor.coordinator.scheduler.runtime.zmq_protocol import (
 )
 
 logger = get_logger(__name__)
+
+# Time bound (per phase: connect + first response line) for the pre-recovery
+# HTTP health probe: an instance is only re-enabled after it proves ready
+# (see _probe_instance / _auto_recover).
+_RECOVERY_PROBE_TIMEOUT_SECS = 2.0
+
+# Health-check endpoint served by the vLLM engine on the business port: it
+# returns 200 only when the engine is ready to serve (model loaded); during
+# loading / not-ready it returns 503. So a 200 answer means the instance is
+# not merely reachable but actually usable.
+_PROBE_HEALTH_PATH = "/health"
 
 InstanceRefreshCallback = Callable[[EventType, list[Instance]], None | Awaitable[None]]
 
@@ -107,18 +119,21 @@ _KEY_ENDPOINT = "endpoint"
 _KEY_SELECTED_SCORE = "selected_score"
 _KEY_WORKLOAD_SEQUENCE = "workload_sequence"
 _KEY_ROLE_WORKLOAD_SEQUENCE = "role_workload_sequence"
-# Allocation demand sent as two raw floats (keys must match the client literals in scheduler_client).
+# Allocation demand as a raw float (non-affinity fallback). Affinity recomputes from isl/matched.
 _KEY_WORKLOAD_ACTIVE_TOKENS = "workload_active_tokens"
-_KEY_WORKLOAD_ACTIVE_KV_CACHE = "workload_active_kv_cache"
 _KEY_INSTANCE_VERSION = "instance_version"
 _KEY_FAST_PATH = "fast_path"
 _KEY_CANDIDATE_POLICY = "candidate_policy"
 _KEY_CANDIDATES = "candidates"
+_KEY_COMMITTED_WORKLOAD = "committed_workload"
+_KEY_ISL = "isl"
+_KEY_MATCHED_TOKENS = "matched_tokens"
 # kv_cache_affinity unified global selection: worker sends per-candidate affinity prefill cost
 # plus the two scalars so the scheduler recomputes prefill_load_scale*prefill_cost + load_weight*load.
 _KEY_PREFILL_COST = "prefill_cost"
 _KEY_LOAD_WEIGHT = "load_weight"
 _KEY_PREFILL_LOAD_SCALE = "prefill_load_scale"
+_KEY_REQUIRED_ENGINE_TYPE = "required_engine_type"
 
 
 def _should_log_scheduling_sample(sample_key: str) -> bool:
@@ -146,7 +161,11 @@ def _instance_from_dict(data: dict) -> Instance | None:
 
 
 def _serialize_instance_minimal(instance: Instance | None) -> dict:
-    """Serialize minimal fields for select/allocate result (forward and release); reduce ZMQ payload."""
+    """Serialize minimal fields for select/allocate result (forward and release); reduce ZMQ payload.
+
+    Must keep ``dispatch_capabilities``: ALLOCATE_ONLY responses are rebuilt into Instance on the
+    Worker and used by UnifiedPDRouter._select_coordination_mode (TRIGGER vs HANDOFF).
+    """
     if instance is None:
         return {}
     return {
@@ -167,7 +186,7 @@ def _serialize_endpoint_minimal(endpoint: Endpoint | None) -> dict:
         "id": endpoint.id,
         "ip": endpoint.ip,
         "business_port": endpoint.business_port,
-        "mgmt_port": getattr(endpoint, "mgmt_port", "") or "",
+        "bootstrap_port": endpoint.bootstrap_port,
     }
     if hasattr(endpoint, "status") and endpoint.status is not None:
         out["status"] = endpoint.status.value if hasattr(endpoint.status, "value") else str(endpoint.status)
@@ -221,6 +240,7 @@ class _SchedulerRequestDispatcher:
             SchedulerRequestType.CONFIRM_SAMPLE.value: self._handle_confirm_sample,
             SchedulerRequestType.RECORD_PRECISION_RESULT.value: self._handle_record_precision_result,
             SchedulerRequestType.FINISH_PRECISION_ACTION.value: self._handle_finish_precision_action,
+            SchedulerRequestType.DISMISS_PRECISION_ALARM_STATE.value: self._handle_dismiss_precision_alarm_state,
             SchedulerRequestType.CIRCUIT_BREAKER_REPORT.value: self._handle_circuit_breaker_report,
         }
         handler = handlers.get(request.request_type)
@@ -449,16 +469,26 @@ class _SchedulerRequestDispatcher:
         d_instance_id = data.get("d_instance_id")
         has_issue = data.get("has_issue")
         threshold = data.get("threshold")
-        if d_instance_id is None or has_issue is None or threshold is None:
+        clear_threshold = data.get("clear_threshold")
+        check_valid = data.get("check_valid")
+        if (
+            d_instance_id is None
+            or has_issue is None
+            or threshold is None
+            or clear_threshold is None
+            or check_valid is None
+        ):
             return SchedulerResponse(
                 response_type=SchedulerResponseType.ERROR,
                 request_id=request.request_id,
-                error="Missing d_instance_id, has_issue, or threshold in request data",
+                error="Missing d_instance_id, has_issue, threshold, clear_threshold, or check_valid",
             )
         try:
             d_id = int(d_instance_id)
             threshold_i = int(threshold)
+            clear_threshold_i = int(clear_threshold)
             has_issue_b = bool(has_issue)
+            check_valid_b = bool(check_valid)
         except (TypeError, ValueError) as e:
             return SchedulerResponse(
                 response_type=SchedulerResponseType.ERROR,
@@ -483,6 +513,8 @@ class _SchedulerRequestDispatcher:
             d_instance_id=d_id,
             has_issue=has_issue_b,
             threshold=threshold_i,
+            clear_threshold=clear_threshold_i,
+            check_valid=check_valid_b,
         )
         return SchedulerResponse(
             response_type=SchedulerResponseType.SUCCESS,
@@ -494,6 +526,10 @@ class _SchedulerRequestDispatcher:
         data = request.data or {}
         d_instance_id = data.get("d_instance_id")
         action_token = data.get("action_token")
+        action_type = data.get("action_type", "raise")
+        success = data.get("success", True)
+        alarm_moi = data.get("alarm_moi")
+        auto_recovery_cleared = data.get("auto_recovery_cleared", False)
         if d_instance_id is None or not action_token:
             return SchedulerResponse(
                 response_type=SchedulerResponseType.ERROR,
@@ -525,11 +561,56 @@ class _SchedulerRequestDispatcher:
             p_instance_id=p_id,
             d_instance_id=d_id,
             action_token=str(action_token),
+            action_type=str(action_type),
+            success=bool(success),
+            alarm_moi=str(alarm_moi) if alarm_moi is not None else None,
+            auto_recovery_cleared=bool(auto_recovery_cleared),
         )
         return SchedulerResponse(
             response_type=SchedulerResponseType.SUCCESS,
             request_id=request.request_id,
             data={"finished": ok},
+        )
+
+    async def _handle_dismiss_precision_alarm_state(self, request: SchedulerRequest) -> SchedulerResponse:
+        data = request.data or {}
+        d_instance_id = data.get("d_instance_id")
+        if d_instance_id is None:
+            return SchedulerResponse(
+                response_type=SchedulerResponseType.ERROR,
+                request_id=request.request_id,
+                error="Missing d_instance_id in request data",
+            )
+        try:
+            d_id = int(d_instance_id)
+        except (TypeError, ValueError) as e:
+            return SchedulerResponse(
+                response_type=SchedulerResponseType.ERROR,
+                request_id=request.request_id,
+                error=f"Invalid dismiss_precision_alarm_state fields: {e}",
+            )
+        p_raw = data.get("p_instance_id")
+        p_id: int | None
+        if p_raw is None:
+            p_id = None
+        else:
+            try:
+                p_val = int(p_raw)
+                p_id = p_val if p_val > 0 else None
+            except (TypeError, ValueError):
+                return SchedulerResponse(
+                    response_type=SchedulerResponseType.ERROR,
+                    request_id=request.request_id,
+                    error="Invalid p_instance_id",
+                )
+        ok = await self._scheduler.dismiss_precision_alarm_state(
+            p_instance_id=p_id,
+            d_instance_id=d_id,
+        )
+        return SchedulerResponse(
+            response_type=SchedulerResponseType.SUCCESS,
+            request_id=request.request_id,
+            data={"dismissed": ok},
         )
 
     async def _handle_circuit_breaker_report(self, request: SchedulerRequest) -> SchedulerResponse:
@@ -576,7 +657,6 @@ class _SchedulerRequestDispatcher:
         req_id = request.data.get("req_id", "")
         workload_data = request.data.get("workload")
         workload_active_tokens = request.data.get(_KEY_WORKLOAD_ACTIVE_TOKENS)
-        workload_active_kv_cache = request.data.get(_KEY_WORKLOAD_ACTIVE_KV_CACHE)
         role_str = request.data.get("role")
         worker_workload_sequence = self._parse_optional_int(request.data.get(_KEY_WORKLOAD_SEQUENCE))
         worker_role_workload_sequence = self._parse_optional_int(request.data.get(_KEY_ROLE_WORKLOAD_SEQUENCE))
@@ -584,6 +664,8 @@ class _SchedulerRequestDispatcher:
         candidate_policy = request.data.get(_KEY_CANDIDATE_POLICY)
         worker_load_weight = self._parse_optional_float(request.data.get(_KEY_LOAD_WEIGHT))
         worker_prefill_load_scale = self._parse_optional_float(request.data.get(_KEY_PREFILL_LOAD_SCALE))
+        isl = self._parse_optional_float(request.data.get(_KEY_ISL))
+        required_engine_type = str(request.data.get(_KEY_REQUIRED_ENGINE_TYPE) or "").strip().lower() or None
 
         if instance_id is None or endpoint_id is None:
             return SchedulerResponse(
@@ -591,21 +673,19 @@ class _SchedulerRequestDispatcher:
                 request_id=request.request_id,
                 error="Missing instance_id or endpoint_id in request data",
             )
-        if workload_active_tokens is None and workload_active_kv_cache is None and not workload_data:
+        if workload_active_tokens is None and not workload_data and isl is None:
             return SchedulerResponse(
                 response_type=SchedulerResponseType.ERROR,
                 request_id=request.request_id,
                 error="Missing workload in request data",
             )
         try:
-            if workload_active_tokens is not None or workload_active_kv_cache is not None:
-                workload = Workload(
-                    active_tokens=float(workload_active_tokens or 0.0),
-                    active_kv_cache=float(workload_active_kv_cache or 0.0),
-                )
+            if workload_active_tokens is not None:
+                worker_demand = Workload(active_tokens=float(workload_active_tokens))
+            elif workload_data:
+                worker_demand = Workload.model_validate(workload_data)
             else:
-                # Legacy wire format: full Workload dict from an older client.
-                workload = Workload.model_validate(workload_data)
+                worker_demand = Workload()
         except Exception as e:
             return SchedulerResponse(
                 response_type=SchedulerResponseType.ERROR,
@@ -632,6 +712,7 @@ class _SchedulerRequestDispatcher:
         # kv_cache_affinity unified mode: every endpoint with its affinity-discounted prefill cost,
         # for a global re-rank by the scheduler's fresh load. Empty for other policies/modes.
         affinity_candidates = self._extract_affinity_candidates(request.data)
+        matched_tokens_map = self._extract_candidate_matched_tokens(request.data)
         fast_path = self._can_use_worker_top1_fast_path(
             worker_workload_sequence,
             worker_role_workload_sequence,
@@ -639,7 +720,7 @@ class _SchedulerRequestDispatcher:
             role,
         )
         selected = (
-            self._select_valid_candidate(selected_candidate, role)
+            self._select_valid_candidate(selected_candidate, role, required_engine_type)
             if fast_path
             else self._select_authoritative_allocate_candidate(
                 selected_candidate,
@@ -649,6 +730,7 @@ class _SchedulerRequestDispatcher:
                 affinity_candidates,
                 worker_prefill_load_scale,
                 worker_load_weight,
+                required_engine_type,
             )
         )
         if fast_path and selected is None:
@@ -660,6 +742,7 @@ class _SchedulerRequestDispatcher:
                 affinity_candidates,
                 worker_prefill_load_scale,
                 worker_load_weight,
+                required_engine_type,
             )
             fast_path = False
         if selected is None:
@@ -674,6 +757,21 @@ class _SchedulerRequestDispatcher:
                 data={_KEY_INSTANCE: None, _KEY_ENDPOINT: None},
             )
         instance, endpoint, selected_score = selected
+        selected_matched = matched_tokens_map.get((instance.id, endpoint.id), 0.0)
+        if (
+            candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY
+            and isl is not None
+            and role in (PDRole.ROLE_P, PDRole.ROLE_U)
+        ):
+            workload = calculate_committed_workload(
+                role,
+                isl,
+                matched_tokens=selected_matched,
+            )
+        else:
+            # Non-affinity path (and non-P/U roles, e.g. pinned decode allocation arriving with
+            # the affinity policy attached): commit the worker-computed demand as-is.
+            workload = worker_demand
         params = UpdateWorkloadParams(
             instance_id=instance.id,
             endpoint_id=endpoint.id,
@@ -696,11 +794,13 @@ class _SchedulerRequestDispatcher:
         endpoint_data = _serialize_endpoint_minimal(endpoint) if endpoint else None
         if _should_log_scheduling_sample(req_id or request.request_id):
             logger.info(
-                "ALLOCATE_ONLY req_id=%s ins=%s ep=%s score=%.4f fast_path=%s",
+                "ALLOCATE_ONLY req_id=%s ins=%s ep=%s score=%.4f committed=%.2f matched=%.2f fast_path=%s",
                 req_id,
                 instance.id,
                 endpoint.id,
                 selected_score,
+                workload.active_tokens,
+                selected_matched,
                 fast_path,
             )
         return SchedulerResponse(
@@ -711,6 +811,7 @@ class _SchedulerRequestDispatcher:
                 _KEY_ENDPOINT: endpoint_data,
                 _KEY_SELECTED_SCORE: selected_score,
                 _KEY_FAST_PATH: fast_path,
+                _KEY_COMMITTED_WORKLOAD: workload.model_dump(mode="json"),
             },
         )
 
@@ -760,6 +861,27 @@ class _SchedulerRequestDispatcher:
         return result
 
     @staticmethod
+    def _extract_candidate_matched_tokens(data: dict) -> dict[tuple[int, int], float]:
+        """Parse per-candidate matched_tokens for authoritative ISL-matched commit."""
+        raw = data.get(_KEY_CANDIDATES)
+        result: dict[tuple[int, int], float] = {}
+        if not isinstance(raw, list):
+            return result
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            instance_id = item.get("instance_id")
+            endpoint_id = item.get("endpoint_id")
+            matched = item.get(_KEY_MATCHED_TOKENS)
+            if instance_id is None or endpoint_id is None or matched is None:
+                continue
+            try:
+                result[(int(instance_id), int(endpoint_id))] = float(matched)
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    @staticmethod
     def _extract_allocate_candidate(data: dict) -> tuple[int, int] | None:
         """Parse selected endpoint id from top-level request fields."""
         instance_id = data.get("instance_id")
@@ -795,9 +917,10 @@ class _SchedulerRequestDispatcher:
         self,
         candidate: tuple[int, int],
         role: PDRole,
+        required_engine_type: str | None = None,
     ) -> tuple[Instance, Endpoint, float] | None:
         """Select the best candidate using SchedulerServer's current workload ledger."""
-        return self._select_valid_candidate(candidate, role)
+        return self._select_valid_candidate(candidate, role, required_engine_type)
 
     def _select_authoritative_allocate_candidate(
         self,
@@ -808,6 +931,7 @@ class _SchedulerRequestDispatcher:
         affinity_candidates: list[tuple[int, int, float]] | None = None,
         prefill_load_scale: float | None = None,
         load_weight: float | None = None,
+        required_engine_type: str | None = None,
     ) -> tuple[Instance, Endpoint, float] | None:
         """
         Select allocation target using SchedulerServer's authoritative workload view.
@@ -820,19 +944,21 @@ class _SchedulerRequestDispatcher:
         worker's ranked alternates". Other policies keep the worker-proposed endpoint.
         """
         if self._should_scan_global_load_balance(candidate_policy):
-            selected = self._select_global_load_balance_candidate(role)
+            selected = self._select_global_load_balance_candidate(role, required_engine_type)
             if selected is not None:
                 return selected
         if candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY:
             if affinity_candidates:
-                selected = self._select_affinity_global(affinity_candidates, role, prefill_load_scale, load_weight)
+                selected = self._select_affinity_global(
+                    affinity_candidates, role, prefill_load_scale, load_weight, required_engine_type
+                )
                 if selected is not None:
                     return selected
             elif len(candidates) > 1:
-                selected = self._select_lowest_load_among_candidates(candidates, role)
+                selected = self._select_lowest_load_among_candidates(candidates, role, required_engine_type)
                 if selected is not None:
                     return selected
-        return self._select_authoritative_candidate(candidate, role)
+        return self._select_authoritative_candidate(candidate, role, required_engine_type)
 
     def _select_affinity_global(
         self,
@@ -840,6 +966,7 @@ class _SchedulerRequestDispatcher:
         role: PDRole,
         prefill_load_scale: float | None,
         load_weight: float | None,
+        required_engine_type: str | None = None,
     ) -> tuple[Instance, Endpoint, float] | None:
         """
         Global kv_cache_affinity unified selection over EVERY worker-reported endpoint.
@@ -860,6 +987,8 @@ class _SchedulerRequestDispatcher:
             if found is None:
                 continue
             instance, endpoint = found
+            if not self._matches_engine_type(instance, required_engine_type):
+                continue
             try:
                 instance_role = PDRole(instance.role)
             except ValueError:
@@ -894,6 +1023,7 @@ class _SchedulerRequestDispatcher:
         self,
         candidates: list[tuple[int, int]],
         role: PDRole,
+        required_engine_type: str | None = None,
     ) -> tuple[Instance, Endpoint, float] | None:
         """
         Among the worker's affinity-ranked candidates, pick the lowest current endpoint score from
@@ -908,6 +1038,8 @@ class _SchedulerRequestDispatcher:
             if found is None:
                 continue
             instance, endpoint = found
+            if not self._matches_engine_type(instance, required_engine_type):
+                continue
             try:
                 instance_role = PDRole(instance.role)
             except ValueError:
@@ -965,11 +1097,20 @@ class _SchedulerRequestDispatcher:
         self._recovery_timers[key] = task
 
     async def _auto_recover(self, instance_id: int, timeout: float) -> None:
-        """Recovery timer callback. Resets the instance to closed after timeout."""
+        """Recovery timer callback. Probes the instance, then re-closes its circuit."""
         try:
             await asyncio.sleep(timeout)
         except asyncio.CancelledError:
             return
+
+        if not await self._probe_instance(instance_id):
+            # Still unreachable (or dropped by _probe_instance): extend the recovery timeout (exponential, capped at 300s) and retry.
+            retry_timeout = self._cb_manager.process_probe_failure(instance_id)
+            if retry_timeout is None:
+                return
+            self._schedule_recovery(instance_id, retry_timeout)
+            return
+
         try:
             recovered = self._cb_manager.auto_recover(instance_id)
             if recovered:
@@ -980,6 +1121,82 @@ class _SchedulerRequestDispatcher:
             # this finally block runs (race window inside _publish_circuit_breaker).
             if self._recovery_timers.get(instance_id) is asyncio.current_task():
                 self._recovery_timers.pop(instance_id, None)
+
+    async def _probe_instance(self, instance_id: int) -> bool:
+        """Require every endpoint to answer HTTP 200 on /health before closing a circuit; an instance outside the available pool is not probed — its recovery is dropped (circuit cleared, workers notified "closed") instead."""
+        instance = self._instance_manager.get_available_instances(None).get(instance_id)
+        if instance is None:
+            logger.warning(
+                "CircuitBreaker probe: instance_id=%d not in available pool, dropping recovery",
+                instance_id,
+            )
+            # Not schedulable: nothing to protect; _auto_recover stops on process_probe_failure() == None.
+            self._cb_manager.clear_instance(instance_id)
+            await self._publish_circuit_breaker(instance_id, "closed")
+            return False
+        endpoints = instance.get_all_endpoints()
+        if not endpoints:
+            logger.warning(
+                "CircuitBreaker probe: instance_id=%d has no endpoint, keeping circuit open",
+                instance_id,
+            )
+            return False
+        results = await asyncio.gather(*(self._probe_endpoint(instance_id, endpoint) for endpoint in endpoints))
+        return all(results)
+
+    async def _probe_endpoint(self, instance_id: int, endpoint: Endpoint) -> bool:
+        """Probe one endpoint: ``GET /health`` must answer HTTP 200 (per-phase timeout, safe to run concurrently)."""
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(endpoint.ip, endpoint.business_port),
+                timeout=_RECOVERY_PROBE_TIMEOUT_SECS,
+            )
+            try:
+                request = (
+                    f"GET {_PROBE_HEALTH_PATH} HTTP/1.1\r\n"
+                    f"Host: {endpoint.ip}:{endpoint.business_port}\r\n"
+                    "Connection: close\r\n"
+                    "\r\n"
+                )
+                writer.write(request.encode("ascii"))
+                await writer.drain()
+                status_line = await asyncio.wait_for(reader.readline(), timeout=_RECOVERY_PROBE_TIMEOUT_SECS)
+                if not status_line:
+                    logger.warning(
+                        "CircuitBreaker probe empty response: instance_id=%d endpoint=%s:%s",
+                        instance_id,
+                        endpoint.ip,
+                        endpoint.business_port,
+                    )
+                    return False
+                status_code = status_line.split(b" ", 2)[1].decode("ascii", "replace")
+                if status_code != "200":
+                    logger.warning(
+                        "CircuitBreaker probe rejected: instance_id=%d endpoint=%s:%s status=%s",
+                        instance_id,
+                        endpoint.ip,
+                        endpoint.business_port,
+                        status_code,
+                    )
+                    return False
+                logger.info(
+                    "CircuitBreaker probe ok: instance_id=%d endpoint=%s:%s",
+                    instance_id,
+                    endpoint.ip,
+                    endpoint.business_port,
+                )
+                return True
+            finally:
+                writer.close()
+        except Exception as e:  # OSError (no route/refused) or asyncio.TimeoutError
+            logger.warning(
+                "CircuitBreaker probe failed: instance_id=%d endpoint=%s:%s error=%s",
+                instance_id,
+                endpoint.ip,
+                endpoint.business_port,
+                e,
+            )
+            return False
 
     def _cancel_recovery(self, instance_id: int) -> None:
         """Cancel a pending recovery timer for an instance."""
@@ -1008,13 +1225,18 @@ class _SchedulerRequestDispatcher:
     def _select_global_load_balance_candidate(
         self,
         role: PDRole,
+        required_engine_type: str | None = None,
     ) -> tuple[Instance, Endpoint, float] | None:
         """Select the globally lowest-score endpoint for role from SchedulerServer's local pool.
 
         Circuit-broken endpoints are filtered so the authoritative re-scan never picks one
         that the local PUB cache may not yet know about.
         """
-        instances = self._instance_manager.get_available_instances(role).values()
+        instances = [
+            instance
+            for instance in self._instance_manager.get_available_instances(role).values()
+            if self._matches_engine_type(instance, required_engine_type)
+        ]
         candidates = LoadBalancePolicy.select_endpoint_candidates_from_list(
             instances,
             role=role,
@@ -1059,6 +1281,7 @@ class _SchedulerRequestDispatcher:
         self,
         candidate: tuple[int, int],
         role: PDRole,
+        required_engine_type: str | None = None,
     ) -> tuple[Instance, Endpoint, float] | None:
         """
         Validate one worker-selected candidate and calculate its current score for observability.
@@ -1073,6 +1296,8 @@ class _SchedulerRequestDispatcher:
         if found is None:
             return None
         instance, endpoint = found
+        if not self._matches_engine_type(instance, required_engine_type):
+            return None
         try:
             instance_role = PDRole(instance.role)
         except ValueError:
@@ -1095,6 +1320,12 @@ class _SchedulerRequestDispatcher:
             )
             return None
         return (instance, endpoint, score)
+
+    @staticmethod
+    def _matches_engine_type(instance: Instance, required_engine_type: str | None) -> bool:
+        if not required_engine_type:
+            return True
+        return str(getattr(instance, "engine_type", "")).strip().lower() == required_engine_type
 
     def _find_available_instance_endpoint(
         self,

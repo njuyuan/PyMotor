@@ -4,6 +4,9 @@
 
 FaultManager 是 MindIE Motor Controller 中负责故障容错管理的核心组件。它通过观察者模式监听实例生命周期事件，统一管理硬件故障（ConfigMap 上报）和软件故障（引擎异常），协调 ResourceMonitor 进行故障检测，并与 InstanceManager 配合进行实例隔离和恢复。
 
+> **能力边界：** Engine Server 已删除。NodeManager 直接轮询原生引擎的
+> `/fault_tolerance/status` HTTP 接口；该接口必须由目标引擎版本明确提供。
+
 ## 架构总览
 
 ### 模块拆分
@@ -45,31 +48,40 @@ Controller 侧:
   ├── 节点交换: _swap_node_ownership() → 跨 job 实例间节点所有权交换
   └── 数据持久化: ETCD Client
 
+跨组件通用基线:
+  ├── NodeManager: 进程状态、原生 /health、Pod 级恢复
+  └── Coordinator: 请求异常、熔断、实例隔离与恢复探测
+
 NodeManager 侧:
-  FaultReporter (EngineManager 聚合)
-  ├── ZMQ SUB → 订阅 vllm ClientSentinel PUB (每引擎一个 socket)
-  ├── msgspec.msgpack 解码引擎状态
+  FaultReporter (Daemon 持有)
+  ├── HTTP 轮询 → GET {endpoint.business_port}/fault_tolerance/status (vLLM FT API)
   ├── 状态去重 → 仅上报 dead/unhealthy 变更
+  ├── 连续 max_poll_failures 次轮询失败 → 按 dead 上报
+  ├── 引擎重拉期间由 Daemon 暂停/恢复（重拉后清空轮询状态重起启动宽限）
   └── HTTP POST → Controller /controller/report_software_fault
 ```
 
-## 故障上报链路 (端到端)
+### 故障能力分层
+
+| 层级 | 来源 | 目标态要求 |
+|---|---|---|
+| 通用基线 | 原生进程状态、`/health`、请求 transport/5xx/协议异常、Coordinator 熔断、ConfigMap、Node Watch | 所有原生引擎部署必须保留 |
+| 引擎扩展 | vLLM `/fault_tolerance/status` | 启用 FaultReporter 时，目标引擎必须提供该 HTTP 接口 |
+
+## 原生引擎故障上报链路（端到端）
 
 ```text
-vllm EngineCore 异常
-  → (ZMQ DEALER) EngineCoreSentinel 发送 FaultInfo
-    → (ZMQ ROUTER) ClientSentinel 接收并更新状态
-      → (ZMQ PUB) 广播 engine_status (msgpack) 到 fault_state_pub_socket
-        → (ZMQ SUB) FaultReporter._loop() 订阅 (每引擎一个 socket)
-          → _process_zmq_engine_status() 去重后
-            → _send_fault_to_controller() 注入 pod_ip
-              → ControllerApiClient.report_software_fault()
-                → POST /controller/report_software_fault
-                  → FaultManager.report_software_fault(pod_ip)
-                    → NodeMetadata.software_fault_infos += fault
-                    → _refresh_instance_fault_level()
-                      → 综合硬件+软件 → 更新 InstanceMetadata.fault_level
-                        → 策略中心 → 生成/升级恢复策略
+vllm EngineCore 异常 → 引擎状态变为 unhealthy/dead
+  → (HTTP) FaultReporter 轮询 GET /fault_tolerance/status (每 poll_interval_sec)
+    → 解析 engines[] 状态 → 去重后 (仅上报状态变更)
+      → _send_fault_to_controller() 注入 pod_ip
+        → ControllerApiClient.report_software_fault()
+          → POST /controller/report_software_fault
+            → FaultManager.report_software_fault(pod_ip)
+              → NodeMetadata.software_fault_infos += fault
+              → _refresh_instance_fault_level()
+                → 综合硬件+软件 → 更新 InstanceMetadata.fault_level
+                  → 策略中心 → 生成/升级恢复策略
 ```
 
 ## 数据结构
@@ -427,5 +439,7 @@ L4/L5/L6 → 根据实例角色 (decode) → ScaleP2DStrategy
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `enable_fault_tolerance` | bool | 是否启用故障上报线程。默认: `false` |
-| `zmq_pub_port` | int | ZMQ SUB 订阅的基端口 (每个引擎 = base_port + engine_id)。默认: `0` |
+| `enable_fault_tolerance` | bool | 显式启用故障上报线程；引擎 user config 检测到 FT 时自动启用。默认: `false` |
+| `poll_interval_sec` | float | 轮询引擎 FT 状态接口的间隔 (秒)。默认: `5.0` |
+| `poll_timeout_sec` | float | 单次轮询的 HTTP 超时 (秒)。默认: `5.0` |
+| `max_poll_failures` | int | 连续轮询失败阈值，达到后按 `dead` 上报。默认: `3` |

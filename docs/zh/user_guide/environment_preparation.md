@@ -52,10 +52,9 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
     vim /etc/docker/daemon.json
     ```
 
-    检查必配项（配置完成后直接保存）
-    - 查看"exec-opts"配置项，必须为native.cgroupdriver=systemd；
-    - 查看"insecure-registries"配置项，必须包含swr.cn-north-4.myhuaweicloud.com、registry.cn-hangzhou.aliyuncs.com。
-    - 示例如下（未说明项目不做要求）
+    检查必配项（配置完成后直接保存），示例如下：
+    - 查看"exec-opts"配置项，必须为`native.cgroupdriver=systemd`；
+    - 查看"insecure-registries"配置项，必须包含`swr.cn-north-4.myhuaweicloud.com`、`registry.cn-hangzhou.aliyuncs.com`。
 
     ```bash
     {
@@ -116,34 +115,35 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
 
 1. 准备脚本。
 
-    当前目录下准备了k8s的[安装脚本](./deployment/k8s/deployment_script)，将该文件夹直接拷贝至需要安装服务器。
+    当前目录下准备了k8s的[安装脚本](https://gitcode.com/Ascend/MindIE-Motor/tree/master/docs/zh/user_guide/deployment/k8s/deployment_script)，将该文件夹直接拷贝至需要安装服务器。
 
 2. 配置参数。
 
     修改脚本配置文件env.conf，需要配置内容如下。
 
       ```bash
-      # 当前节点 IP
+      # HOST_IP 为当前节点 IP，格式：HOST_IP=<IP地址>
+
       HOST_IP="141.61.73.111"
 
-    # Calico 网卡自动探测正则表达式
-    # 查询主网卡命令：ip route | grep default
-    #
-    # 原理说明：
-    # calico会运行在集群中的每一个服务器上（只在管理节点配置calico，该配置会应用于集群中的所有节点），因此，述表达式要保证calico能够在集群中的每台服务器都找到网卡：
-    # 如果整个集群所有节点的主网卡名称(通过ip route | grep default查找)前缀相同，例如：集群各节点主网卡名称分别为enp1（master）、enp2（worker1节点）、enp115235(worker节点2)，可以填写为enp.*。
-    # 如果各节点主网卡名称不一致，需用 | 把各节点的命名规则都写进表达式。例如：多数节点主网卡为 enp 开头，个别节点主网卡 virbr0 上，可填写为 enp.*|virbr0。
+      # Calico 网卡自动探测正则表达式
+      # 查询主网卡命令：ip route | grep default
+      #
+      # 原理说明：
+      # calico会运行在集群中的每一个服务器上（只在管理节点配置calico，该配置会应用于集群中的所有节点），因此，上述表达式要保证calico能够在集群中的每台服务器都找到网卡：
+      # 如果整个集群所有节点的主网卡名称(通过ip route | grep default查找)前缀相同，例如：集群各节点主网卡名称分别为enp1（master）、enp2（worker1节点）、enp115235(worker节点2)，可以填写为enp.*。
+      # 如果各节点主网卡名称不一致，需用 | 把各节点的命名规则都写进表达式。例如：多数节点主网卡为 enp 开头，个别节点主网卡 virbr0 上，可填写为 enp.*|virbr0。
       IP_AUTODETECTION_IFACE="xxx"
 
       # ---------- 网络代理（可选；脚本会先测直连、再测代理，哪条通用哪条） ----------
-      HTTP_PROXY="http://90.255.12.94:6666"
-      HTTPS_PROXY="http://90.255.12.94:6666"
+      HTTP_PROXY="http://<proxy_server>:<proxy_port>"
+      HTTPS_PROXY="http://<proxy_server>:<proxy_port>"
       NO_PROXY="127.0.0.1,localhost,10.0.0.0/8,192.168.0.0/16,141.61.0.0/16"
       ```
 
 3. 预检查。
 
-    执行以下命令，脚本将检测：docker配置、窗口网络连通性、docker网络连通性、根目录使用率。如果检查不通过，请排查环境对应功能是否正常。
+    执行以下命令，脚本将检测：docker配置、外网网络连通性、docker网络连通性、根目录使用率。如果检查不通过，请排查环境对应功能是否正常。
 
       ```bash
       source env.conf && sudo -E bash deploy_k8s.sh precheck
@@ -187,7 +187,7 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
       cat > /etc/yum.repos.d/kubernetes.repo << 'EOF'
       [kubernetes]
       name=Kubernetes
-      baseurl=http://mirrors.aliyun.com/kubernetes/yum/repos/kubernetes-el7-aarch64/
+      baseurl=https://mirrors.aliyun.com/kubernetes/yum/repos/kubernetes-el7-aarch64/
       enabled=1
       gpgcheck=0
       EOF
@@ -270,10 +270,10 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
 
 4. 初始化kubeadm。
 
-    使用以下命令初始化Kubernetes集群，当出现如[图4 Kubernetes集群初始化成功](#fig17764145015239)所示回显时，表示初始化成功。
+    使用以下命令初始化Kubernetes集群，当出现下图所示回显时，表示初始化成功。
 
     ```bash
-    kubeadm init --kubernetes-version={参数1kubelet_version} --pod-network-cidr=192.168.0.0/16 --apiserver-advertise-address={参数2host_ip}
+    kubeadm init --kubernetes-version={参数1：kubelet_version} --pod-network-cidr=192.168.0.0/16 --apiserver-advertise-address={参数2host_ip}
     mkdir -p $HOME/.kube;
     cp -f /etc/kubernetes/admin.conf $HOME/.kube/config;
     chown $(id -u):$(id -g) $HOME/.kube/config
@@ -291,17 +291,17 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
     >
     >kubeadm init --kubernetes-version=v1.23.0 --pod-network-cidr=192.168.0.0/16 --apiserver-advertise-address=141.88.99.101。
 
-    **图 4**  Kubernetes集群初始化成功<a name="fig17764145015239"></a>
+    **图 4**  Kubernetes集群初始化成功
 
-    ![](../imgs/k8sinitializd_successfully_.png)
+    ![](../imgs/k8sinitialized_successfully_.png)
 
-5. <a id="step0001"></a>执行以下命令查看当前默认启动项状态是否正常，如[图5 查看状态](#fig669924115221)所示，coredns开头的pod应为pending状态，其余pod应为running状态。
+5. <a id="step0001"></a>执行以下命令查看当前默认启动项状态是否正常，如下图所示，coredns开头的pod应为pending状态，其余pod应为running状态。
 
     ```bash
     kubectl get pods -A
     ```
 
-    **图 5** 查看状态<a name="fig669924115221"></a>
+    **图 5** 查看状态
 
     ![](../imgs/k8s_deploy_coredns_pending.png)
 
@@ -443,9 +443,12 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
 
 ## 设置节点标签
 
-根据服务器类型，在管理节点执行以下操作，为集群统一设置标签
+根据服务器类型，在管理节点执行以下操作，为集群统一设置标签。
 
-1. A2服务器。
+   >[!NOTE]说明
+   >当前脚本会将k8s集群的master节点也打上worker节点的标签，即默认master节点也可以用于部署推理服务，如需调整，用户可自行修改打标签脚本。
+
+1. Atlas 800I A2 推理服务器。
 
    ```bash
     master=$(kubectl get nodes  | grep  master| grep -v NAME| awk '{print $1}')
@@ -475,7 +478,7 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
     done
    ```
 
-2. A3服务器。
+2. Atlas 800I A3 超节点服务器。
 
    ```bash
     master=$(kubectl get nodes  | grep  master| grep -v NAME| awk '{print $1}')
@@ -501,6 +504,39 @@ MindIE Motor 依赖 Kubernetes 提供的容器编排能力，包括 Pod 部署�
       kubectl label nodes $i  host-arch=huawei-arm                     --overwrite=true
       kubectl label nodes $i  accelerator=huawei-Ascend910             --overwrite=true
       kubectl label nodes $i  accelerator-type=module-a3-16            --overwrite=true
+      kubectl label nodes $i  nodeDEnable=on                           --overwrite=true
+    done
+   ```
+
+3. Atlas 850 Server（普通集群）。
+
+   >[!NOTE]说明
+   >`accelerator-type` 需按实际形态填写。普通集群使用 `850-Atlas-8p-8`；若为 850 超节点请改为 `850-SuperPod-Atlas-8`；950 超节点请改为 `950-SuperPod-Atlas-8`。详细请参考[mindcluster标签设置](https://gitcode.com/Ascend/mind-cluster/blob/branch_v26.0.0/docs/zh/scheduling/installation_guide/03_installation/manual_installation/01_preparing_for_installation.md#%E5%88%9B%E5%BB%BA%E8%8A%82%E7%82%B9%E6%A0%87%E7%AD%BE)。
+
+   ```bash
+    master=$(kubectl get nodes  | grep  master| grep -v NAME| awk '{print $1}')
+    workers=$(kubectl get nodes  | grep -v NAME| grep -v master| awk '{print $1}')
+
+    echo "master 节点为 $master"
+    echo "worker 节点为 $workers"
+
+    arch=$(arch)
+    echo $arch
+    if [[ $arch == aarch64 ]];then
+        arch=arm
+    else
+        arch=x86
+    fi
+
+    kubectl label nodes $master masterselector=dls-master-node         --overwrite=true
+
+    for i in $workers;
+    do
+      kubectl label nodes $i  node-role.kubernetes.io/worker=worker    --overwrite=true
+      kubectl label nodes $i  workerselector=dls-worker-node           --overwrite=true
+      kubectl label nodes $i  host-arch=huawei-$arch                   --overwrite=true
+      kubectl label nodes $i  accelerator=huawei-npu                   --overwrite=true
+      kubectl label nodes $i  accelerator-type=850-Atlas-8p-8          --overwrite=true
       kubectl label nodes $i  nodeDEnable=on                           --overwrite=true
     done
    ```

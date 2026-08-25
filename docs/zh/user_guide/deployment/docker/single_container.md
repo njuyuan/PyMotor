@@ -35,7 +35,7 @@
     ├── kv_store_backends.mooncake.mooncake_config.py
     ├── kv_store_backends.memcache.memcache.sh
     ├── kv_store_backends.memcache.memcache_meta_service.py
-    ├── kv_store_backends.memcache.mmc-local.conf
+    ├── kv_store_backends.memcache.mmc-local-inprocess.conf
     ├── mf_store.sh
     ├── user_config.json
     └── env.json
@@ -43,11 +43,11 @@
 
 ### 准备 examples
 
-`examples` 获取方式见[快速入门](../../quick_start.md)的“服务部署”章节。从镜像拷贝至宿主机后，将后续 `prepare.sh` 中的 `EXAMPLES_PATH` 设置为该目录的绝对路径。
+`examples` 获取方式见[快速入门](../../quick_start_motor.md)的“服务部署”章节。从镜像拷贝至宿主机后，将后续 `prepare.sh` 中的 `EXAMPLES_PATH` 设置为该目录的绝对路径。
 
 ### 准备user_config.json和env.json配置文件
 
-根据部署模式准备 `user_config.json` 和 `env.json`。配置字段的完整说明请参考 [user_config 全量参数说明](../k8s/config_reference.md)。
+根据部署模式准备 `user_config.json` 和 `env.json`。配置字段的完整说明请参考 [user_config 全量参数说明](../../configuration/config_reference.md)。
 
 两种模式均须配置：
 
@@ -181,7 +181,7 @@ cp -f $EXAMPLES_PATH/deployer/startup/roles/kv_store_backends/mooncake/mooncake.
 cp -f $EXAMPLES_PATH/deployer/startup/roles/kv_store_backends/mooncake/mooncake_config.py $CONFIGMAP_PATH/kv_store_backends.mooncake.mooncake_config.py
 cp -f $EXAMPLES_PATH/deployer/startup/roles/kv_store_backends/memcache/memcache.sh $CONFIGMAP_PATH/kv_store_backends.memcache.memcache.sh
 cp -f $EXAMPLES_PATH/deployer/startup/roles/kv_store_backends/memcache/memcache_meta_service.py $CONFIGMAP_PATH/kv_store_backends.memcache.memcache_meta_service.py
-cp -f $EXAMPLES_PATH/deployer/startup/roles/kv_store_backends/memcache/mmc-local.conf $CONFIGMAP_PATH/kv_store_backends.memcache.mmc-local.conf
+cp -f $EXAMPLES_PATH/deployer/startup/roles/kv_store_backends/memcache/mmc-local-inprocess.conf $CONFIGMAP_PATH/kv_store_backends.memcache.mmc-local-inprocess.conf
 
 # 将准备好的user_config.json和env.json配置文件拷贝到$CONFIGMAP_PATH目录下
 cp -f $USER_CONFIG_PATH $CONFIGMAP_PATH/user_config.json
@@ -272,6 +272,7 @@ $ASCEND_DEVICES \
 -v /usr/local/sbin:/usr/local/sbin \
 -v /var/log/npu/:/usr/slog \
 -v /mnt:/mnt \
+-v /root/.cache:/root/.cache \
 -v $CONFIGMAP_PATH:$CONFIGMAP_PATH \
 -v $WEIGHT_MOUNT_PATH:$WEIGHT_MOUNT_PATH:ro \
 -p 31015:1025 \
@@ -280,7 +281,7 @@ $IMAGE_NAME \
 bash -c "export POD_IP=\$(grep \$(hostname) /etc/hosts | cut -f1) && source /mnt/motor/start_motor.sh"
 ```
 
-**注意：挂载路径要包含/mnt**
+**注意：挂载路径要包含 `/mnt` 和 `/root/.cache`**
 
 ### 启动Docker
 
@@ -324,9 +325,9 @@ curl -X POST http://<IP>:31015/v1/chat/completions \
 >
 >HTTP 协议存在安全风险，生产环境建议开启 HTTPS。接口和 TLS 配置请参考[业务接口](../../api/service_interfaces.md)。
 
-### A5 环境额外修改内容
+### Atlas 850 超节点服务器 环境额外修改内容
 
-A5创建容器时，需做如下调整：
+Atlas 850 超节点服务器创建容器时，需做如下调整：
 
 **网络**：使用 `--network host`，替代 `-p` 端口映射。此时服务验证使用 `http://<IP>:1025/v1/chat/completions`。
 
@@ -334,7 +335,7 @@ A5创建容器时，需做如下调整：
 
 | 宿主机路径 | 容器路径 | 说明 |
 | :--- | :--- | :--- |
-| `/dev/ummu` | `/dev/ummu` | A5 卡间 UB 互联内存设备，UB 内存池访问依赖此通路 |
+| `/dev/ummu` | `/dev/ummu` | Atlas 850 超节点服务器 卡间 UB 互联内存设备，UB 内存池访问依赖此通路 |
 | `/dev/uburma` | `/dev/uburma` | 服务器间 UB RDMA 通信设备节点 |
 | `/usr/lib64` | `/usr/lib64` | 提供 `liburma` 等 UB 用户态通信库 |
 | `/etc/hixlep` | `/etc/hixlep` | UB 链路拓扑结构 |
@@ -342,7 +343,7 @@ A5创建容器时，需做如下调整：
 | `/usr/local/bin/npu-smi` | `/usr/local/bin/npu-smi` | NPU 管理工具 |
 | `/usr/local/dcmi` | `/usr/local/dcmi` | DCMI 库目录 |
 
-A5 启动示例片段：
+Atlas 850 超节点服务器 启动示例片段：
 
 ```shell
 ASCEND_DEVICES="--device=/dev/davinci_manager --device=/dev/hisi_hdc"

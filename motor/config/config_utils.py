@@ -51,6 +51,8 @@ HTTP_SERVER_PORT = "http_server_port"
 RE_REGISTER_INTERVAL_SEC = "re_register_interval_sec"
 DEFAULT_RE_REGISTER_INTERVAL_SEC = 30
 MODEL_PATH = "model_path"
+CONTEXT_BUDGET_MODE = "context_budget_mode"
+CONTEXT_BUDGET_ON = "on"
 SSL_ENABLE = "ssl_enable"
 SSL_CA_CERTS = "ssl_ca_certs"
 SSL_CERTFILE = "ssl_certfile"
@@ -140,7 +142,7 @@ def _update_tls_config(
             updated_config[tls_key] = tls_config[tls_key]
 
 
-def _update_engine_server_tls_config(
+def _update_native_engine_tls_config(
     updated_config: dict[str, Any],
     user_config_data: dict[str, Any],
 ) -> None:
@@ -235,8 +237,11 @@ def _build_prefill_kv_event_from_engine_section(
         return None
 
     kv_events_config = engine_config.get(KV_EVENTS_CONFIG)
-    if not isinstance(kv_events_config, dict):
+    context_budget_enabled = _is_context_budget_enabled(user_config_data)
+    if not isinstance(kv_events_config, dict) and not context_budget_enabled:
         return None
+    if not isinstance(kv_events_config, dict):
+        kv_events_config = {}
 
     resolver = ConfigResolver(engine_section)
     return {
@@ -247,6 +252,13 @@ def _build_prefill_kv_event_from_engine_section(
         MODEL_PATH: resolver.get_model_path(""),
         RE_REGISTER_INTERVAL_SEC: _resolve_re_register_interval_sec(user_config_data),
     }
+
+
+def _is_context_budget_enabled(user_config_data: dict[str, Any]) -> bool:
+    coordinator_config = user_config_data.get(ConfigKey.MOTOR_COORDINATOR.value)
+    if not isinstance(coordinator_config, dict):
+        return False
+    return coordinator_config.get(CONTEXT_BUDGET_MODE) == CONTEXT_BUDGET_ON
 
 
 def _select_kv_event_engine_section(user_config_data: dict[str, Any]) -> dict[str, Any] | None:
@@ -261,6 +273,9 @@ def _select_kv_event_engine_section(user_config_data: dict[str, Any]) -> dict[st
     return None
 
 
+KV_CONDUCTOR_CONFIG = "kv_conductor_config"
+
+
 def _update_prefill_kv_event_config(updated_config: dict[str, Any], user_config_data: dict[str, Any]) -> None:
     try:
         engine_section = _select_kv_event_engine_section(user_config_data)
@@ -271,9 +286,64 @@ def _update_prefill_kv_event_config(updated_config: dict[str, Any], user_config_
         if prefill_kv_event is None:
             return
 
-        updated_config[PREFILL_KV_EVENT_CONFIG] = prefill_kv_event
+        existing = updated_config.get(PREFILL_KV_EVENT_CONFIG)
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        merged.update(prefill_kv_event)
+        updated_config[PREFILL_KV_EVENT_CONFIG] = merged
     except Exception as e:
         logger.warning("Failed to get kv event engine config: %s", e)
+
+
+def _redirect_prefill_kv_event_config(updated_config: dict[str, Any], user_config_data: dict[str, Any]) -> None:
+    """Redirect legacy / top-level kv conductor settings into scheduler_config.
+
+    1. Merge top-level ``user_config.kv_conductor_config`` into
+       ``scheduler_config.kv_conductor_config`` (deployer convention).
+    2. If the user config still has a ``prefill_kv_event_config`` section, merge its
+       fields into ``kv_conductor_config`` (backward compat).
+    3. Auto-derive connection info from engine sections when fields are unset.
+    """
+    try:
+        reg = updated_config.setdefault("scheduler_config", {}).setdefault(KV_CONDUCTOR_CONFIG, {})
+
+        # ── Top-level user_config.kv_conductor_config (deployer) ──────
+        top_level = user_config_data.get(KV_CONDUCTOR_CONFIG)
+        if isinstance(top_level, dict):
+            for key, value in top_level.items():
+                if value not in (None, "") and not reg.get(key):
+                    reg[key] = value
+
+        # ── Backward compat: migrate old prefill_kv_event_config ──────
+        old_config = updated_config.pop(PREFILL_KV_EVENT_CONFIG, None)
+        if isinstance(old_config, dict):
+            logger.warning(
+                "prefill_kv_event_config is deprecated and will be removed in a future version. "
+                "Please migrate to top-level kv_conductor_config (or scheduler_config.kv_conductor_config). "
+                "See docs/zh/user_guide/features/kvcache_affinity.md for details."
+            )
+            for key in (
+                "conductor_service",
+                "http_server_port",
+                "engine_type",
+                "model_path",
+                "block_size",
+                "endpoint",
+                "replay_endpoint",
+                "re_register_interval_sec",
+            ):
+                if key in old_config and not reg.get(key):
+                    reg[key] = old_config[key]
+
+        # ── Auto-derive from engine sections ──────────────────────────
+        engine_section = _select_kv_event_engine_section(user_config_data)
+        if engine_section is not None:
+            derived = _build_prefill_kv_event_from_engine_section(engine_section, user_config_data)
+            if isinstance(derived, dict):
+                for key in ("http_server_port", "model_path", "endpoint", "replay_endpoint", "block_size"):
+                    if key in derived and not reg.get(key):
+                        reg[key] = derived[key]
+    except Exception as e:
+        logger.warning("Failed to redirect kv event config: %s", e)
 
 
 def log_json_config_format_error(json_path: str | None, exc: Exception) -> None:

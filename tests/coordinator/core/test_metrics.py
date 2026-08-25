@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 # MindIE is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
 # You may obtain a copy of Mulan PSL v2 at:
@@ -29,6 +29,7 @@ from motor.coordinator.metrics.metrics_collector import (
     Metric,
     _filter_kvstore_metrics,
 )
+from motor.coordinator.api_client.native_engine_api_client import NativeEngineApiClient
 from motor.config.coordinator import CoordinatorConfig
 from motor.common.utils.singleton import ThreadSafeSingleton
 from motor.coordinator.metrics.metric_computer import (
@@ -103,12 +104,12 @@ class TestMetrics:
         self.config = CoordinatorConfig()
         self.instance_manager = InstanceManager(self.config)
 
-        ep0 = Endpoint(id=0, ip="127.0.0.1", business_port="8000", mgmt_port="8000")
-        ep1 = Endpoint(id=1, ip="127.0.0.1", business_port="8001", mgmt_port="8001")
-        ep2 = Endpoint(id=2, ip="127.0.0.1", business_port="8002", mgmt_port="8002")
-        ep3 = Endpoint(id=3, ip="127.0.0.1", business_port="8003", mgmt_port="8003")
-        ep4 = Endpoint(id=4, ip="127.0.0.1", business_port="8004", mgmt_port="8004")
-        ep5 = Endpoint(id=5, ip="127.0.0.1", business_port="8005", mgmt_port="8005")
+        ep0 = Endpoint(id=0, ip="127.0.0.1", business_port="8000")
+        ep1 = Endpoint(id=1, ip="127.0.0.1", business_port="8001")
+        ep2 = Endpoint(id=2, ip="127.0.0.1", business_port="8002")
+        ep3 = Endpoint(id=3, ip="127.0.0.1", business_port="8003")
+        ep4 = Endpoint(id=4, ip="127.0.0.1", business_port="8004")
+        ep5 = Endpoint(id=5, ip="127.0.0.1", business_port="8005")
         self.p_ins = Instance(
             job_name="test-prefill",
             model_name="test-model",
@@ -873,6 +874,28 @@ http_request_duration_seconds_created{handler="/v1/chat/completions",method="POS
         for port in [8004, 8005]:
             assert requests.get(f"http://localhost:{port}/metrics").status_code == 404
 
+    @_test_without_background_thread
+    @patch.object(NativeEngineApiClient, "query_metrics", return_value="# TYPE ready gauge\nready 1")
+    def test_fetch_endpoint_metrics_uses_native_business_port_and_infer_tls(self, query_metrics):
+        endpoint = Endpoint(
+            id=7,
+            ip="2001:db8::7",
+            business_port="8007",
+        )
+        instance = Instance(
+            job_name="native-metrics",
+            model_name="test-model",
+            id=7,
+            role=PDRole.ROLE_U,
+            endpoints={"2001:db8::7": {7: endpoint}},
+        )
+        collector = MetricsCollector(self.config)
+
+        result = collector._fetch_endpoint_metrics(instance)
+
+        query_metrics.assert_called_once_with("[2001:db8::7]:8007", self.config.infer_tls_config)
+        assert result["endpoints"][7]["metrics_str"] == "# TYPE ready gauge\nready 1"
+
     def test_prometheus_metrics_handler(self, mock_metrics_collector):  # pylint: disable=redefined-outer-name
         mock_metrics_collector._last_metrics = None
         mock_metrics_collector.get_metrics.return_value = ""
@@ -1142,6 +1165,24 @@ def test_filter_kvstore_metrics_memcache():
 
 
 @patch("threading.Thread.start", MagicMock())
+def test_fetch_memcache_metrics_brackets_ipv6_service():
+    config = CoordinatorConfig()
+    config.prometheus_metrics_config.enable_kv_store_metrics = True
+    config.prometheus_metrics_config.kv_store_backend = "memcache"
+    config.prometheus_metrics_config.kv_store_service = "2001:db8::10"
+    config.prometheus_metrics_config.kv_store_metrics_port = 50090
+    collector = MetricsCollector(config)
+
+    response = MagicMock()
+    response.status_code = 200
+    response.text = ""
+    with patch("motor.coordinator.metrics.metrics_collector.requests.get", return_value=response) as mock_get:
+        collector._fetch_kv_store_metrics()
+
+    mock_get.assert_called_once_with("http://[2001:db8::10]:50090/metrics", timeout=15)
+
+
+@patch("threading.Thread.start", MagicMock())
 def test_get_metrics_full_with_kv_store_append():
     _cleanup_singletons()
     config = CoordinatorConfig()
@@ -1367,6 +1408,53 @@ def test_generate_dp_metrics_empty():
 
 
 @patch("threading.Thread.start", MagicMock())
+def test_generate_dp_metrics_empty_family_unified_with_real_sample():
+    """Empty-family DP ranks must match sibling ranks: carry model_name and 0.0."""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    real = Metric()
+    real.name = "vllm:num_requests_running"
+    real.help = "Number of requests running."
+    real.type = MetricType.GAUGE
+    real.label = ['vllm:num_requests_running{model_name="dsv3"}']
+    real.value = [0.0]
+
+    empty = Metric()
+    empty.name = "vllm:num_requests_running"
+    empty.help = "Number of requests running."
+    empty.type = MetricType.GAUGE
+    empty.label = []
+    empty.value = []
+
+    collects = {
+        1: {
+            "role": "decode",
+            "model_name": "dsv3",
+            "endpoints": {
+                0: {"metrics": [real], "pod_ip": "192.168.207.121"},
+                5: {"metrics": [empty], "pod_ip": "192.168.207.121"},
+            },
+        },
+    }
+
+    result = collector._generate_dp_metrics(collects)
+    # Real sample keeps engine label + Motor dims, value 0.0
+    assert (
+        'vllm:num_requests_running{dp_rank="0",role="decode",instance_id="1",pod_ip="192.168.207.121",model_name="dsv3"} 0.0'
+        in result
+    )
+    # Empty family now carries the same model_name and 0.0 (not bare, not "0")
+    assert (
+        'vllm:num_requests_running{dp_rank="5",role="decode",instance_id="1",pod_ip="192.168.207.121",model_name="dsv3"} 0.0'
+        in result
+    )
+    assert " 0\n" not in result and not result.endswith(" 0")
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
 def test_generate_node_metrics():
     _cleanup_singletons()
     config = CoordinatorConfig()
@@ -1401,6 +1489,102 @@ def test_generate_node_metrics():
     assert 'role="prefill"' in result
     assert "# HELP vllm:num_requests_running" in result
     assert "8.0" in result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_generate_node_metrics_empty_family_unified_with_real_sample():
+    """Empty-family node aggregates must carry model_name and 0.0.
+
+    Use different pod_ips so aggregation cannot absorb the empty family into a
+    real sample (same-pod merge would skip the empty-family serialize branch).
+    """
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    real = Metric()
+    real.name = "vllm:num_requests_running"
+    real.help = "Number of requests running."
+    real.type = MetricType.GAUGE
+    real.label = ['vllm:num_requests_running{model_name="dsv3"}']
+    real.value = [3.0]
+
+    empty = Metric()
+    empty.name = "vllm:num_requests_running"
+    empty.help = "Number of requests running."
+    empty.type = MetricType.GAUGE
+    empty.label = []
+    empty.value = []
+
+    collects = {
+        1: {
+            "role": "decode",
+            "model_name": "dsv3",
+            "endpoints": {
+                0: {"metrics": [real], "pod_ip": "10.0.0.1"},
+            },
+        },
+        2: {
+            "role": "decode",
+            "model_name": "dsv3",
+            "endpoints": {
+                0: {"metrics": [empty], "pod_ip": "10.0.0.2"},
+            },
+        },
+    }
+
+    result = collector._generate_node_metrics(collects)
+    # Real sample keeps engine label + Motor dims
+    assert 'vllm:num_requests_running{pod_ip="10.0.0.1",role="decode",model_name="dsv3"} 3.0' in result
+    # Empty family node must carry model_name and 0.0 (not bare, not "0")
+    assert 'vllm:num_requests_running{pod_ip="10.0.0.2",role="decode",model_name="dsv3"} 0.0' in result
+    assert " 0\n" not in result and not result.endswith(" 0")
+    _cleanup_singletons()
+
+
+def test_empty_family_base_label_escapes_model_name():
+    """Prometheus exposition requires escaping \\ and \" in label values."""
+    assert MetricsCollector._escape_prometheus_label_value(r'a"b\c') == r'a\"b\\c'
+    assert MetricsCollector._escape_prometheus_label_value("line\nbreak") == r"line\nbreak"
+    assert (
+        MetricsCollector._empty_family_base_label("vllm:num_requests_running", r'model"x\y')
+        == r'vllm:num_requests_running{model_name="model\"x\\y"}'
+    )
+    assert MetricsCollector._empty_family_base_label("vllm:num_requests_running", "") == ("vllm:num_requests_running")
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_generate_dp_metrics_empty_family_escapes_model_name():
+    """Empty-family DP lines must emit escaped model_name in the label set."""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    empty = Metric()
+    empty.name = "vllm:num_requests_running"
+    empty.help = "Number of requests running."
+    empty.type = MetricType.GAUGE
+    empty.label = []
+    empty.value = []
+
+    collects = {
+        1: {
+            "role": "decode",
+            "model_name": r'model"x\y',
+            "endpoints": {
+                0: {"metrics": [empty], "pod_ip": "192.168.207.121"},
+            },
+        },
+    }
+
+    result = collector._generate_dp_metrics(collects)
+    assert (
+        r'vllm:num_requests_running{dp_rank="0",role="decode",instance_id="1",'
+        r'pod_ip="192.168.207.121",model_name="model\"x\\y"} 0.0'
+    ) in result
+    # Unescaped quote must not appear as a raw label delimiter break.
+    assert 'model_name="model"x' not in result
     _cleanup_singletons()
 
 

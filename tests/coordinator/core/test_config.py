@@ -110,13 +110,14 @@ def test_default_config_initialization():
     assert config.logging_config.log_max_line_length == 8192
     assert config.prometheus_metrics_config.reuse_time == 3
     assert config.exception_config.max_retry == 5
-    assert config.exception_config.reschedule_enabled is True
-    assert config.exception_config.recompute_enabled is True
+    assert config.exception_config.reschedule_enabled is False
+    assert not hasattr(config.exception_config, "recompute_enabled")
     assert config.exception_config.first_token_timeout == 600
     assert not hasattr(config.scheduler_config, "deploy_mode")
     assert config.scheduler_config.scheduler_type.value == "load_balance"
     assert config.timeout_config.request_timeout == 30
     assert config.api_key_config.enable_api_key is False
+    assert config.mgmt_api_key_config.enable_api_key is False
     assert config.rate_limit_config.enable_rate_limit is False
     assert config.api_config.coordinator_api_infer_port == 1025
     assert config.api_config.coordinator_api_mgmt_port == 1026
@@ -133,6 +134,10 @@ def test_from_json_success(_temp_json_file):
             "valid_keys": ["test-key"],
             "header_name": "X-API-Key",
             "key_prefix": "Bearer ",
+        },
+        "mgmt_api_key_config": {
+            "enable_api_key": True,
+            "api_key_file": "/run/secrets/motor-mgmt-api-key",
         },
         "rate_limit_config": {
             "enable_rate_limit": True,
@@ -151,6 +156,8 @@ def test_from_json_success(_temp_json_file):
     assert config.exception_config.max_retry == 10
     assert not hasattr(config.scheduler_config, "deploy_mode")
     assert config.api_key_config.enable_api_key is True
+    assert config.mgmt_api_key_config.enable_api_key is True
+    assert config.mgmt_api_key_config.api_key_file == "/run/secrets/motor-mgmt-api-key"
     assert config.rate_limit_config.enable_rate_limit is True
     assert config.config_path == _temp_json_file
 
@@ -177,7 +184,7 @@ def test_new_reschedule_config_takes_precedence_over_deprecated_alias(_temp_json
     test_config = {
         "exception_config": {
             "recompute_enabled": False,
-            "reschedule_enabled": True,
+            "reschedule_config": {"enable": True},
         }
     }
     with open(_temp_json_file, 'w', encoding="utf-8") as f:
@@ -225,6 +232,118 @@ def test_from_json_maps_hybrid_instances(_temp_json_file):
     assert config.deploy_config.d_instances_num == 3
 
 
+def test_from_json_builds_aigw_from_union_config(_temp_json_file):
+    """PD hybrid: auto-build aigw metadata from motor_engine_union_config."""
+    user_config = {
+        "motor_coordinator_config": {},
+        "motor_engine_union_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "qwen3-8B",
+                "max_model_len": 4096,
+            },
+        },
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.aigw_model is not None
+    assert config.aigw_model["id"] == "qwen3-8B"
+    assert config.aigw_model["object"] == "model"
+    assert config.aigw_model["owned_by"] == "motor"
+    assert config.aigw_model["p_max_seqlen"] == 4096
+    assert config.aigw_model["d_max_seqlen"] == 4096
+    assert config.aigw_model["slo_ttft"] == 1000
+    assert config.aigw_model["slo_tpot"] == 50
+
+
+def test_from_json_builds_aigw_from_pd_over_union(_temp_json_file):
+    """When both PD and union exist, prefer prefill/decode for aigw (same as historical PD path)."""
+    user_config = {
+        "motor_coordinator_config": {},
+        "motor_engine_prefill_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "pd-model",
+                "max_model_len": 8192,
+            },
+        },
+        "motor_engine_decode_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "pd-model",
+                "max_model_len": 4096,
+            },
+        },
+        "motor_engine_union_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "union-model",
+                "max_model_len": 2048,
+            },
+        },
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.aigw_model["id"] == "pd-model"
+    assert config.aigw_model["p_max_seqlen"] == 8192
+    assert config.aigw_model["d_max_seqlen"] == 4096
+
+
+def test_from_json_explicit_aigw_merges_with_union_defaults(_temp_json_file):
+    """Explicit aigw fields are kept; missing fields still filled from union path."""
+    user_config = {
+        "motor_coordinator_config": {
+            "aigw": {
+                "id": "custom-id",
+                "slo_ttft": 2000,
+            }
+        },
+        "motor_engine_union_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "qwen3-8B",
+                "max_model_len": 2048,
+            },
+        },
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.aigw_model["id"] == "custom-id"
+    assert config.aigw_model["p_max_seqlen"] == 2048
+    assert config.aigw_model["d_max_seqlen"] == 2048
+    assert config.aigw_model["slo_ttft"] == 2000
+    assert config.aigw_model["slo_tpot"] == 50
+
+
+def test_from_json_union_missing_engine_config_logs_available_keys(_temp_json_file, caplog):
+    """Union without engine_config should warn with available section keys."""
+    user_config = {
+        "motor_coordinator_config": {},
+        "motor_engine_union_config": {
+            "engine_type": "vllm",
+            "model_config": {"model_name": "qwen3-8B"},
+        },
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    with caplog.at_level("WARNING"):
+        config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.aigw_model is None
+    assert any("Failed to build aigw model metadata" in record.message for record in caplog.records)
+    assert any("engine_config" in record.message and "Available keys" in record.message for record in caplog.records)
+
+
 def test_from_json_maps_pd_fallback_switch_from_scheduler_config(_temp_json_file):
     user_config = {
         "motor_deploy_config": {
@@ -264,8 +383,46 @@ def test_from_json_file_not_found():
     assert config.api_config.coordinator_api_infer_port == 1025  # default value
 
 
-def test_from_json_loads_token_sampling_config_top_level(_temp_json_file):
-    """``token_sampling_config`` merges from flat coordinator JSON."""
+def test_from_json_loads_precision_detection_config_top_level(_temp_json_file):
+    """``precision_detection_config`` merges from flat coordinator JSON."""
+    test_config = {
+        "precision_detection_config": {
+            "precision_check_enabled": True,
+            "interval_seconds": 45.5,
+            "logprobs_count": 3,
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.precision_detection_config.precision_check_enabled is True
+    assert config.precision_detection_config.interval_seconds == 45.5
+    assert config.precision_detection_config.logprobs_count == 3
+
+
+def test_from_json_loads_precision_detection_config_motor_coordinator_wrapper(_temp_json_file):
+    """``precision_detection_config`` loads from ``motor_coordinator_config`` user config shape."""
+    wrapped = {
+        "motor_coordinator_config": {
+            "precision_detection_config": {
+                "precision_check_enabled": True,
+                "interval_seconds": 60.0,
+                "logprobs_count": 2,
+            }
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(wrapped, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.precision_detection_config.precision_check_enabled is True
+    assert config.precision_detection_config.interval_seconds == 60.0
+    assert config.precision_detection_config.logprobs_count == 2
+
+
+def test_from_json_loads_deprecated_token_sampling_config(_temp_json_file):
+    """``token_sampling_config`` remains accepted for old user config files."""
     test_config = {
         "token_sampling_config": {
             "precision_check_enabled": True,
@@ -277,63 +434,73 @@ def test_from_json_loads_token_sampling_config_top_level(_temp_json_file):
         json.dump(test_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
-    assert config.token_sampling_config.precision_check_enabled is True
-    assert config.token_sampling_config.interval_seconds == 45.5
-    assert config.token_sampling_config.logprobs_count == 3
+    assert config.precision_detection_config.precision_check_enabled is True
+    assert config.precision_detection_config.interval_seconds == 45.5
+    assert config.precision_detection_config.logprobs_count == 3
 
 
-def test_from_json_loads_token_sampling_config_motor_coordinator_wrapper(_temp_json_file):
-    """``token_sampling_config`` loads from ``motor_coordinator_config`` user config shape."""
-    wrapped = {
-        "motor_coordinator_config": {
-            "token_sampling_config": {
-                "precision_check_enabled": True,
-                "interval_seconds": 60.0,
-                "logprobs_count": 2,
-            }
-        }
+def test_from_json_precision_detection_config_precedes_deprecated_token_sampling_config(_temp_json_file):
+    """New user-facing config wins when both old and new names are present."""
+    test_config = {
+        "precision_detection_config": {
+            "precision_check_enabled": True,
+            "interval_seconds": 60.0,
+            "logprobs_count": 5,
+        },
+        "token_sampling_config": {
+            "precision_check_enabled": False,
+            "interval_seconds": 10.0,
+            "logprobs_count": 1,
+        },
     }
     with open(_temp_json_file, "w", encoding="utf-8") as f:
-        json.dump(wrapped, f)
+        json.dump(test_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
-    assert config.token_sampling_config.precision_check_enabled is True
-    assert config.token_sampling_config.interval_seconds == 60.0
-    assert config.token_sampling_config.logprobs_count == 2
+    assert config.precision_detection_config.precision_check_enabled is True
+    assert config.precision_detection_config.interval_seconds == 60.0
+    assert config.precision_detection_config.logprobs_count == 5
 
 
-def test_token_sampling_config_validation_non_positive_interval():
-    with pytest.raises(ValueError, match="token_sampling_config.interval_seconds"):
+def test_to_dict_uses_precision_detection_config_name():
+    config_dict = CoordinatorConfig().to_dict()
+
+    assert "precision_detection_config" in config_dict
+    assert "token_sampling_config" not in config_dict
+
+
+def test_precision_detection_config_validation_non_positive_interval():
+    with pytest.raises(ValueError, match="precision_detection_config.interval_seconds"):
         c = CoordinatorConfig()
-        c.token_sampling_config.interval_seconds = 0
+        c.precision_detection_config.interval_seconds = 0
         c.validate_config()
 
 
-def test_token_sampling_config_validation_non_positive_logprobs():
-    with pytest.raises(ValueError, match="token_sampling_config.logprobs_count"):
+def test_precision_detection_config_validation_non_positive_logprobs():
+    with pytest.raises(ValueError, match="precision_detection_config.logprobs_count"):
         c = CoordinatorConfig()
-        c.token_sampling_config.logprobs_count = 0
+        c.precision_detection_config.logprobs_count = 0
         c.validate_config()
 
 
-def test_token_sampling_config_validation_non_positive_precision_threshold():
-    with pytest.raises(ValueError, match="token_sampling_config.precision_issue_threshold"):
+def test_precision_detection_config_validation_non_positive_precision_threshold():
+    with pytest.raises(ValueError, match="precision_detection_config.precision_issue_threshold"):
         c = CoordinatorConfig()
-        c.token_sampling_config.precision_issue_threshold = 0
+        c.precision_detection_config.precision_issue_threshold = 0
         c.validate_config()
 
 
-def test_token_sampling_config_validation_non_positive_probe_attempts():
-    with pytest.raises(ValueError, match="token_sampling_config.probe_max_attempts"):
+def test_precision_detection_config_validation_non_positive_probe_attempts():
+    with pytest.raises(ValueError, match="precision_detection_config.probe_max_attempts"):
         c = CoordinatorConfig()
-        c.token_sampling_config.probe_max_attempts = 0
+        c.precision_detection_config.probe_max_attempts = 0
         c.validate_config()
 
 
-def test_token_sampling_config_validation_non_positive_probe_timeout():
-    with pytest.raises(ValueError, match="token_sampling_config.probe_timeout_seconds"):
+def test_precision_detection_config_validation_non_positive_probe_timeout():
+    with pytest.raises(ValueError, match="precision_detection_config.probe_timeout_seconds"):
         c = CoordinatorConfig()
-        c.token_sampling_config.probe_timeout_seconds = 0
+        c.precision_detection_config.probe_timeout_seconds = 0
         c.validate_config()
 
 
@@ -342,6 +509,14 @@ def test_config_validation_success():
     config = CoordinatorConfig()
     # Should not raise any exception
     config.validate_config()
+
+
+def test_config_validation_rejects_enabled_management_auth_without_key_file():
+    config = CoordinatorConfig()
+    config.mgmt_api_key_config.enable_api_key = True
+
+    with pytest.raises(ValueError, match="api_key_file cannot be empty"):
+        config.validate_config()
 
 
 @pytest.mark.parametrize(
@@ -389,6 +564,61 @@ def test_config_validation_errors(param, value, expected_error):
             setattr(config.standby_config, param, value)
         elif param in ["etcd_port", "etcd_timeout"]:
             setattr(config.etcd_config, param, value)
+        elif param in ["query_encoding"]:
+            setattr(config.scheduler_config.kv_conductor_config, param, value)
+        config.validate_config()
+
+
+def test_worker_metaserver_base_port_defaults_to_12000():
+    config = CoordinatorConfig()
+    assert config.inference_workers_config.worker_metaserver_base_port == 12000
+    config.validate_config()
+
+
+def test_worker_metaserver_base_port_zero_is_disabled():
+    config = CoordinatorConfig()
+    config.inference_workers_config.worker_metaserver_base_port = 0
+    config.validate_config()
+
+
+def test_worker_metaserver_base_port_overflow_is_rejected():
+    config = CoordinatorConfig()
+    config.inference_workers_config.num_workers = 4
+    config.inference_workers_config.worker_metaserver_base_port = 65534
+    with pytest.raises(ValueError, match="worker_metaserver_base_port \\+ num_workers - 1"):
+        config.validate_config()
+
+
+def test_worker_metaserver_startup_allows_unspecified_listen_host_without_pod_ip(monkeypatch):
+    """Listen 0.0.0.0 is valid; unreachable callback host is checked only on Trigger."""
+    monkeypatch.delenv("POD_IP", raising=False)
+    config = CoordinatorConfig()
+    config.api_config.coordinator_api_host = "0.0.0.0"
+
+    config.validate_config()
+
+
+def test_worker_metaserver_accepts_pod_ip_with_unspecified_listen_host(monkeypatch):
+    monkeypatch.setenv("POD_IP", "10.0.0.8")
+    config = CoordinatorConfig()
+    config.api_config.coordinator_api_host = "0.0.0.0"
+
+    config.validate_config()
+
+
+def test_config_validation_query_encoding_defaults_ok():
+    """Default query_encoding (msgpack) and json both validate."""
+    config = CoordinatorConfig()
+    config.validate_config()  # default msgpack
+    config.scheduler_config.kv_conductor_config.query_encoding = "json"
+    config.validate_config()
+
+
+def test_config_validation_query_encoding_invalid():
+    """Invalid query_encoding fails at startup validation."""
+    with pytest.raises(ValueError, match="query_encoding must be one of"):
+        config = CoordinatorConfig()
+        config.scheduler_config.kv_conductor_config.query_encoding = "MsgPack"
         config.validate_config()
 
 
@@ -421,6 +651,7 @@ def test_to_dict():
         'etcd_tls_config',
         'timeout_config',
         'api_key_config',
+        'mgmt_api_key_config',
         'rate_limit_config',
         'standby_config',
         'etcd_config',
@@ -438,7 +669,7 @@ def test_to_dict():
     # Check enum serialization
     assert 'deploy_mode' not in config_dict['scheduler_config']
     assert config_dict['scheduler_config']['scheduler_type'] == 'load_balance'
-    assert config_dict['exception_config']['reschedule_enabled'] is True
+    assert config_dict['exception_config']['reschedule_config']['enable'] is False
     assert 'recompute_enabled' not in config_dict['exception_config']
     assert 'recompute_max_retry' not in config_dict['exception_config']
 
@@ -650,14 +881,14 @@ def test_from_json_maps_union_kv_events_to_prefill_kv_event_config(_temp_json_fi
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
-    pk = config.prefill_kv_event_config
+    kr = config.scheduler_config.kv_conductor_config
 
     assert config.scheduler_config.scheduler_type.value == "kv_cache_affinity"
-    assert pk.endpoint == "tcp://*:5557"
-    assert pk.replay_endpoint == "tcp://*:6667"
-    assert pk.model_path == "/mnt/weight/qwen3_8B"
-    assert pk.http_server_port == 14444
-    assert pk.block_size == 64
+    assert kr.endpoint == "tcp://*:5557"
+    assert kr.replay_endpoint == "tcp://*:6667"
+    assert kr.model_path == "/mnt/weight/qwen3_8B"
+    assert kr.http_server_port == 14444
+    assert kr.block_size == 64
 
 
 def test_from_json_prefill_kv_event_prefers_prefill_over_union(_temp_json_file):
@@ -690,11 +921,11 @@ def test_from_json_prefill_kv_event_prefers_prefill_over_union(_temp_json_file):
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
-    pk = config.prefill_kv_event_config
+    kr = config.scheduler_config.kv_conductor_config
 
-    assert pk.endpoint == "tcp://*:1111"
-    assert pk.replay_endpoint == "tcp://*:2222"
-    assert pk.model_path == "/prefill/model"
+    assert kr.endpoint == "tcp://*:1111"
+    assert kr.replay_endpoint == "tcp://*:2222"
+    assert kr.model_path == "/prefill/model"
 
 
 def test_from_json_union_without_kv_events_skips_auto_merge(_temp_json_file):
@@ -714,8 +945,8 @@ def test_from_json_union_without_kv_events_skips_auto_merge(_temp_json_file):
 
     config = CoordinatorConfig.from_json(_temp_json_file)
 
-    assert config.prefill_kv_event_config.endpoint == ""
-    assert config.prefill_kv_event_config.model_path == ""
+    assert config.scheduler_config.kv_conductor_config.endpoint == ""
+    assert config.scheduler_config.kv_conductor_config.model_path == ""
 
 
 def test_from_json_maps_prefill_kv_events_regression(_temp_json_file):
@@ -738,10 +969,141 @@ def test_from_json_maps_prefill_kv_events_regression(_temp_json_file):
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
-    pk = config.prefill_kv_event_config
+    kr = config.scheduler_config.kv_conductor_config
 
-    assert pk.endpoint == "tcp://*:5557"
-    assert pk.replay_endpoint == "tcp://*:6667"
-    assert pk.model_path == "/mnt/weight/qwen3_8B"
-    assert pk.http_server_port == 15555
-    assert pk.block_size == 32
+    assert kr.endpoint == "tcp://*:5557"
+    assert kr.replay_endpoint == "tcp://*:6667"
+    assert kr.model_path == "/mnt/weight/qwen3_8B"
+    assert kr.http_server_port == 15555
+    assert kr.block_size == 32
+
+
+def test_from_json_loads_nested_kv_affinity(_temp_json_file):
+    test_config = {
+        "scheduler_config": {
+            "scheduler_type": "kv_cache_affinity",
+            "kv_affinity": {
+                "mode": "load_gated",
+                "load_weight": 2.0,
+                "overlap_credit": 0.5,
+                "prefill_load_scale": 1.5,
+                "load_gate_topn": 3,
+                "w_npu": 1.0,
+                "w_cpu": 0.5,
+                "w_disk": 0.25,
+            },
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    affinity = config.scheduler_config.kv_affinity
+    assert affinity.mode == "load_gated"
+    assert affinity.load_weight == 2.0
+    assert affinity.overlap_credit == 0.5
+    assert affinity.prefill_load_scale == 1.5
+    assert affinity.load_gate_topn == 3
+    assert affinity.w_npu == 1.0
+    assert affinity.w_cpu == 0.5
+    assert affinity.w_disk == 0.25
+
+
+def test_from_json_migrates_legacy_flat_kv_affinity_keys(_temp_json_file, caplog):
+    test_config = {
+        "scheduler_config": {
+            "scheduler_type": "kv_cache_affinity",
+            "kv_affinity_mode": "load_gated",
+            "kv_affinity_load_weight": 2.0,
+            "kv_affinity_w_cpu": 0.5,
+            "kv_affinity_w_disk": 0.1,
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    affinity = config.scheduler_config.kv_affinity
+    assert affinity.mode == "load_gated"
+    assert affinity.load_weight == 2.0
+    assert affinity.w_cpu == 0.5
+    assert affinity.w_disk == 0.1
+    assert "kv_affinity_* flat keys are deprecated" in caplog.text
+
+
+def test_from_json_nested_kv_affinity_wins_over_legacy_flat(_temp_json_file):
+    test_config = {
+        "scheduler_config": {
+            "kv_affinity_mode": "load_gated",
+            "kv_affinity_load_weight": 9.0,
+            "kv_affinity": {
+                "mode": "unified",
+                "load_weight": 1.5,
+            },
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    affinity = config.scheduler_config.kv_affinity
+    assert affinity.mode == "unified"
+    assert affinity.load_weight == 1.5
+
+
+def test_invalid_context_budget_mode_is_rejected():
+    config = CoordinatorConfig()
+    config.context_budget_mode = "truncate"
+
+    with pytest.raises(ValueError, match="context_budget_mode"):
+        config.validate_config()
+
+
+def test_context_budget_on_requires_model_metadata():
+    config = CoordinatorConfig()
+    config.context_budget_mode = "on"
+
+    with pytest.raises(ValueError, match="kv_conductor_config.model_path"):
+        config.validate_config()
+
+
+def test_context_budget_reuses_engine_model_config_without_kv_events(_temp_json_file):
+    """All schedulers can reuse engine sections for tokenizer path and context limits."""
+    user_config = {
+        "motor_coordinator_config": {
+            "context_budget_mode": "on",
+            "scheduler_config": {
+                "scheduler_type": "load_balance",
+                "kv_conductor_config": {
+                    "conductor_service": "manual-conductor",
+                },
+            },
+        },
+        "motor_engine_prefill_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "glm-5.2",
+                "model": "/mnt/weight/glm-5.2",
+                "max_model_len": 8192,
+            },
+        },
+        "motor_engine_decode_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "glm-5.2",
+                "model": "/mnt/weight/glm-5.2",
+                "max_model_len": 4096,
+            },
+        },
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.scheduler_config.scheduler_type.value == "load_balance"
+    assert config.context_budget_mode == "on"
+    assert config.scheduler_config.kv_conductor_config.model_path == "/mnt/weight/glm-5.2"
+    assert config.scheduler_config.kv_conductor_config.conductor_service == "manual-conductor"
+    assert config.aigw_model["p_max_seqlen"] == 8192
+    assert config.aigw_model["d_max_seqlen"] == 4096

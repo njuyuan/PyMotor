@@ -128,6 +128,20 @@ class FaultToleranceConfig:
     enable_token_reinference: bool = True  # Enable/disable token reinference strategy
     scale_p2d_d_instance_reinit_wait_timeout: int = 60  # seconds to wait for D instance re-init before ScaleP2D
 
+    # Fallback engine relaunch (restart engines in place, then containers):
+    # when an engine is reported DEAD or a fast-recovery strategy fails, the
+    # strategy center escalates to EngineRelaunchStrategy. Disabling restores
+    # the legacy behavior (heartbeat suicide -> k8s pod restart only).
+    enable_engine_relaunch: bool = True
+    #: Total budget for relaunching engines (dispatch + model loading).
+    engine_relaunch_complete_timeout_sec: int = 600
+    #: Polling interval while waiting for the engines to come back.
+    engine_relaunch_poll_interval_sec: float = 5.0
+    #: Dispatch retries (with 2s backoff) per NodeManager.
+    engine_relaunch_dispatch_retries: int = 3
+    #: Consecutive poll failures before a NodeManager counts as unreachable.
+    engine_relaunch_nm_unreachable_threshold: int = 3
+
 
 @dataclass
 class ControllerConfig:
@@ -147,6 +161,8 @@ class ControllerConfig:
     standby_config: StandbyConfig = field(default_factory=StandbyConfig)
     etcd_config: EtcdConfig = field(default_factory=EtcdConfig)
     port_allocator_config: PortAllocatorConfig = field(default_factory=PortAllocatorConfig)
+    # Daemon loop check interval (seconds)
+    daemon_loop_interval: float = 5.0
     # Token sampling precision alarm: when True, controller terminates decode instance on precision alarm
     precision_auto_recovery_enabled: bool = field(default=False)
 
@@ -232,6 +248,9 @@ class ControllerConfig:
             if 'precision_auto_recovery_enabled' in cfg:
                 config.precision_auto_recovery_enabled = bool(cfg['precision_auto_recovery_enabled'])
 
+            if 'daemon_loop_interval' in cfg:
+                config.daemon_loop_interval = float(cfg['daemon_loop_interval'])
+
             apply_config_path_metadata(config, config_path)
             if not config_path:
                 config.last_modified = None
@@ -299,9 +318,26 @@ class ControllerConfig:
         if not (1 <= self.fault_tolerance_config.scale_p2d_d_instance_reinit_wait_timeout <= 600):
             errors.append("scale_p2d_d_instance_reinit_wait_timeout must be in range 1-600")
 
+        ft_config = self.fault_tolerance_config
+        if not (60 <= ft_config.engine_relaunch_complete_timeout_sec <= 3600):
+            errors.append("engine_relaunch_complete_timeout_sec must be in range 60-3600")
+
+        if not (1 <= ft_config.engine_relaunch_poll_interval_sec <= 60):
+            errors.append("engine_relaunch_poll_interval_sec must be in range 1-60")
+
+        if not (0 <= ft_config.engine_relaunch_dispatch_retries <= 10):
+            errors.append("engine_relaunch_dispatch_retries must be in range 0-10")
+
+        if not (1 <= ft_config.engine_relaunch_nm_unreachable_threshold <= 10):
+            errors.append("engine_relaunch_nm_unreachable_threshold must be in range 1-10")
+
         # Validate standby configuration
         if self.standby_config.master_standby_check_interval <= 0:
             errors.append("master_standby_check_interval must be greater than 0")
+
+        # Validate daemon configuration
+        if self.daemon_loop_interval <= 0:
+            errors.append("daemon_loop_interval must be greater than 0")
 
         # Validate ETCD configuration
         if not (1 <= self.etcd_config.etcd_port <= 65535):
@@ -373,6 +409,9 @@ class ControllerConfig:
             f"    ├─ Management TLS:      {'Enabled' if self.mgmt_tls_config.enable_tls else 'Disabled'}\n"
             f"    └─ Observability TLS:   {'Enabled' if self.observability_tls_config.enable_tls else 'Disabled'}\n"
             "\n"
+            "  Daemon:\n"
+            f"    └─ Loop Interval:        {self.daemon_loop_interval} seconds\n"
+            "\n"
             "  Instance Management:\n"
             f"    ├─ Assemble Timeout:     {self.instance_config.instance_assemble_timeout} seconds\n"
             f"    ├─ Heartbeat Timeout:    {self.instance_config.instance_heartbeat_timeout} seconds\n"
@@ -387,12 +426,14 @@ class ControllerConfig:
             f"    │   ├─ Host:             {self.etcd_config.etcd_host}\n"
             f"    │   ├─ Port:             {self.etcd_config.etcd_port}\n"
             f"    │   └─ Timeout:          {self.etcd_config.etcd_timeout} seconds\n"
-            f"    ├─ Observability:        {'Enabled' if enable_observability else 'Disabled'}\n"
-            f"    │   └─ Metrics TTL:      {metrics_ttl} seconds\n"
             f"    └─ Master/Standby:       {'Enabled' if self.standby_config.enable_master_standby else 'Disabled'}\n"
             f"        ├─ Check Interval:   {master_standby_check_interval} seconds\n"
             f"        ├─ Lock TTL:         {master_lock_ttl} seconds\n"
             f"        └─ Lock Key:         {master_lock_key}\n"
+            "\n"
+            "  Observability:\n"
+            f"    ├─ Enabled:               {'Yes' if enable_observability else 'No'}\n"
+            f"    └─ Metrics TTL:           {metrics_ttl} seconds\n"
             "\n"
             "  Configuration:\n"
             f"    └─ Config Path:         {self.config_path or 'Not set'}\n"

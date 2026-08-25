@@ -42,6 +42,8 @@ A5_SCHEDULE_POLICY_BY_ACCELERATOR_TYPE = {
 A5_HOST_PATH_VOLUMES = [
     {"name": "host-lib64", "path": "/usr/lib64"},
     {"name": "hixlep", "path": "/etc/hixlep"},
+    {"name": "route-conf", "path": "/lib/route.conf"},
+    {"name": "urma-admin", "path": "/usr/bin/urma_admin", "type": "File"},
 ]
 HOST_NETWORK = "hostNetwork"
 DNS_POLICY = "dnsPolicy"
@@ -88,6 +90,7 @@ SINGLE_CONTAINER_SHELL_PATH = os.path.join(STARTUP_ROOT_PATH, "roles/all_combine
 MOTOR_COMMON_ENV = "motor_common_env"
 WEIGHT_MOUNT = "weight-mount"
 KV_CACHE_STORE_CONFIG = "kv_cache_store_config"
+TARGET_JOB_ID = "target_job_id"
 KV_STORE_BACKEND = "backend"
 KV_CACHE_STORE_PORT = "port"
 KV_STORE_EVICTION_HIGH_WATERMARK_RATIO = "eviction_high_watermark_ratio"
@@ -123,6 +126,8 @@ SERVER_BASE_NAME_MAP = {
     ENGINE_TYPE_SGLANG: ENGINE_TYPE_SGLANG,
 }
 LOG_PATH = "plog-path"
+CACHE_PATH = "cache-path"
+DEFAULT_CACHE_MOUNT_PATH = "/root/.cache"
 DEPLOY_YAML_ROOT_PATH = "./yaml_template"
 OUTPUT_ROOT_PATH = "./output_yamls"
 SELECTOR = "selector"
@@ -177,6 +182,7 @@ ROLE_PREFILL = "prefill"
 ROLE_DECODE = "decode"
 ROLE_UNION = "union"
 ROLE_KV_STORE = "kv-store"
+KV_STORE_APP_LABEL = "mindie-motor-kv-store"
 ROLE_KV_CONDUCTOR = "kv-conductor"
 NODE_TYPE_E = "e"
 NODE_TYPE_P = "p"
@@ -185,6 +191,12 @@ NODE_TYPE_U = "u"
 ROLE_SINGLE_CONTAINER = "SINGLE_CONTAINER"
 REQUESTS = "requests"
 LIMITS = "limits"
+PREFILL_NODE_SELECTOR = "prefill_node_selector"
+DECODE_NODE_SELECTOR = "decode_node_selector"
+CONTROLLER_NODE_SELECTOR = "controller_node_selector"
+COORDINATOR_NODE_SELECTOR = "coordinator_node_selector"
+KV_POOL_NODE_SELECTOR = "kv_pool_node_selector"
+KV_CONDUCTOR_NODE_SELECTOR = "kv_conductor_node_selector"
 
 ENV_ROLE = "ROLE"
 ENV_JOB_NAME = "JOB_NAME"
@@ -203,12 +215,10 @@ ENV_KV_STORE_BACKEND = "KV_STORE_BACKEND"
 ENV_MMC_CONFIG_STORE_URL = "MMC_CONFIG_STORE_URL"
 ENV_MMC_METRICS_URL = "MMC_METRICS_URL"
 ENV_MMC_LOCAL_CONFIG_PATH = "MMC_LOCAL_CONFIG_PATH"
-DEFAULT_MMC_LOCAL_CONFIG_PATH = "/usr/local/Ascend/pyMotor/conf/mmc-local.conf"
+DEFAULT_MMC_LOCAL_CONFIG_PATH = "/usr/local/Ascend/pyMotor/conf/mmc-local-inprocess.conf"
 ENV_MMC_LOCAL_SERVICE_MODE = "MMC_LOCAL_SERVICE_MODE"
 MMC_LOCAL_SERVICE_CONFIG_KEY = "local_service_mode"
-MMC_DRAM_SIZE_CONFIG_KEY = "dram_size"
-ENV_MMC_DRAM_SIZE = "MMC_DRAM_SIZE"
-ENV_DISAGGREGATION_BOOTSTRAP_PORT = "DISAGGREGATION_BOOTSTRAP_PORT"
+
 ENV_ASCEND_MF_STORE_URL = "ASCEND_MF_STORE_URL"
 ENV_ASCEND_MF_STORE_PORT = "ASCEND_MF_STORE_PORT"
 ENV_ASCEND_MF_TRANSFER_PROTOCOL = "ASCEND_MF_TRANSFER_PROTOCOL"
@@ -226,6 +236,8 @@ WEIGHT_MOUNT_PATH = "weight_mount_path"
 
 MOTOR_DEPLOY_CONFIG = "motor_deploy_config"
 MOTOR_ENGINE_PREFILL_CONFIG = "motor_engine_prefill_config"
+MOTOR_ENGINE_DECODE_CONFIG = "motor_engine_decode_config"
+MOTOR_ENGINE_ENCODE_CONFIG = "motor_engine_encode_config"
 MOTOR_ENGINE_UNION_CONFIG = "motor_engine_union_config"
 ENGINE_CONFIG = "engine_config"
 KV_TRANSFER_CONFIG = "kv_transfer_config"
@@ -235,6 +247,7 @@ MULTI_CONNECTOR = "MultiConnector"
 PORTS = "ports"
 PORT = "port"
 TARGET_PORT = "targetPort"
+NODE_PORT = "nodePort"
 MOUNT_PATH = "mountPath"
 DEFAULT_WEIGHT_MOUNT_PATH = "/mnt/weight"
 JOB_NAME = "job-name"
@@ -356,3 +369,11 @@ FLASH_DURATION = 1.2
 MIN_BOX_WIDTH = 88
 # Maximum box width
 MAX_BOX_WIDTH = 140
+SCHEDULING_QUEUE = "scheduling_queue"
+COORDINATOR_SERVICE_NAME = "coordinator_service_name"
+COORDINATOR_INFER_NODE_PORT = "coordinator_infer_node_port"
+COORDINATOR_OBS_NODE_PORT = "coordinator_obs_node_port"
+CONTROLLER_OBSERVABILITY_NODE_PORT = "controller_observability_node_port"
+NODEPORT_CONFLICT_COORDINATOR_FILE = "nodeport_conflict_coordinator.txt"
+NODEPORT_CONFLICT_CONTROLLER_FILE = "nodeport_conflict_controller.txt"
+VOLCANO_QUEUE_ANNOTATION = "scheduling.volcano.sh/queue-name"

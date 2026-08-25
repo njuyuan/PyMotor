@@ -73,7 +73,6 @@ def _make_prefill_instance(
                 id=endpoint_id,
                 ip=f"10.0.0.{instance_id}",
                 business_port=f"80{idx}",
-                mgmt_port=f"90{idx}",
                 status=EndpointStatus.NORMAL,
                 workload=Workload(),
             )
@@ -165,7 +164,6 @@ async def test_allocate_only_accepts_scalar_workload_fields():
             "role": PDRole.ROLE_P.value,
             "req_id": "req-scalar",
             "workload_active_tokens": 3.0,
-            "workload_active_kv_cache": 0.0,
         },
     )
 

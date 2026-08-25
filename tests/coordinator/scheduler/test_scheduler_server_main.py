@@ -95,12 +95,14 @@ def _make_instance(
     instance_id: int,
     endpoint_ids: tuple[int, ...],
     role: PDRole = PDRole.ROLE_P,
+    engine_type: str | None = None,
 ) -> Instance:
     inst = Instance(
         job_name=f"{role.value}-{instance_id}",
         model_name="test_model",
         id=instance_id,
         role=role,
+        engine_type=engine_type,
         status=InsStatus.ACTIVE,
         parallel_config=ParallelConfig(dp_size=len(endpoint_ids)),
     )
@@ -111,7 +113,6 @@ def _make_instance(
                 id=ep_id,
                 ip=f"10.0.0.{instance_id}",
                 business_port=f"80{idx}",
-                mgmt_port=f"90{idx}",
                 status=EndpointStatus.NORMAL,
                 workload=Workload(),
             )
@@ -191,14 +192,24 @@ class TestSerializeInstanceMinimal:
 
     def test_valid_instance_returns_minimal_fields(self):
         inst = _make_instance(7, (70,), role=PDRole.ROLE_D)
+        inst.dispatch_capabilities = ["concurrent_engine_sync"]
+        inst.engine_type = "vllm"
         result = _serialize_instance_minimal(inst)
         assert result["id"] == 7
         assert result["role"] == PDRole.ROLE_D
         assert result["job_name"] == inst.job_name
         assert result["model_name"] == "test_model"
-        assert result["engine_type"] is None
-        assert result["dispatch_capabilities"] == []
+        assert result["engine_type"] == "vllm"
+        assert result["dispatch_capabilities"] == ["concurrent_engine_sync"]
         assert len(result) == 6
+
+    def test_allocate_only_roundtrip_keeps_trigger_capability(self):
+        """ALLOCATE_ONLY minimal payload must keep caps so Worker can select TRIGGER."""
+        inst = _make_instance(8, (80,), role=PDRole.ROLE_D, engine_type="vllm")
+        inst.dispatch_capabilities = ["concurrent_engine_sync"]
+        restored = _instance_from_dict(_serialize_instance_minimal(inst))
+        assert restored is not None
+        assert restored.dispatch_capabilities == ["concurrent_engine_sync"]
 
 
 class TestSerializeEndpointMinimal:
@@ -206,29 +217,35 @@ class TestSerializeEndpointMinimal:
         assert _serialize_endpoint_minimal(None) == {}
 
     def test_endpoint_without_status(self):
-        ep = Endpoint(id=11, ip="1.2.3.4", business_port="8080", mgmt_port="9090")
+        ep = Endpoint(id=11, ip="1.2.3.4", business_port="8080")
         result = _serialize_endpoint_minimal(ep)
         assert result["id"] == 11
         assert result["ip"] == "1.2.3.4"
         assert result["business_port"] == "8080"
-        assert result["mgmt_port"] == "9090"
+        assert "mgmt_port" not in result
 
     def test_endpoint_with_status_serializes_value(self):
         ep = Endpoint(
             id=12,
             ip="5.6.7.8",
             business_port="8081",
-            mgmt_port="9090",
             status=EndpointStatus.NORMAL,
         )
         result = _serialize_endpoint_minimal(ep)
         assert result["status"] == EndpointStatus.NORMAL.value
 
-    def test_endpoint_with_empty_mgmt_port_defaults_empty_string(self):
-        """mgmt_port='' → serializer returns empty string (falsy → or '' branch)."""
-        ep = Endpoint(id=13, ip="9.9.9.9", business_port="9000", mgmt_port="")
+    def test_endpoint_serializes_bootstrap_port(self):
+        ep = Endpoint(
+            id=14,
+            ip="10.0.0.14",
+            business_port="8014",
+            bootstrap_port=9114,
+        )
+
         result = _serialize_endpoint_minimal(ep)
-        assert result["mgmt_port"] == ""
+        restored = Endpoint.model_validate(result)
+
+        assert restored.bootstrap_port == 9114
 
 
 class TestDispatchUnknownType:
@@ -768,6 +785,30 @@ class TestHandleAllocateOnlyEdgeCases:
             },
         )
         response = await dispatcher.dispatch(request)
+        assert response.response_type == SchedulerResponseType.SUCCESS
+        assert response.data["instance"] is None
+        assert response.data["endpoint"] is None
+
+    @pytest.mark.asyncio
+    async def test_required_engine_type_rejects_mismatched_candidate(self):
+        dispatcher, instance_manager, *_ = _make_dispatcher(scheduler_type=SchedulerType.ROUND_ROBIN)
+        instance = _make_instance(1, (10,), PDRole.ROLE_D, engine_type="vllm")
+        await instance_manager.refresh_instances(EventType.ADD, [instance])
+
+        request = SchedulerRequest(
+            request_type=SchedulerRequestType.ALLOCATE_ONLY,
+            request_id="req-engine-filter",
+            data={
+                "instance_id": 1,
+                "endpoint_id": 10,
+                "role": PDRole.ROLE_D.value,
+                "required_engine_type": "sglang",
+                "workload_active_tokens": 1,
+            },
+        )
+
+        response = await dispatcher.dispatch(request)
+
         assert response.response_type == SchedulerResponseType.SUCCESS
         assert response.data["instance"] is None
         assert response.data["endpoint"] is None

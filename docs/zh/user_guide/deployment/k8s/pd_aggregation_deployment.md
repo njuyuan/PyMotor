@@ -4,7 +4,7 @@
 
 ### PD 混部介绍
 
-**PD 混部**将 Prefill 与 Decode 能力部署在同一类 Engine Server 实例中。部署时不再分别拉起 prefill、decode 两类角色，而是由 `union` 角色承载完整推理能力；Coordinator 以 `single_node` 调度模式将请求分发到可用的 union 实例。
+**PD 混部**将 Prefill 与 Decode 能力部署在同一类原生引擎实例中。部署时不再分别拉起 prefill、decode 两类角色，而是由 `union` 角色承载完整推理能力；Coordinator 以 `single_node` 调度模式将请求分发到可用的 union 实例。
 
 与 [PD 分离部署](./pd_disaggregation_deployment.md) 相比，PD 混部减少了 P/D 角色拆分和 KV 跨角色传输配置，适用于快速验证、中小规模服务、资源规模较小或暂不需要独立规划 P/D 实例比例的场景。若业务需要针对 Prefill、Decode 两阶段分别规划资源、独立扩缩容或使用 PD 分离相关能力，建议使用 PD 分离部署。
 
@@ -13,7 +13,7 @@
 部署流程围绕三个入口展开：
 
 1. `user_config.json`：部署与业务的总配置，PD 混部重点配置 `hybrid_*` 字段、`motor_engine_union_config` 以及 Coordinator 的 `single_node` 调度模式。
-2. `env.json`：各组件环境变量，PD 混部的 Engine Server 环境变量配置在 `motor_engine_union_env` 中。
+2. `env.json`：各组件环境变量，PD 混部的原生引擎环境变量配置在 `motor_engine_union_env` 中。
 3. 部署脚本 `deploy.py`：读取上述配置，生成 K8s YAML、更新启动脚本、创建 ConfigMap 并执行 `kubectl apply`。
 
 **部署方式**：PD 混部默认使用 CRD 方式（`infer_service_set`），由 InferServiceSet 中的 `union` 角色拉起混部实例。若需沿用传统多 YAML Deployment，可在 `motor_deploy_config.deploy_mode` 中显式配置为 `multi_deployment`；但推荐优先使用默认 CRD 方式。
@@ -145,26 +145,29 @@ PD 混部场景不再需要配置 Coordinator 调度模式。Coordinator 会根�
 "motor_coordinator_config": {
   "scheduler_config": {
     "scheduler_type": "kv_cache_affinity",
-    "kv_affinity_mode": "unified",
-    "kv_affinity_load_weight": 1.0
+    "kv_affinity": {
+      "mode": "unified",
+      "load_weight": 1.0
+    }
   }
 }
 ```
 
-启用 KV Cache 亲和时，在 `examples/infer_engines/vllm/pd_hybrid/user_config.json` 中按上述示例修改 `motor_coordinator_config`、`motor_engine_union_config` 并增加 `kv_conductor_config` 即可，无需单独配置文件。KV Conductor 安装与部署说明见 [KV Cache 亲和部署](../../features/KV_cache_affinity.md)。
+启用 KV Cache 亲和时，在 `examples/infer_engines/vllm/pd_hybrid/user_config.json` 中按上述示例修改 `motor_coordinator_config`、`motor_engine_union_config` 并增加 `kv_conductor_config` 即可，无需单独配置文件。KV Conductor 安装与部署说明见 [KV Cache 亲和部署](../../features/kvcache_affinity.md)。
 
 | 配置项 | 类型 | 说明 |
 |--------|------|------|
 | scheduler_config.scheduler_type | string | 调度类型。默认 `load_balance`；启用 KV 亲和时配置为 `kv_cache_affinity` |
-| scheduler_config.kv_affinity_mode | string | KV 亲和子策略：`unified`（默认）或 `load_gated` |
-| scheduler_config.kv_affinity_load_weight | float | unified 模式下负载权重，默认 `1.0` |
-| scheduler_config.kv_affinity_overlap_credit | float | 缓存前缀对 prefill 成本的折扣系数，默认 `1.0` |
-| scheduler_config.kv_affinity_prefill_load_scale | float | unified 模式下 prefill 成本权重，默认 `1.0` |
-| scheduler_config.kv_affinity_load_gate_topn | int | load_gated 模式下保留的最小负载 endpoint 数量；`0` 时回退为 `2` |
+| scheduler_config.kv_affinity.mode | string | KV 亲和子策略：`unified`（默认）或 `load_gated` |
+| scheduler_config.kv_affinity.load_weight | float | unified 模式下负载权重，默认 `1.0` |
+| scheduler_config.kv_affinity.overlap_credit | float | 缓存前缀对 prefill 成本的折扣系数，默认 `1.0` |
+| scheduler_config.kv_affinity.prefill_load_scale | float | unified 模式下 prefill 成本权重，默认 `1.0` |
+| scheduler_config.kv_affinity.load_gate_topn | int | load_gated 模式下保留的最小负载 endpoint 数量；`0` 时回退为 `2` |
+| scheduler_config.kv_affinity.w_npu / w_cpu / w_disk | float | 互斥介质命中块权重，默认 `1.0` / `1.0` / `0.0` |
 
 ### motor_engine_union_config（混部引擎）
 
-`motor_engine_union_config` 用于配置混部 Engine Server。其结构与 PD 分离中的 `motor_engine_prefill_config` / `motor_engine_decode_config` 类似，但无需分别配置 P/D 两套引擎，也无需配置 `kv_transfer_config` 的 producer/consumer 角色。
+`motor_engine_union_config` 用于配置混部原生引擎。其结构与 PD 分离中的 `motor_engine_prefill_config` / `motor_engine_decode_config` 类似，但无需分别配置 P/D 两套引擎，也无需配置 `kv_transfer_config` 的 producer/consumer 角色。
 
 **配置示例**：
 
@@ -201,7 +204,7 @@ PD 混部场景不再需要配置 Coordinator 调度模式。Coordinator 会根�
 | engine_config.enable_expert_parallel | bool | 是否启用 EP |
 | engine_config.data_parallel_rpc_port | int | DP 侧 RPC 端口 |
 | engine_config.max_model_len | int | 最大模型上下文长度 |
-| engine_config.kv-events-config | object | 启用 KV Cache 亲和时配置 KV 事件发布（见 [KV Cache 亲和部署](../../features/KV_cache_affinity.md)） |
+| engine_config.kv-events-config | object | 启用 KV Cache 亲和时配置 KV 事件发布（见 [KV Cache 亲和部署](../../features/kvcache_affinity.md)） |
 | engine_config.enable-prefix-caching | bool | 启用 KV Cache 亲和时建议开启前缀缓存 |
 | 其它键 | - | 引擎原生参数，按所选引擎文档直接填写 |
 
@@ -209,7 +212,7 @@ PD 混部场景不再需要配置 Coordinator 调度模式。Coordinator 会根�
 
 ## 配置 `env.json`
 
-PD 混部可直接参考 `examples/infer_engines/vllm/pd_hybrid/env.json`。混部 Engine Server 的环境变量配置在 `motor_engine_union_env` 中。
+PD 混部可直接参考 `examples/infer_engines/vllm/pd_hybrid/env.json`。混部原生引擎的环境变量配置在 `motor_engine_union_env` 中。
 
 **配置示例**：
 
@@ -304,7 +307,7 @@ python3 deploy.py --config_dir ../infer_engines/vllm/pd_hybrid --dry-run
 
 - 查看日志可使用 `show_log.sh`：
 
-  1. 配置 `log_collect/log_config.ini`，设置 `name_sapce` 属性为实际的命名空间，此处为 `mindie-motor`。
+  1. 配置 `log_collect/log_config.ini`，设置 `name_space` 属性为实际的命名空间，此处为 `mindie-motor`。
 
   2. 在 `examples/deployer` 目录下执行 `show_log.sh` 获取/查看日志。
 
@@ -377,7 +380,7 @@ python3 deploy.py --config_dir ../infer_engines/vllm/pd_hybrid --update_instance
 - 除 `hybrid_instances_num` 外，不允许同时修改其他配置项。
 - CRD 默认方式下，脚本更新 `infer_service.yaml` 中 union 角色的 replicas 后执行 apply，由 CRD controller 完成扩缩容。
 
-更多说明请参考 [手动扩缩容用户手册](../../features/manual_instance_scaling.md)。
+更多说明请参考 [手动扩缩容用户手册](../../features/manual_scaling.md)。
 
 ## 卸载
 

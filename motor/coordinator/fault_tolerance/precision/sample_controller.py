@@ -21,13 +21,13 @@ from typing import TYPE_CHECKING, Any
 from motor.common.logger import get_logger
 
 if TYPE_CHECKING:
-    from motor.config.coordinator import TokenSamplingConfig
+    from motor.config.coordinator import PrecisionDetectionConfig
     from motor.coordinator.fault_tolerance.precision.reporter import PrecisionReporter
 
 logger = get_logger(__name__)
 
 # (p_instance_id or None, d_instance_id)
-# p_instance_id 为 None 表示 CDP/PD_SEPARATE 模式下 coordinator 侧不感知 P 实例
+# p_instance_id 为 None 表示请求由单个 Hybrid/Union 实例完成。
 PDGroupKey = tuple[int | None, int]
 
 
@@ -68,7 +68,7 @@ class SampleController:
 
     def __init__(
         self,
-        config: "TokenSamplingConfig",
+        config: "PrecisionDetectionConfig",
         precision: "PrecisionReporter",
         *,
         scheduler_client: Any | None = None,

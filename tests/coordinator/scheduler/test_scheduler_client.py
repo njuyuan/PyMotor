@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
-from motor.common.resources.dispatch import DispatchPlan
 from motor.common.resources.instance import Instance, PDRole
 from motor.common.resources.endpoint import Endpoint, Workload, WorkloadAction, EndpointStatus
 from motor.coordinator.domain import InstanceReadiness, UpdateWorkloadParams
@@ -48,19 +47,16 @@ def _make_endpoint(
     endpoint_id: int = 1,
     ip: str = "127.0.0.1",
     business_port: str = "8080",
-    mgmt_port: str = "8081",
     status: EndpointStatus = EndpointStatus.NORMAL,
     active_tokens: float = 0.0,
-    active_kv_cache: float = 0.0,
 ) -> Endpoint:
     """Create a real Endpoint (used by _SchedulerInstanceCache tests)."""
     return Endpoint(
         id=endpoint_id,
         ip=ip,
         business_port=business_port,
-        mgmt_port=mgmt_port,
         status=status,
-        workload=Workload(active_tokens=active_tokens, active_kv_cache=active_kv_cache),
+        workload=Workload(active_tokens=active_tokens),
     )
 
 
@@ -68,7 +64,7 @@ def _make_instance(
     instance_id: int = 1,
     role: str = "prefill",
     endpoints: dict | None = None,
-    dispatch_capabilities: list[str] | None = None,
+    engine_type: str | None = None,
 ) -> Instance:
     """Create a real Instance (used by _SchedulerInstanceCache tests)."""
     if endpoints is None:
@@ -77,16 +73,16 @@ def _make_instance(
     return Instance(
         job_name="test-job",
         model_name="test-model",
+        engine_type=engine_type,
         id=instance_id,
         role=role,
         endpoints=endpoints,
-        dispatch_capabilities=dispatch_capabilities or [],
     )
 
 
 def _build_instance_dict(instance_id: int = 1, role: str = "prefill") -> dict:
     """Serialize a minimal Instance to dict (for ZMQ response payloads)."""
-    ep = Endpoint(id=1, ip="127.0.0.1", business_port="8080", mgmt_port="8081", status="normal")
+    ep = Endpoint(id=1, ip="127.0.0.1", business_port="8080", status="normal")
     inst = Instance(
         job_name="test-job",
         model_name="test-model",
@@ -224,7 +220,7 @@ class TestSchedulerInstanceCache:
     @pytest.mark.asyncio
     async def test_patch_workload_from_shm(self):
         """patch_workload_from_shm updates the endpoint workload and gathers it."""
-        ep = _make_endpoint(endpoint_id=1, active_tokens=0.0, active_kv_cache=0.0)
+        ep = _make_endpoint(endpoint_id=1, active_tokens=0.0)
         inst = _make_instance(instance_id=1, role="prefill", endpoints={"pod1": {1: ep}})
 
         await self.cache.replace_all(PDRole.ROLE_P, [inst])
@@ -234,14 +230,11 @@ class TestSchedulerInstanceCache:
             endpoint_id=1,
             role=PDRole.ROLE_P,
             active_tokens=5.0,
-            active_kv_cache=3.0,
         )
 
         workload = _endpoint_workload(ep)
         assert workload.active_tokens == 5.0
-        assert workload.active_kv_cache == 3.0
         assert inst.gathered_workload.active_tokens == 5.0
-        assert inst.gathered_workload.active_kv_cache == 3.0
 
     def test_patch_workload_from_shm_unknown_instance_noop(self):
         """patch_workload_from_shm on unknown instance is a no-op (no raise)."""
@@ -250,13 +243,12 @@ class TestSchedulerInstanceCache:
             endpoint_id=1,
             role=PDRole.ROLE_P,
             active_tokens=5.0,
-            active_kv_cache=3.0,
         )
 
     @pytest.mark.asyncio
     async def test_patch_workload_from_shm_unknown_endpoint_noop(self):
         """patch_workload_from_shm on unknown endpoint does not modify workload."""
-        ep = _make_endpoint(endpoint_id=1, active_tokens=0.0, active_kv_cache=0.0)
+        ep = _make_endpoint(endpoint_id=1, active_tokens=0.0)
         inst = _make_instance(instance_id=1, role="prefill", endpoints={"pod1": {1: ep}})
 
         await self.cache.replace_all(PDRole.ROLE_P, [inst])
@@ -266,12 +258,10 @@ class TestSchedulerInstanceCache:
             endpoint_id=999,
             role=PDRole.ROLE_P,
             active_tokens=10.0,
-            active_kv_cache=20.0,
         )
 
         workload = _endpoint_workload(ep)
         assert workload.active_tokens == 0.0
-        assert workload.active_kv_cache == 0.0
 
     @pytest.mark.asyncio
     async def test_patch_workload_from_shm_wrong_role_noop(self):
@@ -286,12 +276,10 @@ class TestSchedulerInstanceCache:
             endpoint_id=1,
             role=PDRole.ROLE_D,
             active_tokens=5.0,
-            active_kv_cache=3.0,
         )
 
         workload = _endpoint_workload(ep)
         assert workload.active_tokens == 0.0
-        assert workload.active_kv_cache == 0.0
 
 
 # ========================================================================
@@ -428,6 +416,34 @@ class TestAsyncSchedulerClient:
         )
         assert result == []
 
+    @pytest.mark.asyncio
+    async def test_select_endpoint_candidates_filters_required_engine_type(self):
+        """Decode candidate selection must not mix native engine protocols."""
+        vllm = _make_instance(
+            instance_id=1,
+            role="decode",
+            endpoints={"pod1": {1: _make_endpoint(endpoint_id=1)}},
+            engine_type="vllm",
+        )
+        sglang = _make_instance(
+            instance_id=2,
+            role="decode",
+            endpoints={"pod2": {2: _make_endpoint(endpoint_id=2)}},
+            engine_type="sglang",
+        )
+        self.mock_cache.get_instances.return_value = [vllm, sglang]
+        req_info = Mock(spec=RequestInfo)
+        req_info.req_id = "req-engine-filter"
+        req_info.req_len = 10
+
+        candidates, _ = await self.client._select_endpoint_candidates_with_policy(
+            req_info,
+            PDRole.ROLE_D,
+            required_engine_type=" SGLang ",
+        )
+
+        assert [(instance.id, endpoint.id) for instance, endpoint, _ in candidates] == [(2, 2)]
+
     # -- test_select_and_allocate -------------------------------------------
 
     @pytest.mark.asyncio
@@ -517,7 +533,7 @@ class TestAsyncSchedulerClient:
             role=PDRole.ROLE_P,
             req_id="req-upd",
             workload_action=WorkloadAction.ALLOCATION,
-            workload_change=Workload(active_tokens=5.0, active_kv_cache=3.0),
+            workload_change=Workload(active_tokens=5.0),
             operation_id="op-update-workload",
         )
 
@@ -558,8 +574,8 @@ class TestAsyncSchedulerClient:
             endpoint_id=10,
             role=PDRole.ROLE_P,
             req_id="req-err",
-            workload_action=WorkloadAction.RELEASE_KV,
-            workload_change=Workload(active_tokens=1.0, active_kv_cache=2.0),
+            workload_action=WorkloadAction.RELEASE_TOKENS,
+            workload_change=Workload(active_tokens=1.0),
         )
 
         result = await self.client.update_workload(params)
@@ -670,14 +686,55 @@ class TestAsyncSchedulerClient:
         assert result == {PDRole.ROLE_P, PDRole.ROLE_D}
         self.mock_transport.send_request.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_get_local_instances_uses_cache_without_transport(self):
+        """A warm cache is the local instance view; do not issue GET_AVAILABLE_INSTANCES."""
+        mock_p = _make_instance(1, "prefill")
+
+        def _get_instances_side_effect(role):
+            return [mock_p] if role == PDRole.ROLE_P else []
+
+        self.mock_cache.get_instances.side_effect = _get_instances_side_effect
+
+        result = await self.client.get_local_instances(PDRole.ROLE_P)
+
+        assert result[1] is mock_p
+        self.mock_transport.send_request.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_get_local_instances_warms_up_when_cache_empty(self):
+        """An empty local view may warm-up once via GET_AVAILABLE_INSTANCES."""
+        inst_dict = _build_instance_dict(instance_id=7, role="prefill")
+        self._mock_send_request(
+            SchedulerResponseType.SUCCESS,
+            {"instances": [inst_dict]},
+        )
+        cached: dict[PDRole, list] = {
+            PDRole.ROLE_E: [],
+            PDRole.ROLE_P: [],
+            PDRole.ROLE_D: [],
+            PDRole.ROLE_U: [],
+        }
+
+        async def _replace_all(role, instances):
+            cached[role] = list(instances)
+
+        self.mock_cache.replace_all = AsyncMock(side_effect=_replace_all)
+        self.mock_cache.get_instances.side_effect = lambda role: cached.get(role, [])
+
+        result = await self.client.get_local_instances(PDRole.ROLE_P)
+
+        self.mock_transport.send_request.assert_awaited_once()
+        assert 7 in result
+        assert result[7].id == 7
+
     # -- test_has_required_instances ----------------------------------------
 
     @pytest.mark.asyncio
     async def test_has_required_instances_met(self):
         """has_required_instances returns REQUIRED_MET when P and D present."""
-        capability = [DispatchPlan.CONCURRENT_ENGINE_SYNC.value]
-        mock_p = _make_instance(1, PDRole.ROLE_P, dispatch_capabilities=capability)
-        mock_d = _make_instance(2, PDRole.ROLE_D, dispatch_capabilities=capability)
+        mock_p = _make_instance(1, PDRole.ROLE_P)
+        mock_d = _make_instance(2, PDRole.ROLE_D)
 
         def _get_instances_side_effect(role):
             mapping = {PDRole.ROLE_P: [mock_p], PDRole.ROLE_D: [mock_d]}
@@ -703,31 +760,6 @@ class TestAsyncSchedulerClient:
         result = await self.client.has_required_instances()
         assert result == InstanceReadiness.ONLY_PREFILL
         assert result.is_ready() is False
-        self.mock_transport.send_request.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_has_required_instances_rejects_incompatible_pd_pair(self):
-        prefill = _make_instance(
-            1,
-            PDRole.ROLE_P,
-            dispatch_capabilities=[DispatchPlan.CONCURRENT_ENGINE_SYNC.value],
-        )
-        decode = _make_instance(
-            2,
-            PDRole.ROLE_D,
-            dispatch_capabilities=[DispatchPlan.PREFILL_HANDOFF_DECODE.value],
-        )
-
-        def _get_instances_side_effect(role):
-            mapping = {PDRole.ROLE_P: [prefill], PDRole.ROLE_D: [decode]}
-            return mapping.get(role, [])
-
-        self.mock_cache.get_instances.side_effect = _get_instances_side_effect
-
-        result = await self.client.has_required_instances()
-
-        assert result == InstanceReadiness.UNKNOWN
-        assert result.is_run() is False
         self.mock_transport.send_request.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -777,18 +809,20 @@ class TestAsyncSchedulerClient:
         mock_inst = Mock(spec=Instance)
         mock_inst.model_dump = Mock(return_value={"id": 1, "role": "prefill"})
 
-        await self.client.refresh_instances("ADDED", [mock_inst])
+        result = await self.client.refresh_instances("ADDED", [mock_inst])
+        assert result is True
         self.mock_transport.send_request.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_refresh_instances_error_response(self):
-        """refresh_instances handles error response without raising."""
+        """refresh_instances reports a rejected Scheduler update."""
         self._mock_send_request(
             SchedulerResponseType.ERROR,
             error="Refresh failed",
         )
 
-        await self.client.refresh_instances("REMOVED", [])
+        result = await self.client.refresh_instances("REMOVED", [])
+        assert result is False
         self.mock_transport.send_request.assert_awaited_once()
 
     # -- test_on_instance_change_notify ------------------------------------
@@ -949,9 +983,10 @@ class TestAsyncSchedulerClient:
 
     @pytest.mark.asyncio
     async def test_client_not_connected_refresh_instances(self):
-        """When not connected, refresh_instances handles gracefully (no raise)."""
+        """When not connected, refresh_instances reports that no update was accepted."""
         self.mock_transport.connected = False
         self.mock_transport.send_request = AsyncMock(return_value=None)
 
-        await self.client.refresh_instances("ADDED", [])
+        result = await self.client.refresh_instances("ADDED", [])
+        assert result is False
         self.mock_transport.send_request.assert_awaited_once()

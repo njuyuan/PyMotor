@@ -100,7 +100,12 @@
       "k8s_cert_path": "",
       "enable_scale_p2d": true,
       "enable_token_reinference": true,
-      "scale_p2d_d_instance_reinit_wait_timeout": 60
+      "scale_p2d_d_instance_reinit_wait_timeout": 60,
+      "enable_engine_relaunch": true,
+      "engine_relaunch_complete_timeout_sec": 600,
+      "engine_relaunch_poll_interval_sec": 5.0,
+      "engine_relaunch_dispatch_retries": 3,
+      "engine_relaunch_nm_unreachable_threshold": 3
     },
     "observability_config": {
       "observability_enable": false,
@@ -131,6 +136,7 @@
     "precision_auto_recovery_enabled": false
   },
   "motor_coordinator_config": {
+    "context_budget_mode": "off",
     "logging_config": {
       "log_level": "INFO",
       "log_max_line_length": 8192,
@@ -154,8 +160,10 @@
       "kv_store_metrics_endpoint": ""
     },
     "exception_config": {
+      "reschedule_config": {
+        "enable": false
+      },
       "max_retry": 5,
-      "reschedule_enabled": true,
       "transport_max_retry": null,
       "retry_delay": 0.2,
       "first_token_timeout": 600,
@@ -166,14 +174,20 @@
     "scheduler_config": {
       "scheduler_type": "load_balance",
       "endpoint_instance_score_weight": 0.05,
-      "kv_affinity_mode": "unified",
-      "kv_affinity_load_weight": 1.0,
-      "kv_affinity_overlap_credit": 1.0,
-      "kv_affinity_prefill_load_scale": 1.0,
-      "kv_affinity_load_gate_topn": 0
+      "kv_affinity": {
+        "mode": "unified",
+        "load_weight": 1.0,
+        "overlap_credit": 1.0,
+        "prefill_load_scale": 1.0,
+        "load_gate_topn": 0,
+        "w_npu": 1.0,
+        "w_cpu": 1.0,
+        "w_disk": 0.0
+      }
     },
     "inference_workers_config": {
-      "num_workers": 4
+      "num_workers": 4,
+      "worker_metaserver_base_port": 12000
     },
     "timeout_config": {
       "request_timeout": 30,
@@ -197,7 +211,8 @@
         "/liveness",
         "/redoc",
         "/instances/refresh",
-        "/metrics"
+        "/metrics",
+        "/v1/metaserver"
       ],
       "encryption_algorithm": "PBKDF2_SHA256"
     },
@@ -215,7 +230,8 @@
         "/redoc",
         "/openapi.json",
         "/favicon.ico",
-        "/startup"
+        "/startup",
+        "/v1/metaserver"
       ],
       "error_message": "too many requests, please try again later",
       "error_status_code": 429,
@@ -254,14 +270,19 @@
       "local_parent_sampled": 1.0,
       "local_parent_not_sampled": 1.0
     },
-    "prefill_kv_event_config": {
+    "kv_event_registration": {
       "conductor_service": "",
       "http_server_port": 13333,
+      "store_backend": "Mooncake",
+      "model_path": "",
       "block_size": 128,
+      "engine_type": "vLLM",
+      "pool_endpoint": "",
+      "npu_endpoint": "",
+      "cpu_endpoint": "",
+      "disk_endpoint": "",
       "endpoint": "",
       "replay_endpoint": "",
-      "engine_type": "vLLM",
-      "model_path": "",
       "re_register_interval_sec": 0
     },
     "token_sampling_config": {
@@ -290,7 +311,6 @@
     "endpoint_config": {
       "endpoint_num": 0,
       "base_port": 10000,
-      "mgmt_ports": [],
       "service_ports": []
     },
     "basic_config": {
@@ -346,7 +366,12 @@
     },
     "fault_tolerance_config": {
       "enable_fault_tolerance": false,
-      "zmq_pub_port": 0
+      "poll_interval_sec": 5.0,
+      "poll_timeout_sec": 5.0,
+      "max_poll_failures": 3,
+      "enable_engine_relaunch": true,
+      "engine_restart_wait_timeout_sec": 180.0,
+      "engine_restart_freeze_sec": 720.0
     },
     "port_allocator_config": {
       "enable": true,

@@ -35,7 +35,6 @@ from motor.coordinator.models.constants import (
     OpenAIField,
     REQUEST_ID_KEY,
 )
-from motor.common.resources.dispatch import MOTOR_DISPATCH_KEY
 from motor.coordinator.models.response import ErrorResponse
 from motor.coordinator.domain import ScheduledResource
 from motor.coordinator.models.request import RequestInfo, ReqState
@@ -43,6 +42,13 @@ from motor.coordinator.domain import SchedulingFacade, UpdateWorkloadParams
 from motor.coordinator.router.precision_sample.sample_builder import (
     build_decode_sample,
     _log_sample_submission,
+)
+from motor.coordinator.router.precision_sample import response as sampling_resp
+from motor.coordinator.router.adapters.stream import (
+    parse_stream_chunk_json,
+    encode_stream_chunk_bytes,
+    stream_chunk_needs_sampling_parse,
+    update_token_id_cache,
 )
 from motor.common.resources.instance import Instance
 from motor.common.resources.endpoint import Endpoint, Workload
@@ -99,7 +105,7 @@ class RequestLoggerAdapter(logging.LoggerAdapter):
 
 @dataclass
 class RecomputeState:
-    """Per-request recompute counters and flags (PD/CDP routers)."""
+    """Per-request recompute counters and flags for P/D routers."""
 
     retry_count: int = 0
     wants_retry: bool = False
@@ -173,9 +179,8 @@ class BaseRouter(ABC):
         return p_req
 
     def _forward_request_id(self, req_data: dict) -> str:
-        dispatch_data = req_data.get(MOTOR_DISPATCH_KEY)
-        if isinstance(dispatch_data, dict):
-            engine_request_id = dispatch_data.get("engine_request_id")
+        for field in ("request_id", "rid"):
+            engine_request_id = req_data.get(field)
             if isinstance(engine_request_id, str) and engine_request_id:
                 return engine_request_id
         return self.req_info.req_id
@@ -363,7 +368,6 @@ class BaseRouter(ABC):
     ) -> bool:
         """Undo a scheduler allocation if local request workload bookkeeping fails."""
         rollback_workload = Workload(
-            active_kv_cache=-allocate_workload.active_kv_cache,
             active_tokens=-allocate_workload.active_tokens,
         )
         params = UpdateWorkloadParams(
@@ -384,6 +388,22 @@ class BaseRouter(ABC):
                 role,
             )
         return success
+
+    def _build_request_timeout(self, timeout: int) -> httpx.Timeout:
+        """Bound the TCP connect phase without touching the overall request timeout.
+
+        ``timeout`` (first_token_timeout / infer_timeout) keeps governing
+        read/write/pool exactly as before; only the connect phase gets an
+        independent bounded limit. Without this, a blackholed engine address
+        (pod deleted, IP released) fails only after the kernel SYN budget
+        (~63s): the circuit breaker re-trips and the hybrid fallback engages
+        far beyond the client timeout, so requests die instead of degrading.
+        ``connect_timeout <= 0`` keeps the historical single-value behavior.
+        """
+        connect_timeout = self.config.exception_config.connect_timeout
+        if connect_timeout > 0:
+            return httpx.Timeout(timeout=timeout, connect=connect_timeout)
+        return httpx.Timeout(timeout=timeout)
 
     async def forward_stream_request(
         self,
@@ -413,7 +433,13 @@ class BaseRouter(ABC):
         self.first_chunk_sent = False
         trace_obj.add_trace_event(f"Begin to stream: {client.base_url}/{api}, {client.timeout}", is_meta=self.is_meta)
         t0_forward = time.perf_counter()
-        async with client.stream("POST", f"/{api}", json=req_data, headers=headers, timeout=timeout) as response:
+        async with client.stream(
+            "POST",
+            f"/{api}",
+            json=req_data,
+            headers=headers,
+            timeout=self._build_request_timeout(timeout),
+        ) as response:
             trace_obj.add_trace_event(f"Stream ok: {response.status_code}", is_meta=self.is_meta)
             elapsed_to_connect_ms = (time.perf_counter() - t0_forward) * 1000
             if _should_log_scheduling_sample(self.req_info.req_id):
@@ -551,11 +577,22 @@ class BaseRouter(ABC):
         timeout: int,
     ):
         if isinstance(client, httpx.AsyncClient):
-            async with client.stream("POST", url, json=req_data, headers=headers, timeout=timeout) as response:
+            async with client.stream(
+                "POST",
+                url,
+                json=req_data,
+                headers=headers,
+                timeout=self._build_request_timeout(timeout),
+            ) as response:
                 yield response, True
             return
 
-        response = await client.post(url, json=req_data, headers=headers, timeout=timeout)
+        response = await client.post(
+            url,
+            json=req_data,
+            headers=headers,
+            timeout=self._build_request_timeout(timeout),
+        )
         try:
             yield response, False
         finally:
@@ -591,16 +628,11 @@ class BaseRouter(ABC):
         return f"{scheme}://{format_address(ep.ip, ep.business_port)}"
 
     async def release_all(self, resource: ScheduledResource):
-        """Release tokens and KV cache; returns True only if both succeed."""
-        tokens_result = await self._update_workload(resource, WorkloadAction.RELEASE_TOKENS)
-        kv_result = await self._update_workload(resource, WorkloadAction.RELEASE_KV)
-        return tokens_result and kv_result
+        """Release compute ledger (active_tokens)."""
+        return await self._update_workload(resource, WorkloadAction.RELEASE_TOKENS)
 
     async def release_tokens(self, resource: ScheduledResource):
         return await self._update_workload(resource, WorkloadAction.RELEASE_TOKENS)
-
-    async def release_kv(self, resource: ScheduledResource):
-        return await self._update_workload(resource, WorkloadAction.RELEASE_KV)
 
     async def do_encode(self):
         if not await self._check_can_encode():
@@ -608,7 +640,7 @@ class BaseRouter(ABC):
         trace_obj = self.req_info.trace_obj
         headers = trace_obj.get_trace_headers_dict(self.is_meta)
         trace_context = TracerManager().extract_trace_context(headers)
-        with TracerManager().tracer.start_as_current_span("CDP_Encode", context=trace_context) as span:
+        with TracerManager().tracer.start_as_current_span("PD_Encode", context=trace_context) as span:
             self.is_meta = True
             trace_obj.meta_span = span
             trace_obj.meta_trace_headers = TracerManager().inject_trace_context()
@@ -713,7 +745,23 @@ class BaseRouter(ABC):
         )
         # Release RPC must finish even if the request/stream task is cancelled (e.g. client disconnect).
         with CancelScope(shield=True):
-            return await self._scheduler.update_workload(params)
+            ok = await self._scheduler.update_workload(params)
+        if ok and action == WorkloadAction.RELEASE_TOKENS:
+            # Scheduler ACKed the release: drop the worker-side ledger record retained for
+            # failure recomputation (see WorkloadActionHandler.compute_and_update).
+            try:
+                await self._workload_action_handler.finalize_release(self.req_info.req_id, role)
+            except Exception as exc:
+                # The scheduler already applied the release; a finalize failure only leaves a
+                # stale local record (a later re-release is deduped by operation_id). Log it
+                # but do not turn the ACKed release into a failure.
+                self.logger.warning(
+                    "finalize_release failed after scheduler ACK req_id=%s action=%s: %s",
+                    self.req_info.req_id,
+                    action.value,
+                    exc,
+                )
+        return ok
 
     async def _submit_token_sample(
         self,
@@ -744,6 +792,55 @@ class BaseRouter(ABC):
             await self._sampling_manager.submit_sample(sample)
         except Exception as e:
             self.logger.warning("_submit_token_sample failed: %s", e)
+
+    def _init_sampling_state(self) -> dict:
+        return {
+            "enabled": self.config.precision_detection_config.precision_check_enabled,
+            "client_logprobs": bool(self.req_info.req_data.get("logprobs")),
+            "lp_count": self.config.precision_detection_config.logprobs_count,
+            "info": {},
+        }
+
+    def _collect_logprobs_from_stream_chunk(self, chunk: bytes, sampling_state: dict) -> bytes:
+        if not sampling_state["enabled"] or not chunk:
+            return chunk
+        if not stream_chunk_needs_sampling_parse(chunk):
+            return chunk
+        chunk_json = parse_stream_chunk_json(chunk, self.logger)
+        if chunk_json is None:
+            return chunk
+        update_token_id_cache(sampling_state["info"], chunk_json)
+        sampling_resp.update_logprob_cache(
+            sampling_state["info"],
+            chunk_json,
+            logprobs_count=sampling_state["lp_count"],
+        )
+        has_logprobs_field = any(isinstance(ch, dict) and "logprobs" in ch for ch in chunk_json.get("choices") or [])
+        sampling_resp.strip_logprobs_for_client(
+            chunk_json,
+            client_requested_logprobs=sampling_state["client_logprobs"],
+        )
+        if not sampling_state["client_logprobs"] and not has_logprobs_field:
+            return chunk
+        if sampling_state["client_logprobs"]:
+            return chunk
+        return encode_stream_chunk_bytes(chunk, chunk_json)
+
+    def _collect_logprobs_from_nonstream_body(self, body: dict, sampling_state: dict) -> dict:
+        if not sampling_state["enabled"]:
+            return body
+        info = sampling_state["info"]
+        update_token_id_cache(info, body)
+        sampling_resp.update_logprob_cache(info, body, logprobs_count=sampling_state["lp_count"])
+        return body
+
+    def _strip_logprobs_for_client(self, body: dict, sampling_state: dict) -> None:
+        if not sampling_state["enabled"]:
+            return
+        sampling_resp.strip_logprobs_for_client(
+            body,
+            client_requested_logprobs=sampling_state["client_logprobs"],
+        )
 
     def _log_request_details(self):
         current_time = time.time()

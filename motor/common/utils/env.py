@@ -99,10 +99,6 @@ class _Environment:
     # --- Daemon behaviour ---
 
     @property
-    def motor_restart_engine(self):
-        return os.getenv("MOTOR_RESTART_ENGINE", "0") == "1"
-
-    @property
     def motor_restart_local_service(self):
         return os.getenv("MOTOR_RESTART_LOCAL_SERVICE", "1") == "1"
 
@@ -115,10 +111,6 @@ class _Environment:
     @property
     def mmc_local_service_mode(self):
         return os.getenv("MMC_LOCAL_SERVICE_MODE", "")
-
-    @property
-    def mmc_dram_size(self):
-        return os.getenv("MMC_DRAM_SIZE", "")
 
     @property
     def mmc_config_store_url(self):

@@ -86,7 +86,7 @@ spec:
               deploy-name: mindie-motor-controller
           spec:
             serviceAccountName: mindie-motor-controller
-            terminationGracePeriodSeconds: 0
+            terminationGracePeriodSeconds: 5
             securityContext:
               fsGroup: 1001
             tolerations:
@@ -216,7 +216,7 @@ spec:
             labels:
               app: mindie-motor-coordinator
           spec:
-            terminationGracePeriodSeconds: 0
+            terminationGracePeriodSeconds: 5
             automountServiceAccountToken: false
             securityContext:
               fsGroup: 1001
@@ -279,7 +279,7 @@ spec:
                   memory: "4Gi"
                   cpu: "16"
                 limits:
-                  memory: "8Gi"
+                  memory: "128Gi"
                   cpu: "64"
               volumeMounts:
               - name: motor-config
@@ -377,16 +377,17 @@ spec:
                 mountPath: /var/coredump
               - name: mnt
                 mountPath: /mnt
-              - name: hccn-tool
-                mountPath: /usr/local/Ascend/driver/tools/hccn_tool
-              - name: driver-version
-                mountPath: /usr/local/Ascend/driver/version.info
               - name: hccn-conf
                 mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
               - name: weight-mount
                 mountPath: /mnt/weight
               - name: plog-path
                 mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
             volumes:
             - name: data
               hostPath:
@@ -409,22 +410,22 @@ spec:
             - name: mnt
               hostPath:
                 path: /mnt
-            - name: hccn-tool
-              hostPath:
-                path: /usr/local/Ascend/driver/tools/hccn_tool
-            - name: driver-version
-              hostPath:
-                path: /usr/local/Ascend/driver/version.info
-                type: File
             - name: hccn-conf
               hostPath:
                 path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
             - name: weight-mount
               hostPath:
                 path: /mnt/weight
             - name: plog-path
               hostPath:
                 path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
                 type: DirectoryOrCreate
 
     - name: prefill
@@ -503,16 +504,17 @@ spec:
                 mountPath: /var/coredump
               - name: mnt
                 mountPath: /mnt
-              - name: hccn-tool
-                mountPath: /usr/local/Ascend/driver/tools/hccn_tool
-              - name: driver-version
-                mountPath: /usr/local/Ascend/driver/version.info
               - name: hccn-conf
                 mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
               - name: weight-mount
                 mountPath: /mnt/weight
               - name: plog-path
                 mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
             volumes:
             - name: data
               hostPath:
@@ -535,22 +537,22 @@ spec:
             - name: mnt
               hostPath:
                 path: /mnt
-            - name: hccn-tool
-              hostPath:
-                path: /usr/local/Ascend/driver/tools/hccn_tool
-            - name: driver-version
-              hostPath:
-                path: /usr/local/Ascend/driver/version.info
-                type: File
             - name: hccn-conf
               hostPath:
                 path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
             - name: weight-mount
               hostPath:
                 path: /mnt/weight
             - name: plog-path
               hostPath:
                 path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
                 type: DirectoryOrCreate
 
     - name: decode
@@ -629,16 +631,17 @@ spec:
                 mountPath: /var/coredump
               - name: mnt
                 mountPath: /mnt
-              - name: hccn-tool
-                mountPath: /usr/local/Ascend/driver/tools/hccn_tool
-              - name: driver-version
-                mountPath: /usr/local/Ascend/driver/version.info
               - name: hccn-conf
                 mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
               - name: weight-mount
                 mountPath: /mnt/weight
               - name: plog-path
                 mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
             volumes:
             - name: data
               hostPath:
@@ -661,22 +664,22 @@ spec:
             - name: mnt
               hostPath:
                 path: /mnt
-            - name: hccn-tool
-              hostPath:
-                path: /usr/local/Ascend/driver/tools/hccn_tool
-            - name: driver-version
-              hostPath:
-                path: /usr/local/Ascend/driver/version.info
-                type: File
             - name: hccn-conf
               hostPath:
                 path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
             - name: weight-mount
               hostPath:
                 path: /mnt/weight
             - name: plog-path
               hostPath:
                 path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
                 type: DirectoryOrCreate
 
     - name: union
@@ -755,16 +758,17 @@ spec:
                 mountPath: /var/coredump
               - name: mnt
                 mountPath: /mnt
-              - name: hccn-tool
-                mountPath: /usr/local/Ascend/driver/tools/hccn_tool
-              - name: driver-version
-                mountPath: /usr/local/Ascend/driver/version.info
               - name: hccn-conf
                 mountPath: /etc/hccn.conf
+              - name: ascend-driver
+                mountPath: /usr/local/Ascend/driver
+                readOnly: true
               - name: weight-mount
                 mountPath: /mnt/weight
               - name: plog-path
                 mountPath: /root/ascend/log
+              - name: cache-path
+                mountPath: /root/.cache
             volumes:
             - name: data
               hostPath:
@@ -787,22 +791,22 @@ spec:
             - name: mnt
               hostPath:
                 path: /mnt
-            - name: hccn-tool
-              hostPath:
-                path: /usr/local/Ascend/driver/tools/hccn_tool
-            - name: driver-version
-              hostPath:
-                path: /usr/local/Ascend/driver/version.info
-                type: File
             - name: hccn-conf
               hostPath:
                 path: /etc/hccn.conf
+            - name: ascend-driver
+              hostPath:
+                path: /usr/local/Ascend/driver
             - name: weight-mount
               hostPath:
                 path: /mnt/weight
             - name: plog-path
               hostPath:
                 path: /root/ascend/log
+                type: DirectoryOrCreate
+            - name: cache-path
+              hostPath:
+                path: /root/.cache
                 type: DirectoryOrCreate
 
     - name: kv-store
@@ -823,6 +827,10 @@ spec:
             port: 50090
             protocol: TCP
             targetPort: 50090
+          - name: kv-events
+            port: 5557
+            protocol: TCP
+            targetPort: 5557
           selector:
             app: mindie-motor-kv-store
           sessionAffinity: None
@@ -841,7 +849,7 @@ spec:
               app: mindie-motor-kv-store
               deploy-name: mindie-motor-kv-store
           spec:
-            terminationGracePeriodSeconds: 0
+            terminationGracePeriodSeconds: 5
             automountServiceAccountToken: false
             securityContext:
               fsGroup: 1001
@@ -937,7 +945,7 @@ spec:
               app: mindie-motor-kv-conductor
               deploy-name: mindie-motor-kv-conductor
           spec:
-            terminationGracePeriodSeconds: 0
+            terminationGracePeriodSeconds: 5
             automountServiceAccountToken: false
             securityContext:
               fsGroup: 1001
@@ -973,6 +981,8 @@ spec:
               volumeMounts:
               - name: motor-config
                 mountPath: /mnt/configmap
+              - name: mnt
+                mountPath: /mnt
               - name: coredump
                 mountPath: /var/coredump
             volumes:
@@ -980,6 +990,9 @@ spec:
               configMap:
                 name: motor-config
                 defaultMode: 360
+            - name: mnt
+              hostPath:
+                path: /mnt
             - name: coredump
               hostPath:
                 path: /var/coredump

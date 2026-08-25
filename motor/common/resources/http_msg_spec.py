@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 # MindIE is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
@@ -10,7 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 from enum import Enum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from motor.common.logger import get_logger
 from motor.common.resources.instance import Instance, ParallelConfig
@@ -51,7 +50,7 @@ class RegisterMsg(BaseModel):
     role: str = Field(..., description="Instance role")
     pod_ip: str = Field(..., description="Pod IP address")
     business_port: list[str] = Field(..., description="Business port for all endpoints managed by this nm")
-    mgmt_port: list[str] = Field(..., description="Management port for all endpoints managed by this nm")
+    bootstrap_port: int | None = Field(default=None, ge=1, le=65535, description="Native PD bootstrap port")
     nm_port: str = Field(..., description="Node manager communication port")
     parallel_config: ParallelConfig = Field(..., description="Parallel configuration")
     enable_multi_endpoints: bool = Field(default=True, description="Whether to enable multi-endpoints mode")
@@ -127,6 +126,11 @@ class TerminateInstanceMsg(BaseModel):
 
     instance_id: int = Field(..., description="Instance id")
     reason: str = Field(..., description="The reason for terminating the instance")
+    p_instance_id: int | None = Field(default=None, description="Optional paired P instance id for PD-group recovery")
+    precision_alarm_clear: bool = Field(
+        default=False,
+        description="Whether to clear active precision alarm after terminating the PD group",
+    )
 
 
 class EventType(str, Enum):
@@ -154,3 +158,11 @@ class InsEventMsg(BaseModel):
 
     event: EventType = Field(..., description="event type: add, del, set")
     instances: list[Instance] = Field(..., description="instances for coordinator")
+
+    @model_validator(mode="after")
+    def validate_unique_instance_ids(self) -> "InsEventMsg":
+        """Reject duplicate IDs before consumers convert the list into an ID-keyed mapping."""
+        instance_ids = [instance.id for instance in self.instances]
+        if len(instance_ids) != len(set(instance_ids)):
+            raise ValueError("duplicate instance IDs in one request")
+        return self

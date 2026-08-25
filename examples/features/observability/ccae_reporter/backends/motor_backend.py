@@ -25,6 +25,17 @@ from motor.common.http.http_client import SafeHTTPSClient
 from motor.common.utils.env import Env
 from .base_backend import BaseBackend
 
+# Align with motor.config.controller.ApiConfig / coordinator.ApiConfig defaults.
+_DEFAULT_CONTROLLER_API_PORT = 1026
+_DEFAULT_OBSERVABILITY_API_PORT = 1027
+_DEFAULT_COORDINATOR_OBS_PORT = 1027
+
+
+def _format_http_address(host: str | None, port: int | None, config_key: str) -> str:
+    if not isinstance(port, int):
+        raise RuntimeError("Invalid or missing port config %s: %r (expected int)" % (config_key, port))
+    return "%s:%d" % (host, port)
+
 
 class MotorBackend(BaseBackend):
     def __init__(self, identity: str):
@@ -33,17 +44,20 @@ class MotorBackend(BaseBackend):
         pod_ip = os.getenv("POD_IP")
 
         # Controller observability APIs (alarms, inventory)
-        obs_port = ConfigUtil.get_config('motor_controller_config.api_config.observability_api_port')
-        self.obs_client = SafeHTTPSClient(address="%s:%d" % (pod_ip, obs_port))
+        obs_port_key = "motor_controller_config.api_config.observability_api_port"
+        obs_port = ConfigUtil.get_config(obs_port_key, _DEFAULT_OBSERVABILITY_API_PORT)
+        self.obs_client = SafeHTTPSClient(address=_format_http_address(pod_ip, obs_port, obs_port_key))
 
         # Controller probe API (readiness)
-        controller_probe_port = ConfigUtil.get_config('motor_controller_config.api_config.controller_api_port')
-        self.probe_client = SafeHTTPSClient(address="%s:%d" % (pod_ip, controller_probe_port))
+        probe_port_key = "motor_controller_config.api_config.controller_api_port"
+        controller_probe_port = ConfigUtil.get_config(probe_port_key, _DEFAULT_CONTROLLER_API_PORT)
+        self.probe_client = SafeHTTPSClient(address=_format_http_address(pod_ip, controller_probe_port, probe_port_key))
 
         # Coordinator observability API (metrics now served by Coordinator's obs server)
-        coord_obs_dns = Env.coordinator_obs_service or pod_ip or '127.0.0.1'
-        coord_obs_port = ConfigUtil.get_config('motor_coordinator_config.api_config.coordinator_obs_port')
-        self.coord_client = SafeHTTPSClient(address="%s:%d" % (coord_obs_dns, coord_obs_port))
+        coord_obs_dns = Env.coordinator_obs_service or pod_ip or "127.0.0.1"
+        coord_port_key = "motor_coordinator_config.api_config.coordinator_obs_port"
+        coord_obs_port = ConfigUtil.get_config(coord_port_key, _DEFAULT_COORDINATOR_OBS_PORT)
+        self.coord_client = SafeHTTPSClient(address=_format_http_address(coord_obs_dns, coord_obs_port, coord_port_key))
 
     def fetch_alarm_info(self) -> list:
         if not self.is_alive():
@@ -97,14 +111,26 @@ class MotorBackend(BaseBackend):
             self.logger.error("Failed to check liveness from %s: %s", url, e)
             return False
 
-    def terminate_instance(self, instance_id: int, reason: str) -> bool:
+    def terminate_instance(
+        self,
+        instance_id: int,
+        reason: str,
+        *,
+        p_instance_id: int | None = None,
+        precision_alarm_clear: bool = False,
+    ) -> bool:
         if not self.is_alive():
             self.logger.warning("Controller not ready (readiness), skip terminate_instance")
             return False
         try:
+            payload = {"instance_id": instance_id, "reason": reason}
+            if p_instance_id is not None:
+                payload["p_instance_id"] = p_instance_id
+            if precision_alarm_clear:
+                payload["precision_alarm_clear"] = True
             response = self.probe_client.do_post(
                 "/controller/terminate_instance",
-                {"instance_id": instance_id, "reason": reason},
+                payload,
             )
             if response.status_code != 200:
                 self.logger.error(
@@ -117,10 +143,46 @@ class MotorBackend(BaseBackend):
             if isinstance(body, dict) and body.get("error"):
                 self.logger.error("terminate_instance error: %s", body.get("error"))
                 return False
+            data = body.get("data") if isinstance(body, dict) else None
+            if precision_alarm_clear and isinstance(data, dict) and not data.get("precision_alarm_cleared"):
+                self.logger.warning(
+                    "terminate_instance: precision alarm not cleared instance_id=%s p_id=%s data=%s",
+                    instance_id,
+                    p_instance_id,
+                    data,
+                )
             return True
         except Exception as e:
             self.logger.error("terminate_instance failed: %s", e)
             return False
+
+    def check_instance_exists(self, instance_id: int) -> bool | None:
+        """Return whether *instance_id* is known to Controller; None when check is unavailable."""
+        if instance_id <= 0:
+            return True
+        if not self.is_alive():
+            self.logger.warning("Controller not ready (readiness), skip check_instance_exists")
+            return None
+        try:
+            response = self.probe_client.do_post(
+                "/controller/check_instance",
+                {"instance_id": instance_id},
+            )
+            if response.status_code != 200:
+                self.logger.error(
+                    "check_instance_exists HTTP %s: %s",
+                    response.status_code,
+                    getattr(response, "text", ""),
+                )
+                return None
+            body = response.json()
+            if not isinstance(body, dict) or "exists" not in body:
+                self.logger.error("check_instance_exists invalid body: %r", body)
+                return None
+            return bool(body["exists"])
+        except Exception as e:
+            self.logger.error("check_instance_exists failed: %s", e)
+            return None
 
     def _fetch_metrics_info(self) -> str:
         """Fetch metrics from Coordinator (all metrics are now served by Coordinator)."""

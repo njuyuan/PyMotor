@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 # MindIE is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
@@ -20,6 +19,7 @@ from motor.common.resources.instance import PDRole
 from motor.coordinator.domain.scheduling_constraint import SchedulingConstraint
 from motor.coordinator.tracer.tracing import TraceObj
 from motor.coordinator.models.constants import OpenAIField
+from motor.coordinator.domain.agent_hint import AgentHintInfo
 
 
 class RequestType(Enum):
@@ -54,8 +54,8 @@ class RequestInfo(BaseModel):
     req_len: int = Field(..., description="Request body length")
     token_ids: list[int] | None = Field(
         default=None,
-        description="Prompt token ids tokenized once at routing (KV affinity); reused for "
-        "prefill load accounting so load and affinity share the same token unit",
+        description="Prompt token ids tokenized once before routing; reused for context budgeting, "
+        "prefill load accounting, and KV affinity",
     )
     kv_affinity_debug: dict | None = Field(
         default=None,
@@ -89,15 +89,18 @@ class RequestInfo(BaseModel):
     _p_cancel_scope: anyio.CancelScope | None = PrivateAttr(default=None)
     _d_cancel_scope: anyio.CancelScope | None = PrivateAttr(default=None)
     _e_cancel_scope: anyio.CancelScope | None = PrivateAttr(default=None)
+    # Bound UnifiedPD trigger attempt; looked up by the Worker metaserver callback.
+    _trigger_attempt: object | None = PrivateAttr(default=None)
     prompt_tokens_details: dict = Field(default={}, description="prefill prompt_tokens_details")
     prompt_token_ids: list = Field(default=[], description="prefill prompt_token_ids")
     cached_token_ids: list = Field(default=[], description="Cached token_ids")
-    p_instance_id: int | None = Field(
-        default=None, description="P instance ID set by metaserver handler in CDP-like modes"
-    )
     scheduling_constraint: SchedulingConstraint | None = Field(
         default=None,
         description="Internal pin-to-instance constraint (e.g. precision probe); not from client API",
+    )
+    agent_hint_info: AgentHintInfo = Field(
+        default_factory=AgentHintInfo,
+        description="Structured information parsed from the request agent_hint for Scheduler available",
     )
 
     def __init__(self, **data):

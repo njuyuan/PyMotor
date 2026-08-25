@@ -29,7 +29,7 @@ def _make_instance(instance_id: int, role: PDRole) -> Instance:
         parallel_config=ParallelConfig(dp_size=1, tp_size=1),
         endpoints={},
     )
-    ep = Endpoint(id=instance_id, ip="127.0.0.1", business_port=str(8000 + instance_id), mgmt_port="8000")
+    ep = Endpoint(id=instance_id, ip="127.0.0.1", business_port=str(8000 + instance_id))
     inst.endpoints = {"127.0.0.1": {instance_id: ep}}
     return inst
 
@@ -38,16 +38,16 @@ def _make_config() -> MagicMock:
     cfg = MagicMock()
     cfg.scheduler_config.scheduler_type = SchedulerType.LOAD_BALANCE
     cfg.scheduler_config.endpoint_instance_score_weight = 1.0
-    cfg.scheduler_config.kv_affinity_load_weight = 0.5
+    cfg.scheduler_config.kv_affinity.load_weight = 0.5
     cfg.exception_config.max_retry = 1
     cfg.exception_config.retry_delay = 0.0001
     cfg.exception_config.reschedule_enabled = False
-    cfg.token_sampling_config.precision_check_enabled = True
-    cfg.token_sampling_config.interval_seconds = 30.0
-    cfg.token_sampling_config.logprobs_count = 1
-    cfg.token_sampling_config.precision_issue_threshold = 3
-    cfg.token_sampling_config.probe_max_attempts = 2
-    cfg.token_sampling_config.probe_timeout_seconds = 600.0
+    cfg.precision_detection_config.precision_check_enabled = True
+    cfg.precision_detection_config.interval_seconds = 30.0
+    cfg.precision_detection_config.logprobs_count = 1
+    cfg.precision_detection_config.precision_issue_threshold = 3
+    cfg.precision_detection_config.probe_max_attempts = 2
+    cfg.precision_detection_config.probe_timeout_seconds = 600.0
     return cfg
 
 

@@ -62,6 +62,8 @@ MULTICONNECTOR = "MultiConnector"
 KV_CONNECTOR_EXTRA_CONFIG_KEY = "kv_connector_extra_config"
 CONNECTORS_KEY = "connectors"
 KV_PORT_KEY = "kv_port"
+DISAGGREGATION_BOOTSTRAP_PORT_KEY = "disaggregation_bootstrap_port"
+DISAGGREGATION_BOOTSTRAP_PORT_CLI_KEY = "disaggregation-bootstrap-port"
 LOOPUP_RPC_PORT_KEY = "lookup_rpc_port"
 UCM_CONNECTOR = "UCMConnector"
 SERVER_LIST = "server_list"
@@ -115,6 +117,8 @@ class BasicConfig:
 
     # Heartbeat sending configuration
     heartbeat_interval_seconds: int = 3
+    # Daemon loop check interval (suicide poll, etc.)
+    daemon_loop_interval: float = 5.0
 
     # Device information
     device_num: int = 0
@@ -145,13 +149,13 @@ class APIConfig:
 
 @dataclass
 class EndpointConfig:
-    # EngineServer's number
+    # Native engine endpoint count
     endpoint_num: int = 0
 
-    # EngineServer's Port configuration
+    # Native engine endpoint port configuration
     base_port: int = 10000
-    mgmt_ports: list[str] = field(default_factory=list)
     service_ports: list[str] = field(default_factory=list)
+    bootstrap_port: int | None = None
 
 
 @dataclass
@@ -285,21 +289,53 @@ class NodeManagerFaultToleranceConfig:
     """Fault tolerance configuration for NodeManager"""
 
     enable_fault_tolerance: bool = False
-    zmq_pub_port: int = 0
+    poll_interval_sec: float = 5.0
+    #: Polling interval for engine FT status (vLLM /fault_tolerance/status).
+    poll_timeout_sec: float = 5.0
+    #: HTTP timeout for a single status poll.
+    max_poll_failures: int = 3
+    #: Consecutive poll failures before the engine is reported as dead.
+    #: In-place engine relaunch (container keeps running). Mirrors the
+    #: Controller-side switch of the same name — the NodeManager holds its
+    #: own copy because the two run in separate processes with separate
+    #: configs. Disabling it restores the legacy behavior: a dead engine is
+    #: reported but the suicide arbitration is not frozen, so the pod
+    #: self-terminates (k8s restarts the container) instead.
+    enable_engine_relaunch: bool = True
+    #: Suicide-freeze window after a successful death report while waiting
+    #: for the Controller to dispatch the relaunch. Must cover the worst-case
+    #: dispatch latency: death report (~15s) + strategy-center cycle
+    #: (strategy_center_check_interval, default 10s) + serial probe/dispatch
+    #: per NodeManager (retries + backoff). A false alarm unfreezes when the
+    #: deadline expires.
+    engine_restart_wait_timeout_sec: float = 180.0
+    #: Suicide-freeze window while engines are being re-pulled. Must exceed
+    #: the Controller relaunch completion timeout (600s) plus margin; the
+    #: deadline (not a boolean) keeps the container-restart fallback alive
+    #: even when the abort message is lost.
+    engine_restart_freeze_sec: float = 720.0
 
 
 @dataclass
 class KVCacheStoreConfig:
     """KV cache store configuration — parsed from ``kv_cache_store_config``."""
 
-    enable: bool = False  # True when kv_cache_store_config is present
+    # --- common (all backends) ---
+    enable: bool = False
+    # True when kv_cache_store_config is present.
     backend: str = "memcache"
-    service: str = ""  # default from $KVS_MASTER_SERVICE
-    local_service_mode: str = ""  # "standalone" / "inprocess"
-    dram_size: str = ""  # e.g. "100GB"
-    port: int = 50088  # RPC port
-    config_store_port: int = 50089  # ConfigStore TCP port
-    local_config_path: str = "/usr/local/Ascend/pyMotor/conf/mmc-local.conf"
+    mode: str = "combined"
+    # "combined" (default): engine + KV in the same pod.
+    # "separated":         KV runs in a dedicated pod (no engine, no heartbeat).
+    service: str = ""
+    # Default from $KVS_MASTER_SERVICE.
+    port: int = 50088
+    # MetaService RPC port.
+
+    # --- MemCache ---
+    local_service_mode: str = ""
+    # "standalone" / "inprocess" — the only user-facing config key for memcache.
+    local_config_path: str = "/usr/local/Ascend/pyMotor/conf/mmc-local-inprocess.conf"
 
 
 @dataclass
@@ -366,6 +402,7 @@ class NodeManagerConfig:
                 config_data = raw
 
             cls._update_from_config_data(config, config_data)
+            cls._set_native_bootstrap_port(config, raw)
         else:
             logger.warning("Config file does not exist, using default configuration: %s", config_path_obj)
 
@@ -455,20 +492,29 @@ class NodeManagerConfig:
             config_data[BASIC_CONFIG_KEY]["parallel_config"] = resolver.get_parallel_config()
             config_data[BASIC_CONFIG_KEY][ENABLE_MULTI_ENDPOINTS_KEY] = resolver.get_enable_multi_endpoints()
 
-        # Adjust local_world_size for cross-node PCP: each node contributes pcp/nnodes PCP ranks
+        # Adjust local_world_size for cross-node PCP/PP. Only PCP and PP ranks can span
+        # nodes (TP stays intra-node), so nnodes must divide their product (pcp*pp). The
+        # per-node device count is the full per-DP world (pcp*tp*pp) divided once by nnodes.
         nnodes = config_data[BASIC_CONFIG_KEY].get("nnodes", 1)
         pc = config_data[BASIC_CONFIG_KEY].get("parallel_config", {})
         pcp_size = pc.get("pcp_size", 1)
-        if isinstance(nnodes, int) and nnodes > 1 and pcp_size > 1 and pcp_size % nnodes == 0:
-            per_node_pcp = pcp_size // nnodes
-            per_node_tp = pc.get("tp_size", 1)
-            per_node_pp = pc.get("pp_size", 1)
-            pc["local_world_size"] = per_node_pcp * per_node_tp * per_node_pp
+        pp_size = pc.get("pp_size", 1)
+        tp_size = pc.get("tp_size", 1)
+        node_spanning = pcp_size * pp_size
+        if isinstance(nnodes, int) and nnodes > 1 and node_spanning > 1:
+            if node_spanning % nnodes != 0:
+                raise ValueError(
+                    f"Cross-node parallel size pcp*pp ({node_spanning}) must be divisible by nnodes ({nnodes})"
+                )
+            old_local_world_size = pc.get("local_world_size")
+            pc["local_world_size"] = (pcp_size * tp_size * pp_size) // nnodes
             logger.info(
-                "Cross-node PCP detected (nnodes=%d, pcp=%d): per-node local_world_size adjusted from %d to %d",
+                "Cross-node parallel detected (nnodes=%d, pcp=%d, pp=%d): "
+                "per-node local_world_size adjusted from %s to %d",
                 nnodes,
                 pcp_size,
-                pcp_size * per_node_tp * per_node_pp,
+                pp_size,
+                old_local_world_size,
                 pc["local_world_size"],
             )
 
@@ -481,6 +527,46 @@ class NodeManagerConfig:
         }
 
         return config_data
+
+    @classmethod
+    def _set_native_bootstrap_port(cls, config: "NodeManagerConfig", user_cfg: dict[str, Any]) -> None:
+        """Resolve SGLang bootstrap metadata from the selected engine section."""
+        engine_key = {
+            "encode": MOTOR_ENGINE_ENCODE_CONFIG_KEY,
+            "prefill": MOTOR_ENGINE_PREFILL_CONFIG_KEY,
+            "decode": MOTOR_ENGINE_DECODE_CONFIG_KEY,
+            "union": MOTOR_ENGINE_UNION_CONFIG_KEY,
+            "both": MOTOR_ENGINE_UNION_CONFIG_KEY,
+        }.get(Env.role)
+        engine_section = user_cfg.get(engine_key, {}) if engine_key else {}
+        if not isinstance(engine_section, dict):
+            return
+        engine_config = engine_section.get(ENGINE_CONFIG_KEY, {})
+        if not isinstance(engine_config, dict):
+            return
+
+        if str(engine_section.get(ENGINE_TYPE_KEY, "")).strip().lower() != ENGINE_TYPE_SGLANG:
+            return
+        port = engine_config.get(
+            DISAGGREGATION_BOOTSTRAP_PORT_KEY,
+            engine_config.get(DISAGGREGATION_BOOTSTRAP_PORT_CLI_KEY),
+        )
+        config.endpoint_config.bootstrap_port = cls._parse_native_port(
+            DISAGGREGATION_BOOTSTRAP_PORT_KEY,
+            port,
+        )
+
+    @staticmethod
+    def _parse_native_port(field_name: str, value: Any) -> int | None:
+        if value in (None, ""):
+            return None
+        try:
+            port = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{field_name} must be an integer port") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError(f"{field_name} must be in range 1-65535")
+        return port
 
     @classmethod
     def _infer_dispatch_capabilities(cls, engine_config: dict[str, Any]) -> list[str]:
@@ -575,7 +661,6 @@ class NodeManagerConfig:
                 config.basic_config.device_num = 0
                 config.endpoint_config.endpoint_num = 0
                 config.endpoint_config.service_ports = []
-                config.endpoint_config.mgmt_ports = []
                 return
 
             if config.single_container_config.single_container_flag:
@@ -590,7 +675,6 @@ class NodeManagerConfig:
             config.basic_config.device_num = 0
             config.endpoint_config.endpoint_num = 0
             config.endpoint_config.service_ports = []
-            config.endpoint_config.mgmt_ports = []
 
     @classmethod
     def _parse_kv_cache_store_config(cls, config: "NodeManagerConfig", raw: dict | None):
@@ -613,12 +697,18 @@ class NodeManagerConfig:
         # --- populate from config first, env var as fallback ---
         if "backend" in kv:
             kcfg.backend = kv["backend"]
+        if "mode" in kv:
+            kcfg.mode = kv["mode"]
+        if kcfg.mode not in ("combined", "separated"):
+            logger.warning(
+                "kv_cache_store_config.mode=%r is invalid, falling back to 'combined'",
+                kcfg.mode,
+            )
+            kcfg.mode = "combined"
         if not kcfg.service:
             kcfg.service = kv.get("service", "") or os.getenv("KVS_MASTER_SERVICE", "")
         if not kcfg.local_service_mode:
             kcfg.local_service_mode = kv.get("local_service_mode", "") or os.getenv("MMC_LOCAL_SERVICE_MODE", "")
-        if not kcfg.dram_size:
-            kcfg.dram_size = kv.get("dram_size", "") or os.getenv("MMC_DRAM_SIZE", "")
         port = kv.get("port", 0)
         if port:
             kcfg.port = int(port)
@@ -626,9 +716,6 @@ class NodeManagerConfig:
             env_port = os.getenv("KV_CACHE_STORE_PORT", "")
             if env_port:
                 kcfg.port = int(env_port)
-        cs_port = kv.get("config_store_port", 0)
-        if cs_port:
-            kcfg.config_store_port = int(cs_port)
         config_path = kv.get("local_config_path", "") or os.getenv("MMC_LOCAL_CONFIG_PATH", "")
         if config_path:
             kcfg.local_config_path = config_path
@@ -690,14 +777,10 @@ class NodeManagerConfig:
         config.endpoint_config.service_ports = [
             str(config.endpoint_config.base_port + i * 2) for i in range(config.endpoint_config.endpoint_num)
         ]
-        config.endpoint_config.mgmt_ports = [
-            str(config.endpoint_config.base_port + i * 2 + 1) for i in range(config.endpoint_config.endpoint_num)
-        ]
 
         logger.info(
-            "Generate endpoint ports successfully: endpoint_num: %d, mgmt_ports: %s, service_ports: %s.",
+            "Generate endpoint ports successfully: endpoint_num: %d, service_ports: %s.",
             config.endpoint_config.endpoint_num,
-            config.endpoint_config.mgmt_ports,
             config.endpoint_config.service_ports,
         )
 
@@ -720,6 +803,9 @@ class NodeManagerConfig:
         if self.basic_config.heartbeat_interval_seconds <= 0:
             errors.append("heartbeat_interval_seconds must be greater than 0")
 
+        if self.snapshot_config.enable_snapshot and self.basic_config.engine_type != ENGINE_TYPE_VLLM:
+            errors.append("Native Snapshot currently supports only the vllm engine type")
+
         # Validate logging configuration
         valid_log_levels = ["DEBUG", "INFO", "WARNING", "ERROR"]
         if self.logging_config.log_level.upper() not in valid_log_levels:
@@ -727,6 +813,14 @@ class NodeManagerConfig:
 
         if self.logging_config.log_max_line_length <= 0:
             errors.append("log_max_line_length must be greater than 0")
+
+        # Validate fault tolerance configuration
+        ft_config = self.fault_tolerance_config
+        if not (60 <= ft_config.engine_restart_wait_timeout_sec <= 3600):
+            errors.append("engine_restart_wait_timeout_sec must be in range 60-3600")
+
+        if not (120 <= ft_config.engine_restart_freeze_sec <= 7200):
+            errors.append("engine_restart_freeze_sec must be in range 120-7200")
 
         raise_if_config_errors(errors)
 
@@ -795,7 +889,8 @@ class NodeManagerConfig:
             "  Snapshot Configuration:\n"
             f"    ├─ Snapshot Enable:     "
             f"{'Enabled' if self.snapshot_config.enable_snapshot else 'Disabled'}\n"
-            f"    └─ Metadata Path:     {self.snapshot_config.snapshot_metadata_path or '(default)'}\n"
+            f"    └─ Metadata Path:     "
+            f"{(self.snapshot_config.snapshot_metadata_path or '(default)') if self.snapshot_config.enable_snapshot else '(disabled)'}\n"
             "\n"
             "  Parallel Configuration:\n"
             f"    ├─ TP Size:          TP={self.basic_config.parallel_config.tp_size}\n"
@@ -809,10 +904,9 @@ class NodeManagerConfig:
             f"    ├─ Enabled:              {self.kv_cache_store_config.enable}\n"
             f"    ├─ Backend:              {self.kv_cache_store_config.backend}\n"
             f"    ├─ Service:              {self.kv_cache_store_config.service or '(env: KVS_MASTER_SERVICE)'}\n"
-            f"    ├─ Mode:                 {self.kv_cache_store_config.local_service_mode or '(default)'}\n"
-            f"    ├─ DRAM Size:            {self.kv_cache_store_config.dram_size or '(default)'}\n"
+            f"    ├─ Deploy Mode:          {self.kv_cache_store_config.mode}\n"
+            f"    ├─ Runtime Mode:         {self.kv_cache_store_config.local_service_mode or '(default)'}\n"
             f"    ├─ Port:                 {self.kv_cache_store_config.port}\n"
-            f"    ├─ ConfigStore Port:     {self.kv_cache_store_config.config_store_port}\n"
             f"    └─ Local Config Path:    {self.kv_cache_store_config.local_config_path}\n"
             f"{'=' * 80}"
         )

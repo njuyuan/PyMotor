@@ -162,11 +162,40 @@ def test_logging_config_defaults(nm_config_data):
     assert config.logging_config.log_level == "INFO"
     assert config.logging_config.log_max_line_length == 8192
     assert config.logging_config.host_log_dir is not None
-    # Default format aligned with vLLM field order; engine_server uses single module bucket
+    # Default format aligned with vLLM field order; native engines use the NodeManager module bucket.
     assert config.logging_config.log_format == (
         '(%(processName)s pid=%(process)d) %(levelname)s %(asctime)s [%(name)s][%(fileinfo)s:%(lineno)d] %(message)s'
     )
     assert config.logging_config.log_date_format == '%m-%d %H:%M:%S'
+
+
+@patch.dict("os.environ", {"ROLE": "prefill"})
+def test_native_sglang_bootstrap_port_from_engine_config():
+    config = create_config_object()
+    raw = {
+        "motor_engine_prefill_config": {
+            "engine_type": "sglang",
+            "engine_config": {"disaggregation_bootstrap_port": 9100},
+        }
+    }
+
+    NodeManagerConfig._set_native_bootstrap_port(config, raw)
+
+    assert config.endpoint_config.bootstrap_port == 9100
+
+
+@patch.dict("os.environ", {"ROLE": "prefill"})
+def test_native_bootstrap_port_rejects_invalid_range():
+    config = create_config_object()
+    raw = {
+        "motor_engine_prefill_config": {
+            "engine_type": "sglang",
+            "engine_config": {"disaggregation_bootstrap_port": 70000},
+        }
+    }
+
+    with pytest.raises(ValueError, match="disaggregation_bootstrap_port must be in range 1-65535"):
+        NodeManagerConfig._set_native_bootstrap_port(config, raw)
 
 
 @pytest.mark.parametrize(
@@ -248,9 +277,7 @@ def test_generate_endpoint_ports(nm_config_data):
     NodeManagerConfig._generate_endpoint_ports(config)
 
     assert config.endpoint_config.endpoint_num == 2
-    assert len(config.endpoint_config.mgmt_ports) == 2
     assert len(config.endpoint_config.service_ports) == 2
-    assert config.endpoint_config.mgmt_ports == ["10001", "10003"]
     assert config.endpoint_config.service_ports == ["10000", "10002"]
 
 
@@ -496,7 +523,6 @@ def test_generate_endpoint_ports_with_cp_prefill():
     # prefill with cp=2 needs cp*tp*pp = 4 devices/endpoint => 8 devices gives 2 endpoints
     assert config.endpoint_config.endpoint_num == 2
     assert len(config.endpoint_config.service_ports) == 2
-    assert len(config.endpoint_config.mgmt_ports) == 2
 
 
 @patch.dict('os.environ', {'ROLE': 'both'})
@@ -540,6 +566,23 @@ def test_from_json_loads_union_config_for_hybrid():
     assert config.basic_config.parallel_config.pp_size == 1
     assert config.basic_config.device_num == 4
     assert config.endpoint_config.endpoint_num == 2
+
+
+def test_native_vllm_runtime_accepts_snapshot_configuration():
+    config = NodeManagerConfig()
+    config.snapshot_config.enable_snapshot = True
+    config.basic_config.engine_type = "vllm"
+
+    config.validate_config()
+
+
+def test_native_non_vllm_runtime_rejects_snapshot_configuration():
+    config = NodeManagerConfig()
+    config.basic_config.engine_type = "sglang"
+    config.snapshot_config.enable_snapshot = True
+
+    with pytest.raises(ValueError, match="Native Snapshot currently supports only the vllm engine type"):
+        config.validate_config()
 
 
 def _single_container_hybrid_user_config():
@@ -742,7 +785,7 @@ def test_user_dispatch_capabilities_cannot_enable_unknown_connector():
     assert config_data["basic_config"]["dispatch_capabilities"] == []
 
 
-def test_vllm_layerwise_connector_infers_concurrent_capability():
+def test_vllm_layerwise_connector_advertises_concurrent_capability():
     capabilities = NodeManagerConfig._infer_dispatch_capabilities(
         {
             "engine_type": "vllm",
@@ -877,7 +920,6 @@ def test_cross_node_pcp_generate_endpoint_ports():
     # endpoint_num = min(dp=1, 16//16) = 1
     assert config.endpoint_config.endpoint_num == 1
     assert len(config.endpoint_config.service_ports) == 1
-    assert len(config.endpoint_config.mgmt_ports) == 1
 
 
 # --- single_container port path with UCM as MultiConnector store -------------------------
@@ -953,3 +995,158 @@ def test_single_container_malformed_multi_connectors_rejected(monkeypatch):
         kv["kv_connector_extra_config"]["connectors"] = bad_connectors
         with pytest.raises(ValueError, match="connectors"):
             SingleContainerNodemanagerConfig.from_json(user_config)
+
+
+# ===== Cross-Node PP Tests =====
+
+
+@patch.dict("os.environ", {"ROLE": "prefill"})
+def test_cross_node_pp_adjusts_local_world_size():
+    """When nnodes > 1 and pp_size > 1, local_world_size is folded per-node (covers PP)."""
+    user_config = {
+        "motor_deploy_config": {
+            "hardware_type": "800I-A3",
+            "p_instances_num": 1,
+            "single_p_instance_pod_num": 2,
+            "p_pod_npu_num": 16,
+        },
+        "motor_engine_prefill_config": {
+            "engine_type": "vllm",
+            "enable_multi_endpoints": True,
+            "engine_config": {
+                "model": "/mnt/weight/test",
+                "data_parallel_size": 1,
+                "tensor_parallel_size": 16,
+                "pipeline_parallel_size": 2,
+                "nnodes": 2,
+                "master_port": 7060,
+            },
+        },
+        "motor_engine_decode_config": {
+            "engine_type": "vllm",
+            "engine_config": {"model": "/mnt/weight/test"},
+        },
+    }
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(user_config, f)
+        temp_path = f.name
+
+    try:
+        config = NodeManagerConfig.from_json(temp_path)
+    finally:
+        os.unlink(temp_path)
+
+    # PP=2, TP=16, nnodes=2: per-node PP=1, local_world_size=1*16*1=16
+    assert config.basic_config.parallel_config.pp_size == 2  # global PP unchanged
+    assert config.basic_config.parallel_config.tp_size == 16
+    assert config.basic_config.parallel_config.local_world_size == 16  # per-node adjusted
+    assert config.basic_config.parallel_config.world_size == 32  # global: 1*1*16*2
+    assert config.basic_config.nnodes == 2
+    assert config.basic_config.device_num == 16
+    # endpoint_num: min(dp=1, 16//16=1) = 1
+    assert config.endpoint_config.endpoint_num == 1
+
+
+@patch.dict("os.environ", {"ROLE": "prefill"})
+def test_cross_node_pp_and_pcp_both_adjusted():
+    """When both PCP and PP span nodes, local_world_size = pcp*tp*pp // nnodes."""
+    user_config = {
+        "motor_deploy_config": {
+            "hardware_type": "800I-A3",
+            "p_instances_num": 1,
+            "single_p_instance_pod_num": 2,
+            "p_pod_npu_num": 32,
+        },
+        "motor_engine_prefill_config": {
+            "engine_type": "vllm",
+            "enable_multi_endpoints": True,
+            "engine_config": {
+                "model": "/mnt/weight/test",
+                "data_parallel_size": 1,
+                "tensor_parallel_size": 8,
+                "pipeline_parallel_size": 2,
+                "prefill_context_parallel_size": 2,
+                "nnodes": 2,
+                "master_port": 7060,
+            },
+        },
+        "motor_engine_decode_config": {
+            "engine_type": "vllm",
+            "engine_config": {"model": "/mnt/weight/test"},
+        },
+    }
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(user_config, f)
+        temp_path = f.name
+
+    try:
+        config = NodeManagerConfig.from_json(temp_path)
+    finally:
+        os.unlink(temp_path)
+
+    # pcp=2, pp=2, tp=8, nnodes=2: local = 2*8*2 // 2 = 16 (NOT 8)
+    assert config.basic_config.parallel_config.local_world_size == 16
+    assert config.basic_config.parallel_config.world_size == 32
+
+
+@patch.dict("os.environ", {"ROLE": "prefill"})
+def test_cross_node_pp_not_divisible_raises():
+    """pp*pcp not divisible by nnodes must fail loudly, not yield a wrong local_world_size."""
+    user_config = {
+        "motor_deploy_config": {
+            "hardware_type": "800I-A3",
+            "p_instances_num": 1,
+            "single_p_instance_pod_num": 2,
+            "p_pod_npu_num": 16,
+        },
+        "motor_engine_prefill_config": {
+            "engine_type": "vllm",
+            "enable_multi_endpoints": True,
+            "engine_config": {
+                "model": "/mnt/weight/test",
+                "data_parallel_size": 1,
+                "tensor_parallel_size": 16,
+                "pipeline_parallel_size": 3,
+                "nnodes": 2,
+                "master_port": 7060,
+            },
+        },
+        "motor_engine_decode_config": {
+            "engine_type": "vllm",
+            "engine_config": {"model": "/mnt/weight/test"},
+        },
+    }
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
+        json.dump(user_config, f)
+        temp_path = f.name
+
+    try:
+        with pytest.raises(ValueError):
+            NodeManagerConfig.from_json(temp_path)
+    finally:
+        os.unlink(temp_path)
+
+
+def test_config_engine_restart_freeze_defaults():
+    """The engine-restart suicide freeze knobs default to sane values."""
+    config = NodeManagerConfig()
+    ft = config.fault_tolerance_config
+    assert ft.engine_restart_wait_timeout_sec == 180.0
+    assert ft.engine_restart_freeze_sec == 720.0
+
+
+@pytest.mark.parametrize(
+    "attr,value,expected",
+    [
+        ("engine_restart_wait_timeout_sec", 30, "engine_restart_wait_timeout_sec must be in range 60-3600"),
+        ("engine_restart_freeze_sec", 60, "engine_restart_freeze_sec must be in range 120-7200"),
+    ],
+)
+def test_config_engine_restart_validation(attr, value, expected):
+    with pytest.raises(ValueError, match=expected):
+        config = NodeManagerConfig()
+        setattr(config.fault_tolerance_config, attr, value)
+        config.validate_config()

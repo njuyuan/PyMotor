@@ -2,7 +2,11 @@
 
 本文档通过**完整详细**的部署案例，指导开发者体验基于 Motor 的 PD 分离服务部署，并指导生产环境配置优化实践。
 
-<a id="setup-and-image-preparation"></a>
+## 950系列服务器预检查（其他系列服务器可跳过检查）
+
+- **准备hixlep配置路径**
+
+    使用950系列服务器部署推理服务时，请在每台服务器检查 `/lib/route.conf`、`/etc/hccl_rootinfo.json` 配置文件以及 `/etc/hixlep` 目录（UB 链路拓扑结构）是否存在且正确；若不存在或不正确，请参考[hixlep配置文件生成文档](https://gitcode.com/cann/hixl/wiki/A5%20LocalCommRes%E9%85%8D%E7%BD%AE%E6%8C%87%E5%8D%97.md)生成对应内容，在生成 `/etc/hixlep` 时使用“D2D场景”即可。
 
 ## 获取启动脚本 (Setup and Image Preparation)
 
@@ -15,10 +19,10 @@
 
    通过以下方式获取镜像，并**将镜像加载至 K8s 集群的所有节点**：
 
-   - **方式一**：下载官方完整的 PyMotor 镜像
-     进入 [昇腾官方镜像仓库](https://www.hiascend.com/developer/ascendhub)，搜索 `motor`，按设备型号选择对应 PyMotor 镜像。
-   - **方式二**：在已有镜像中安装 PyMotor
-     基础镜像已安装 CANN、vLLM、vllm-ascend 等组件，可参考 [从 vllm-ascend 构建 MindIE Motor 镜像](../../maintenance/build_motor_image_from_vllm_ascend.md#基于vllm-ascendsglang镜像安装mindie-motor) 额外安装 PyMotor。
+   - **方式一**：下载官方完整的 MindIE Motor 镜像
+     进入 [昇腾官方镜像仓库](https://www.hiascend.com/developer/ascendhub)，搜索 `motor`，按设备型号选择对应 MindIE Motor 镜像。
+   - **方式二**：在已有镜像中安装 MindIE Motor
+     基础镜像已安装 CANN、vLLM、vllm-ascend 等组件，可参考 [从 vllm-ascend 构建 MindIE Motor 镜像](../../maintenance/build_motor_image_from_vllm_ascend.md#基于vllm-ascendsglang镜像安装mindie-motor) 额外安装 MindIE Motor。
 
    获取镜像后，请使用以下命令将镜像加载至服务器：
 
@@ -36,7 +40,7 @@
 
    将 `examples` 目录上传至 K8s 集群 master 节点：
 
-   - 使用**官方完整 PyMotor 镜像**：镜像内路径为 `/tmp/motor/examples`，可执行：
+   - 使用**官方完整 MindIE Motor 镜像**：镜像内路径为 `/tmp/motor/examples`，可执行：
 
      ```bash
      IMAGE="<镜像名或镜像ID>"
@@ -45,7 +49,7 @@
      docker rm "$cid"
      ```
 
-   - 使用**手动安装 PyMotor 的镜像**：`git clone` 代码仓后，启动脚本位于 `MindIE-PyMotor/examples`。
+   - 使用**手动安装 MindIE-Motor 的镜像**：`git clone` 代码仓后，启动脚本位于 `MindIE-Motor/examples`。
 
    更多 `examples` 目录内容，详见章末附录。
 
@@ -53,7 +57,7 @@
 
 ## 生成配置文件
 
-参考 [MindIE Motor 配置自动生成指导](../../../../../examples/infer_engines/vllm/models/README.md)，自动生成配置文件 `user_config.json` 与 `env.json`。
+参考 [MindIE Motor 配置自动生成指导](https://gitcode.com/Ascend/MindIE-Motor/blob/master/examples/infer_engines/vllm/models/README.md)，自动生成配置文件 `user_config.json` 与 `env.json`。
 
 ---
 
@@ -77,7 +81,7 @@
 
    ```bash
    # 查看 Pod 状态：<namespace> 与上文 job_id 一致
-   kubectl get pods -n <namespace> -owide
+   kubectl get pods -n <namespace> -o wide
    ```
 
    回显中各 `Pod` / `Deployment` 的命名可能随模板与 `engine_type` 变化，可按以下方式识别：
@@ -132,7 +136,7 @@
 
 ## 特性配置指导
 
-上文 `user_config.json` 与 `env.json` 全量示例已默认开启主备倒换、异常实例重启、服务限流、虚推、KV 亲和性调度、KV 池化等能力。若只需调整某项能力，可对照本节做最小配置修改。
+上文 `user_config.json` 与 `env.json` 全量示例已默认开启主备倒换、异常实例重启、服务限流、KV 亲和性调度、KV 池化等能力。若只需调整某项能力，可对照本节做最小配置修改。
 
 ### 主备倒换
 
@@ -151,7 +155,7 @@
   ```
 
 - **关闭**：删除 `standby_config` 配置块，或将 `enable_master_standby` 设为 `false`。
-- **注意**：须提前部署 etcd（建议 3 副本）。详见 [主备特性说明](../../features/standby.md)。
+- **注意**：须提前部署 etcd（建议 3 副本）。详见 [主备特性说明](../../features/fault_tolerance/standby.md)。
 
 ### 异常实例重启
 
@@ -166,15 +170,15 @@ P/D 实例出现异常时，重启推理实例，避免实例长时间处于异�
 
 限制推理入口 Coordinator 在单位时间内的最大请求数，防止服务过载。
 
-- **原理**：Coordinator 记录一段时间内接收到的请求数量，达到阈值后停止接受外部请求。
+- **原理**：Coordinator 记录一段时间内接收到的请求数量，达到阈值后停止接收外部请求。
 - **开启**：
 
   ```json
   "motor_coordinator_config": {
     "rate_limit_config": {
-      "enable_rate_limit": true,  // 开启限流
-      "max_requests": 10000,      // 最大请求数量
-      "window_size": 60           // 时间窗口
+      "enable_rate_limit": true,
+      "max_requests": 10000,
+      "window_size": 60
     }
   }
   ```
@@ -182,43 +186,47 @@ P/D 实例出现异常时，重启推理实例，避免实例长时间处于异�
   上述配置表示 60 秒内最多处理 10000 条请求。
 
 - **关闭**：删除 `rate_limit_config` 配置块，或将 `enable_rate_limit` 设为 `false`。
-- **注意**：字段说明见 [config_reference — motor_coordinator_config](../../configuration/config_reference.md#motor_coordinator_config)。
+- **注意**：字段详细说明请参见[motor_coordinator_config](../../configuration/config_reference.md#motor_coordinator_config)中的**rate_limit_config字段**。
 
-<a id="virtual-inference-health-check"></a>
+### 原生引擎健康探测
 
-### 虚推健康检查 (Virtual Inference Health Check)
+NodeManager 负责原生引擎的就绪探测、进程监管和虚推健康探测：
 
-探测服务健康状态，避免静默故障带来业务损失。静默故障表现为：部分进程卡死，服务看似无问题，但无法正常推理。
-
-- **原理**：业务流量较小时发送轻量级推理请求；业务流量较大时查看 NPU 计算核心使用率。不健康的 P/D 实例会被重启以消除静默故障。
-- **开启**：
+- **就绪探测**：轮询原生引擎业务端口的 `/health`，在 `startup_timeout` 窗口内保持 STARTING，成功后才允许调度。
+- **进程存活**：监管原生引擎进程组；主进程或工作进程异常退出时触发实例恢复。
+- **vLLM 虚推**：对 DP0 实例发送轻量级推理请求，并结合 AI Cube 利用率识别静默故障；达到失败阈值后降级状态，但不直接杀进程。
+- **SGLang 健康探测**：使用 SGLang 原生生成式 `GET /health`，不创建 Motor 虚推 monitor。
+- **软件故障**：引擎提供 `/fault_tolerance/status` 时，可由 FaultReporter 补充软件故障上报。
 
   ```json
-  // P 和 D 实例需要单独开启虚推功能：P 实例虚推健康检查开启方式如下，D 实例的开启方式相同
   "motor_engine_prefill_config": {
     "health_check_config": {
-      "enable_virtual_inference": true,  // 开启虚推
-      "npu_usage_threshold": 10          // 业务流量较大时，NPU 计算核心的使用率超过 10% 就认为服务健康
+      "enable_virtual_inference": true,
+      "npu_usage_threshold": 10,
+      "health_collector_timeout": 5,
+      "health_collector_timeout_retry_attempts": 3,
+      "startup_timeout": 1800
     }
   }
   ```
 
-- **关闭**：删除 `health_check_config` 配置块，或将 `enable_virtual_inference` 设为 `false`。
-- **注意**：详见 [虚推健康检查](../../features/sim_inference.md)。
+- **关闭 vLLM 虚推**：将 `enable_virtual_inference` 设为 `false`；这不会关闭 SGLang 原生生成式 `GET /health`。
+- **日志级别限制**：vLLM 虚推仅允许在最终引擎环境 `ASCEND_GLOBAL_LOG_LEVEL=3`（未配置时默认为 ERROR）时开启。详情参见[虚推健康探测](../../features/sim_inference.md)。
 
 ### KV Cache 亲和调度
 
 将具有相同前缀的请求调度到同一实例，复用已有 KV Cache，减少 Prefill 耗时。
 
-- **原理**：PyMotor KV Cache 亲和性调度能力依赖 Mooncake 社区的 Mooncake Conductor 组件，允许调度器根据 KV Cache 位置优先将请求调度到缓存了对应 KV 的实例，从而减少 KV Cache 跨实例传输开销，提升推理吞吐与响应速度。
+- **原理**：MindIE Motor KV Cache 亲和性调度能力依赖 Mooncake 社区的 Mooncake Conductor 组件，允许调度器根据 KV Cache 位置优先将请求调度到缓存了对应 KV 的实例，从而减少 KV Cache 跨实例传输开销，提升推理吞吐与响应速度。
 - **开启**：
+  - motor_coordinator_config字段：开启 KV 亲和性调度。
+  - motor_engine_prefill_config字段：开启 KV 事件发布、开启 prefix cache 特性。
+  - kv_conductor_config字段：kv conductor 配置，与motor_engine_prefill_config 处于同一层级。
 
   ```json
-  // 开启 KV 亲和性调度
   "motor_coordinator_config": {
     "scheduler_config": { "scheduler_type": "kv_cache_affinity" }
   },
-  // 开启 KV 事件发布、开启 prefix cache 特性
   "motor_engine_prefill_config": {
     "engine_config": {
       "kv-events-config": {
@@ -231,7 +239,6 @@ P/D 实例出现异常时，重启推理实例，避免实例长时间处于异�
       "enable-prefix-caching": true
     }
   },
-  // kv conductor 配置，与 motor_engine_prefill_config 处于同一层级
   "kv_conductor_config": {
     "kvevent_instance": { "mooncake_master": { "type": "Mooncake" } },
     "http_server_port": 13333
@@ -239,7 +246,7 @@ P/D 实例出现异常时，重启推理实例，避免实例长时间处于异�
   ```
 
 - **关闭**：删除上述配置项。
-- **注意**：需要确保镜像中已安装 KV Conductor 组件，详见 [KV Cache 亲和性调度](../../features/KV_cache_affinity.md)。
+- **注意**：需要确保镜像中已安装 KV Conductor 组件，该功能使用详情请参见 [KV Cache 亲和性调度](../../features/kvcache_affinity.md)。
 
 ### KV 池化
 

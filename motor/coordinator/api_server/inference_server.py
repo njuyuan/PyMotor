@@ -10,7 +10,9 @@
 
 """
 Inference plane: Worker subprocess only; provides /v1/completions, /v1/chat/completions,
-/v1/messages, /v1/messages/count_tokens, /v1/models, etc.
+/v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/models, etc.
+Dedicated per-worker metaserver (POST /v1/metaserver) is served on worker_metaserver_port
+when inference_workers_config.worker_metaserver_base_port > 0.
 """
 
 import asyncio
@@ -28,16 +30,18 @@ from motor.config.coordinator import CoordinatorConfig, RateLimitConfig
 from motor.coordinator.api_server.base_server import BaseCoordinatorServer
 from motor.coordinator.middleware.fastapi_middleware import (
     SimpleRateLimitMiddleware,
-    create_simple_rate_limit_middleware,
+    RateLimitConfigHolder,
 )
+from motor.coordinator.middleware.rate_limiter import SimpleRateLimiter
 from motor.coordinator.scheduler.runtime import SchedulerConnectionManager
 from motor.coordinator.api_server.app_builder import AppBuilder
 from motor.common.http.http_client import HTTPClientPool
 from motor.coordinator.models.constants import OpenAIField
 from motor.coordinator.models.request import RequestType
 from motor.coordinator.domain.request_manager import RequestManager
-from motor.coordinator.router.dispatch import handle_request
+from motor.coordinator.router.dispatch import handle_metaserver_request, handle_request
 from motor.coordinator.tracer.tracing import TracerManager
+from motor.coordinator.domain.agent_hint import agent_hint_implies_manage_request
 
 logger = get_logger(__name__)
 
@@ -74,28 +78,14 @@ def _validate_anthropic_request(body_json: dict[str, Any], *, require_max_tokens
             )
 
 
-def _validate_openai_request(body_json: dict[str, Any], request_type: RequestType) -> None:
-    """Validate OpenAI-style request body. Raises HTTPException on invalid."""
-    if OpenAIField.MODEL not in body_json:
+def _validate_message_array(messages: list[Any], field_name: str) -> None:
+    """Validate a message array (messages or input). Raises HTTPException on invalid."""
+    if len(messages) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Missing required field: {OpenAIField.MODEL}",
+            detail=f"Invalid {field_name} field: must be a non-empty array",
         )
-    if request_type != RequestType.OPENAI:
-        return
-    if OpenAIField.PROMPT not in body_json and OpenAIField.MESSAGES not in body_json:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Missing required field: {OpenAIField.PROMPT} or {OpenAIField.MESSAGES}",
-        )
-    if OpenAIField.MESSAGES not in body_json:
-        return
-    if not isinstance(body_json[OpenAIField.MESSAGES], list) or len(body_json[OpenAIField.MESSAGES]) == 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid {OpenAIField.MESSAGES} field: must be a non-empty array",
-        )
-    for i, message in enumerate(body_json[OpenAIField.MESSAGES]):
+    for i, message in enumerate(messages):
         if not isinstance(message, dict):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -115,6 +105,35 @@ def _validate_openai_request(body_json: dict[str, Any], request_type: RequestTyp
                     "user, or assistant"
                 ),
             )
+
+
+def _validate_openai_request(body_json: dict[str, Any], request_type: RequestType) -> None:
+    """Validate OpenAI-style request body. Raises HTTPException on invalid."""
+    if OpenAIField.MODEL not in body_json:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Missing required field: {OpenAIField.MODEL}",
+        )
+    if request_type != RequestType.OPENAI:
+        return
+    if OpenAIField.PROMPT not in body_json and OpenAIField.MESSAGES not in body_json and "input" not in body_json:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Missing required field: {OpenAIField.PROMPT} or {OpenAIField.MESSAGES} or input",
+        )
+    if OpenAIField.MESSAGES in body_json:
+        if not isinstance(body_json[OpenAIField.MESSAGES], list):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid {OpenAIField.MESSAGES} field: must be an array",
+            )
+        # Allow empty messages for manage requests (context_management or session_control)
+        if len(body_json[OpenAIField.MESSAGES]) == 0 and agent_hint_implies_manage_request(body_json.get("agent_hint")):
+            pass
+        else:
+            _validate_message_array(body_json[OpenAIField.MESSAGES], OpenAIField.MESSAGES)
+    if "input" in body_json and isinstance(body_json["input"], list):
+        _validate_message_array(body_json["input"], "input")
 
 
 class InferenceServer(BaseCoordinatorServer):
@@ -140,13 +159,28 @@ class InferenceServer(BaseCoordinatorServer):
             self.coordinator_config,
             on_instance_refreshed=self._make_on_instance_refreshed(),
         )
-        self._rate_limit_middleware: Any | None = None
+        self._rate_limit_config: RateLimitConfigHolder | None = None
         self._register_routes()
 
     @property
     def app(self) -> FastAPI:
         """Inference FastAPI app, run by process_worker with uvicorn."""
         return self._inference_app
+
+    def create_metaserver_app(self) -> FastAPI:
+        """Dedicated per-worker app for Decode layerwise callbacks. No API key / TLS."""
+        app = FastAPI(title="Inference Worker Metaserver")
+
+        @app.post("/v1/metaserver")
+        async def metaserver(request: Request):
+            return await handle_metaserver_request(
+                request,
+                self.coordinator_config,
+                scheduler=self._get_scheduler_client(),
+                request_manager=self._request_manager,
+            )
+
+        return app
 
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
@@ -160,7 +194,7 @@ class InferenceServer(BaseCoordinatorServer):
             build_precision_reporter,
         )
 
-        sampling_cfg = self.coordinator_config.token_sampling_config
+        sampling_cfg = self.coordinator_config.precision_detection_config
         TracerManager(self.coordinator_config)
         await self._scheduler_connection.connect()
         if sampling_cfg.precision_check_enabled:
@@ -260,19 +294,27 @@ class InferenceServer(BaseCoordinatorServer):
 
     def build_simple_rate_limit(self, rate_limit_config: RateLimitConfig | None = None) -> None:
         try:
-            middleware = create_simple_rate_limit_middleware(
-                app=self._inference_app,
-                max_requests=rate_limit_config.max_requests,
-                window_size=rate_limit_config.window_size,
-            )
-            self._rate_limit_middleware = middleware
-            self._inference_app.add_middleware(
-                SimpleRateLimitMiddleware,
-                rate_limiter=middleware.rate_limiter,
+            holder = RateLimitConfigHolder(
                 skip_paths=rate_limit_config.skip_paths,
                 error_message=rate_limit_config.error_message,
                 error_status_code=rate_limit_config.error_status_code,
+                max_request_body_size=rate_limit_config.max_request_body_size,
             )
+
+            rate_limiter = SimpleRateLimiter(
+                max_requests=rate_limit_config.max_requests,
+                window_size=rate_limit_config.window_size,
+            )
+
+            self._inference_app.add_middleware(
+                SimpleRateLimitMiddleware,
+                rate_limiter=rate_limiter,
+                config_holder=holder,
+            )
+
+            holder.rate_limiter = rate_limiter
+            self._rate_limit_config = holder
+
             logger.info(
                 "Create simple limit: max_requests=%s/%ss",
                 rate_limit_config.max_requests,
@@ -285,10 +327,11 @@ class InferenceServer(BaseCoordinatorServer):
     @staticmethod
     def _extract_tags_from_request(request: Request) -> dict:
         # "Extract tags from the request; the tag names are defined in olc.bean.dimension."
-        dimension_dict = {}
-        dimension_dict["URL"] = request.url.path
-        dimension_dict["Method"] = request.method
-        dimension_dict["IP"] = request.client.host if request.client else "unknown"
+        dimension_dict = {
+            "URL": request.url.path,
+            "Method": request.method,
+            "IP": request.client.host if request.client else "unknown",
+        }
         return dimension_dict
 
     def _make_on_instance_refreshed(self):
@@ -324,13 +367,17 @@ class InferenceServer(BaseCoordinatorServer):
         self._api_key_config = new_config.api_key_config
         self._infer_ssl_config = new_config.infer_tls_config
         rlc = new_config.rate_limit_config
-        if self._rate_limit_middleware is not None:
-            if isinstance(self._rate_limit_middleware, SimpleRateLimitMiddleware):
-                self._rate_limit_middleware.update_config(
-                    skip_paths=rlc.skip_paths,
-                    error_message=rlc.error_message,
-                    error_status_code=rlc.error_status_code,
-                    enabled=rlc.enable_rate_limit,
+        if self._rate_limit_config is not None:
+            holder = self._rate_limit_config
+            holder.skip_paths = rlc.skip_paths
+            holder.error_message = rlc.error_message
+            holder.error_status_code = rlc.error_status_code
+            holder.enabled = rlc.enable_rate_limit
+            holder.max_request_body_size = rlc.max_request_body_size
+            if holder.rate_limiter is not None:
+                holder.rate_limiter.update_config(
+                    max_requests=rlc.max_requests,
+                    window_size=rlc.window_size,
                 )
 
     def _get_scheduler_client(self):
@@ -363,6 +410,15 @@ class InferenceServer(BaseCoordinatorServer):
         @self._inference_app.post("/v1/chat/completions")
         @self.timeout_handler()
         async def openai_chat_completions(
+            request: Request,
+            request_manager: RequestManager = Depends(get_request_manager),
+        ):
+            self.verify_api_key(request)
+            return await self._handle_openai_request(request, RequestType.OPENAI, request_manager)
+
+        @self._inference_app.post("/v1/responses")
+        @self.timeout_handler()
+        async def openai_responses(
             request: Request,
             request_manager: RequestManager = Depends(get_request_manager),
         ):
@@ -445,6 +501,7 @@ class InferenceServer(BaseCoordinatorServer):
                 self.coordinator_config,
                 scheduler=self._get_scheduler_client(),
                 request_manager=request_manager,
+                request_json=body_json,
             )
         except HTTPException:
             raise
@@ -475,6 +532,7 @@ class InferenceServer(BaseCoordinatorServer):
                 self.coordinator_config,
                 scheduler=self._get_scheduler_client(),
                 request_manager=request_manager,
+                request_json=body_json,
             )
         except HTTPException:
             raise

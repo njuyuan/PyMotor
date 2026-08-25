@@ -10,13 +10,16 @@
 
 import threading
 import time
+from typing import Any
+
+import requests
 
 from motor.common.resources import InsEventMsg
 from motor.common.http.http_client import ConnectionMode, SafeHTTPSClient
 from motor.common.logger import get_logger
 from motor.common.logger.rate_limited_logger import RateLimitedLogger
 from motor.config.controller import ControllerConfig
-from motor.config.coordinator import CoordinatorConfig
+from motor.config.coordinator import CoordinatorConfig, MGMT_API_KEY_HEADER
 
 logger = get_logger(__name__)
 _rl = RateLimitedLogger(logger)
@@ -137,9 +140,66 @@ class CoordinatorApiClient:
         return False
 
     @staticmethod
+    def notify_precision_alarm_cleared(
+        p_instance_id: int | None,
+        d_instance_id: int,
+    ) -> bool:
+        """Ask Coordinator to drop precision alarm state for a PD group."""
+        client_args = CoordinatorApiClient._generate_client_args()
+        payload = {
+            "p_instance_id": p_instance_id,
+            "d_instance_id": d_instance_id,
+        }
+        try:
+            with SafeHTTPSClient(timeout=3, **client_args) as client:
+                response = client.do_post("/precision/alarm_cleared", data=payload)
+                if response.status_code != 200:
+                    logger.warning(
+                        "Coordinator precision alarm_cleared HTTP %s pd_group=(%s,%s)",
+                        response.status_code,
+                        p_instance_id,
+                        d_instance_id,
+                    )
+                    return False
+                body = response.json()
+                data = body.get("data") if isinstance(body, dict) else None
+                dismissed = isinstance(data, dict) and bool(data.get("dismissed"))
+                if not dismissed:
+                    logger.warning(
+                        "Coordinator precision alarm_cleared not dismissed pd_group=(%s,%s) body=%s",
+                        p_instance_id,
+                        d_instance_id,
+                        body,
+                    )
+                    return False
+                logger.info(
+                    "Coordinator precision alarm_cleared ok pd_group=(%s,%s)",
+                    p_instance_id,
+                    d_instance_id,
+                )
+                return True
+        except requests.HTTPError as e:
+            status_code = getattr(e.response, "status_code", "unknown")
+            logger.warning(
+                "Coordinator precision alarm_cleared HTTP %s pd_group=(%s,%s)",
+                status_code,
+                p_instance_id,
+                d_instance_id,
+            )
+            return False
+        except Exception as e:
+            logger.warning(
+                "Coordinator precision alarm_cleared failed pd_group=(%s,%s): %s",
+                p_instance_id,
+                d_instance_id,
+                e,
+            )
+            return False
+
+    @staticmethod
     def query_status(params: dict[str, str] | None = None) -> dict[str, str]:
         try:
-            client_ars = CoordinatorApiClient._generate_client_args()
+            client_ars = CoordinatorApiClient._generate_client_args(include_mgmt_api_key=False)
             client = SafeHTTPSClient(**client_ars, timeout=3)
             response = client.get("/readiness", params=params)
             _rl.record_success("controller.coordinator.query_status")
@@ -150,7 +210,7 @@ class CoordinatorApiClient:
             )
             return response
         except Exception as e:
-            address = CoordinatorApiClient._generate_client_args().get("address", "unknown")
+            address = CoordinatorApiClient._generate_client_args(include_mgmt_api_key=False).get("address", "unknown")
             # Rate-limit: the heartbeat detector runs frequently and repeated
             # connection failures flood the log.  Collapse into periodic summaries.
             _rl.error_window(
@@ -221,11 +281,15 @@ class CoordinatorApiClient:
                 client.close()
 
     @classmethod
-    def _generate_client_args(cls) -> dict[str, str]:
+    def _generate_client_args(cls, include_mgmt_api_key: bool = True) -> dict[str, Any]:
         tls_config = cls.controller_config.mgmt_tls_config
         api_config = cls.coordinator_config.api_config
         address = f"{api_config.coordinator_api_dns}:{api_config.coordinator_api_mgmt_port}"
-        return {"address": f"{address}", "tls_config": tls_config}
+        client_args: dict[str, Any] = {"address": address, "tls_config": tls_config}
+        mgmt_api_key_config = cls.coordinator_config.mgmt_api_key_config
+        if include_mgmt_api_key and mgmt_api_key_config.enable_api_key:
+            client_args["headers"] = {MGMT_API_KEY_HEADER: mgmt_api_key_config.load_api_key()}
+        return client_args
 
     @classmethod
     def _generate_obs_client_args(cls) -> dict[str, str]:

@@ -20,9 +20,6 @@ from typing import Any, Awaitable, Callable
 import msgspec
 import zmq
 
-from motor.common.resources.dispatch import (
-    has_compatible_dispatch_pair,
-)
 from motor.common.resources.instance import Instance, PDRole
 from motor.common.resources.endpoint import Endpoint, Workload
 from motor.coordinator.domain import (
@@ -48,6 +45,7 @@ from motor.common.logger import get_logger
 from motor.config.coordinator import (
     KV_AFFINITY_MODE_UNIFIED,
     KV_AFFINITY_MODES,
+    KvAffinityConfig,
 )
 from motor.coordinator.fault_tolerance.precision.streak_result import (
     PrecisionStreakResult,
@@ -169,7 +167,6 @@ class _SchedulerInstanceCache:
         endpoint_id: int,
         role: PDRole,
         active_tokens: float,
-        active_kv_cache: float,
     ) -> None:
         """Patch single endpoint workload from shared memory. Skip if not in cache."""
         role_map = self._instance_map.get(role) or {}
@@ -182,12 +179,10 @@ class _SchedulerInstanceCache:
         old_workload = cached_endpoint.workload or Workload()
         cached_endpoint.workload = Workload(
             active_tokens=active_tokens,
-            active_kv_cache=active_kv_cache,
         )
         if cached_instance.gathered_workload is None:
             cached_instance.gathered_workload = Workload()
         cached_instance.gathered_workload.active_tokens += active_tokens - old_workload.active_tokens
-        cached_instance.gathered_workload.active_kv_cache += active_kv_cache - old_workload.active_kv_cache
 
     def _apply_role_under_lock(self, role: PDRole, instances: list[Instance]) -> None:
         """Update cache and maps for one role. Must be called with _lock held."""
@@ -616,14 +611,8 @@ class SchedulerClientConfig:
     client_index: int = 0
     client_count: int = 1
     endpoint_instance_score_weight: float = 0.05
-    # kv_cache_affinity tunables (see SchedulerConfig). mode = "unified" | "load_gated".
-    kv_affinity_mode: str = KV_AFFINITY_MODE_UNIFIED
-    kv_affinity_load_weight: float = 1.0
-    kv_affinity_overlap_credit: float = 1.0
-    kv_affinity_prefill_load_scale: float = 1.0
-    # Load-gated affinity: keep only the N least-loaded endpoints, then pick the best prefix
-    # match among them. 0 disables it (uses the unified-score / legacy path instead).
-    kv_affinity_load_gate_topn: int = 0
+    # kv_cache_affinity tunables (see SchedulerConfig.kv_affinity).
+    kv_affinity: KvAffinityConfig | None = None
     tls_config: Any | None = None
     on_instance_refreshed: OnInstanceRefreshedCallback | None = None
 
@@ -647,20 +636,24 @@ class AsyncSchedulerClient:
         self._request_id_prefix = uuid.uuid4().hex
         self._request_seq = 0
         self._endpoint_instance_score_weight = max(0.0, config.endpoint_instance_score_weight)
-        mode = str(config.kv_affinity_mode or KV_AFFINITY_MODE_UNIFIED).lower()
+        affinity = config.kv_affinity or KvAffinityConfig()
+        mode = str(affinity.mode or KV_AFFINITY_MODE_UNIFIED).lower()
         if mode not in KV_AFFINITY_MODES:
             logger.warning(
-                "Invalid kv_affinity_mode %r; expected one of %s. Falling back to %r.",
-                config.kv_affinity_mode,
+                "Invalid kv_affinity.mode %r; expected one of %s. Falling back to %r.",
+                affinity.mode,
                 KV_AFFINITY_MODES,
                 KV_AFFINITY_MODE_UNIFIED,
             )
             mode = KV_AFFINITY_MODE_UNIFIED
         self._kv_affinity_mode = mode
-        self._kv_affinity_load_weight = max(0.0, config.kv_affinity_load_weight)
-        self._kv_affinity_overlap_credit = max(0.0, config.kv_affinity_overlap_credit)
-        self._kv_affinity_prefill_load_scale = max(0.0, config.kv_affinity_prefill_load_scale)
-        self._kv_affinity_load_gate_topn = max(0, int(config.kv_affinity_load_gate_topn))
+        self._kv_affinity_load_weight = max(0.0, float(affinity.load_weight))
+        self._kv_affinity_overlap_credit = max(0.0, float(affinity.overlap_credit))
+        self._kv_affinity_prefill_load_scale = max(0.0, float(affinity.prefill_load_scale))
+        self._kv_affinity_load_gate_topn = max(0, int(affinity.load_gate_topn))
+        self._kv_affinity_w_npu = max(0.0, float(affinity.w_npu))
+        self._kv_affinity_w_cpu = max(0.0, float(affinity.w_cpu))
+        self._kv_affinity_w_disk = max(0.0, float(affinity.w_disk))
 
         self._serializer = ZMQMessageSerializer()
         self._transport = _SchedulerTransport(config.scheduler_address, config.timeout, self._serializer)
@@ -744,10 +737,13 @@ class AsyncSchedulerClient:
         req_info: RequestInfo,
         role: PDRole | None = None,
         top_k: int = 1,
+        required_engine_type: str | None = None,
     ) -> tuple[list[tuple[Instance, Endpoint, float]], str]:
         """Select endpoint candidates from cache or fresh instances."""
         cache_role = role if role is not None else PDRole.ROLE_U
-        cached_instances = self._cache.get_instances(cache_role)
+        cached_instances = self._filter_instances_by_engine_type(
+            self._cache.get_instances(cache_role), required_engine_type
+        )
         if cached_instances:
             # Cache stores instances sorted by id (see replace_all call sites); use as-is for RR
             candidates, candidate_policy = self._select_endpoint_candidates_from_list_with_policy(
@@ -766,7 +762,9 @@ class AsyncSchedulerClient:
             return [], self._scheduler_type or CANDIDATE_POLICY_ROUND_ROBIN
 
         # get_available_instances already wrote sorted list to cache; build sorted list once for this path
-        instance_list = sorted(instances.values(), key=lambda i: i.id)
+        instance_list = self._filter_instances_by_engine_type(
+            sorted(instances.values(), key=lambda i: i.id), required_engine_type
+        )
         candidates, candidate_policy = self._select_endpoint_candidates_from_list_with_policy(
             instance_list, cache_role, req_info, top_k=top_k
         )
@@ -778,6 +776,17 @@ class AsyncSchedulerClient:
                 self._scheduler_type,
             )
         return candidates, candidate_policy
+
+    @staticmethod
+    def _filter_instances_by_engine_type(instances: list[Instance], required_engine_type: str | None) -> list[Instance]:
+        normalized = str(required_engine_type or "").strip().lower()
+        if not normalized:
+            return instances
+        return [
+            instance
+            for instance in instances
+            if str(getattr(instance, "engine_type", "")).strip().lower() == normalized
+        ]
 
     async def _refresh_cache_from_workload_reader(self, role: PDRole | None = None) -> None:
         """Patch live workload into the local cache and pull a fresh instance list on
@@ -828,6 +837,7 @@ class AsyncSchedulerClient:
         req_info: RequestInfo,
         *,
         target_instance_id: int | None = None,
+        required_engine_type: str | None = None,
     ) -> tuple[Instance, Endpoint, Workload] | None:
         """Select instance locally + ALLOCATE_ONLY RPC. Allocation workload is decided here (RR=zero, LB=demand)."""
         role_str = role.value if role is not None else (getattr(PDRole.ROLE_U, "value", "union"))
@@ -838,8 +848,16 @@ class AsyncSchedulerClient:
         # affinity-discounted prefill cost so the scheduler re-ranks globally by fresh load.
         global_affinity = False
 
+        normalized_engine_type = str(required_engine_type or "").strip().lower()
+
         if target_instance_id is not None:
             instances = await self.get_available_instances(role)
+            if normalized_engine_type:
+                instances = {
+                    instance_id: candidate
+                    for instance_id, candidate in instances.items()
+                    if str(getattr(candidate, "engine_type", "")).strip().lower() == normalized_engine_type
+                }
             instance = resolve_pinned_instance(instances, target_instance_id)
             if instance is None:
                 logger.warning(
@@ -881,7 +899,12 @@ class AsyncSchedulerClient:
             (
                 candidates,
                 candidate_policy,
-            ) = await self._select_endpoint_candidates_with_policy(req_info, role, top_k=request_top_k)
+            ) = await self._select_endpoint_candidates_with_policy(
+                req_info,
+                role,
+                top_k=request_top_k,
+                required_engine_type=normalized_engine_type or None,
+            )
             if not candidates:
                 return None
             instance, endpoint, _ = candidates[0]
@@ -897,22 +920,44 @@ class AsyncSchedulerClient:
                 and any(rec[2] is not None for rec in affinity_debug.values())
             )
             if global_affinity:
+                allowed_instance_ids = {
+                    candidate.id
+                    for candidate in self._filter_instances_by_engine_type(
+                        self._cache.get_instances(role),
+                        normalized_engine_type or None,
+                    )
+                }
                 candidate_endpoints = [
                     {
                         "instance_id": ins_id,
                         "endpoint_id": ep_id,
+                        "matched_tokens": rec[0],
                         "prefill_cost": rec[2],
                     }
                     for (ins_id, ep_id), rec in affinity_debug.items()
-                    if rec[2] is not None
+                    if rec[2] is not None and ins_id in allowed_instance_ids
                 ]
+            elif candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY and isinstance(affinity_debug, dict):
+                # load_gated (and other affinity modes without prefill_cost): still forward
+                # matched_tokens so the scheduler can commit ISL-matched for the final endpoint.
+                candidate_endpoints = []
+                for cand_instance, cand_endpoint, _score in candidates:
+                    item = {
+                        "instance_id": cand_instance.id,
+                        "endpoint_id": cand_endpoint.id,
+                    }
+                    rec = affinity_debug.get((cand_instance.id, cand_endpoint.id))
+                    if rec is not None:
+                        item["matched_tokens"] = rec[0]
+                    candidate_endpoints.append(item)
             else:
                 candidate_endpoints = [
                     {"instance_id": cand_instance.id, "endpoint_id": cand_endpoint.id}
                     for cand_instance, cand_endpoint, _score in candidates
                 ]
 
-        # Allocation workload: RR does not use load, so use zero; LB uses demand for accounting.
+        # Fallback demand for non-affinity policies. Affinity commit is recomputed on the scheduler
+        # from isl + selected matched_tokens; this value is only used when isl/matched are absent.
         workload = (
             Workload()
             if (self._scheduler_type or "round_robin") == "round_robin"
@@ -924,6 +969,8 @@ class AsyncSchedulerClient:
         role_workload_sequence = (
             self._workload_reader.last_sequence_for_role(role) if self._workload_reader is not None else None
         )
+        token_ids = getattr(req_info, "token_ids", None)
+        isl = float(len(token_ids)) if isinstance(token_ids, list) and token_ids else 0.0
         req_data = {
             "instance_id": instance.id,
             "endpoint_id": endpoint.id,
@@ -933,12 +980,13 @@ class AsyncSchedulerClient:
             "workload_sequence": workload_sequence,
             "role_workload_sequence": role_workload_sequence,
             "instance_version": self._last_instance_version,
-            # Workload demand as two raw floats: avoids a pydantic dump here and a model_validate on
-            # the scheduler. RR sends 0.0/0.0 (Workload() has no demand) rather than a dumped model.
+            # Non-affinity demand as a raw float (RR sends 0.0). Affinity overrides via isl/matched.
             "workload_active_tokens": workload.active_tokens,
-            "workload_active_kv_cache": workload.active_kv_cache,
             "candidate_policy": candidate_policy,
+            "required_engine_type": normalized_engine_type or None,
         }
+        if isl > 0:
+            req_data["isl"] = isl
         if global_affinity:
             # Scalars the scheduler needs to recompute the unified score against its fresh load:
             # combined = prefill_load_scale * prefill_cost + load_weight * fresh_load.
@@ -990,9 +1038,17 @@ class AsyncSchedulerClient:
                     instance.id,
                     endpoint.id,
                 )
+                committed_data = data.get("committed_workload")
+                if isinstance(committed_data, dict):
+                    try:
+                        committed_workload = Workload.model_validate(committed_data)
+                    except Exception:
+                        committed_workload = workload
+                else:
+                    committed_workload = workload
                 logger.info(
                     "scheduled role=%s req_id=%s instance=%s endpoint=%s policy=%s matched=%s "
-                    "load=%s score=%s fast_path=%s repicked=%s proposed=%s-%s",
+                    "load=%s committed=%s score=%s fast_path=%s repicked=%s proposed=%s-%s",
                     role_str,
                     req_info.req_id,
                     out_instance.id,
@@ -1000,13 +1056,14 @@ class AsyncSchedulerClient:
                     candidate_policy,
                     matched,
                     sel_load,
+                    committed_workload.active_tokens,
                     data.get("selected_score"),
                     data.get("fast_path"),
                     repicked,
                     instance.id,
                     endpoint.id,
                 )
-                return (out_instance, out_endpoint, workload)
+                return (out_instance, out_endpoint, committed_workload)
         return None
 
     async def confirm_sample(
@@ -1043,6 +1100,9 @@ class AsyncSchedulerClient:
         key: tuple[int | None, int],
         has_issue: bool,
         threshold: int,
+        *,
+        clear_threshold: int,
+        check_valid: bool,
     ) -> PrecisionStreakResult | None:
         if not self._transport.connected:
             logger.warning("record_precision_result: scheduler transport not connected")
@@ -1056,6 +1116,8 @@ class AsyncSchedulerClient:
                 "d_instance_id": key[1],
                 "has_issue": has_issue,
                 "threshold": threshold,
+                "clear_threshold": clear_threshold,
+                "check_valid": check_valid,
             },
         )
         response = await self._transport.send_request(request)
@@ -1064,8 +1126,10 @@ class AsyncSchedulerClient:
             return PrecisionStreakResult(
                 skip=bool(data.get("skip", False)),
                 threshold_hit=bool(data.get("threshold_hit", False)),
+                clear_threshold_hit=bool(data.get("clear_threshold_hit", False)),
                 consecutive=int(data.get("consecutive", 0)),
                 action_token=data.get("action_token"),
+                alarm_moi=data.get("alarm_moi"),
             )
         if response:
             logger.warning(
@@ -1081,6 +1145,11 @@ class AsyncSchedulerClient:
         self,
         key: tuple[int | None, int],
         action_token: str,
+        *,
+        action_type: str,
+        success: bool,
+        alarm_moi: str | None = None,
+        auto_recovery_cleared: bool = False,
     ) -> bool:
         if not self._transport.connected:
             logger.warning("finish_precision_action: scheduler transport not connected")
@@ -1093,6 +1162,10 @@ class AsyncSchedulerClient:
                 "p_instance_id": key[0],
                 "d_instance_id": key[1],
                 "action_token": action_token,
+                "action_type": action_type,
+                "success": success,
+                "alarm_moi": alarm_moi,
+                "auto_recovery_cleared": auto_recovery_cleared,
             },
         )
         response = await self._transport.send_request(request)
@@ -1106,6 +1179,42 @@ class AsyncSchedulerClient:
             )
         else:
             logger.warning("finish_precision_action: no response pd_group=%s", key)
+        return False
+
+    async def dismiss_precision_alarm_state(
+        self,
+        *,
+        p_instance_id: int | None,
+        d_instance_id: int,
+    ) -> bool:
+        if not self._transport.connected:
+            logger.warning("dismiss_precision_alarm_state: scheduler transport not connected")
+            return False
+        request_id = self._next_request_id()
+        request = SchedulerRequest(
+            request_type=SchedulerRequestType.DISMISS_PRECISION_ALARM_STATE,
+            request_id=request_id,
+            data={
+                "p_instance_id": p_instance_id,
+                "d_instance_id": d_instance_id,
+            },
+        )
+        response = await self._transport.send_request(request)
+        if response and response.response_type == SchedulerResponseType.SUCCESS:
+            return bool((response.data or {}).get("dismissed", False))
+        if response:
+            logger.warning(
+                "dismiss_precision_alarm_state failed pd_group=(%s,%s) error=%s",
+                p_instance_id,
+                d_instance_id,
+                response.error,
+            )
+        else:
+            logger.warning(
+                "dismiss_precision_alarm_state: no response pd_group=(%s,%s)",
+                p_instance_id,
+                d_instance_id,
+            )
         return False
 
     async def update_workload(self, params: UpdateWorkloadParams) -> bool:
@@ -1263,23 +1372,6 @@ class AsyncSchedulerClient:
             roles = self._roles_from_cache()
         return roles
 
-    async def has_compatible_pd_pair(self) -> bool:
-        """Return whether cached P/D pools contain a compatible pair.
-
-        Assumes the cache was warmed by a preceding get_available_instance_roles in the same
-        routing decision; falls back to a warm-up fetch if both pools look empty.
-        """
-        prefill = self._cache.get_instances(PDRole.ROLE_P)
-        decode = self._cache.get_instances(PDRole.ROLE_D)
-        if not prefill and not decode:
-            try:
-                await self.get_available_instances(None)
-            except Exception as e:
-                logger.debug("has_compatible_pd_pair: warm-up fetch failed: %s", e)
-            prefill = self._cache.get_instances(PDRole.ROLE_P)
-            decode = self._cache.get_instances(PDRole.ROLE_D)
-        return has_compatible_dispatch_pair(prefill, decode)
-
     async def get_unblocked_instances(self, role: PDRole) -> list[int]:
         """Return instance IDs of the given role that are NOT blocked by circuit breaker."""
         cached = self._cache.get_instances(role)
@@ -1290,6 +1382,26 @@ class AsyncSchedulerClient:
                 logger.debug("get_unblocked_instances: warm-up fetch failed: %s", e)
             cached = self._cache.get_instances(role)
         return [inst.id for inst in cached if inst.id not in self._cb_blocked_instances]
+
+    def _instances_from_cache(self, role: PDRole | None = None) -> dict[int, Instance]:
+        if role is not None:
+            return {inst.id: inst for inst in self._cache.get_instances(role)}
+        instances: dict[int, Instance] = {}
+        for cached_role in (PDRole.ROLE_E, PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U):
+            for inst in self._cache.get_instances(cached_role):
+                instances[inst.id] = inst
+        return instances
+
+    async def get_local_instances(self, role: PDRole | None = None) -> dict[int, Instance]:
+        """Return cached instances; RPC warm-up only when the local view is empty."""
+        instances = self._instances_from_cache(role)
+        if instances:
+            return instances
+        try:
+            await self.get_available_instances(None)
+        except Exception as e:
+            logger.debug("get_local_instances: warm-up fetch failed: %s", e)
+        return self._instances_from_cache(role)
 
     async def has_required_instances(self) -> InstanceReadiness:
         """Return InstanceReadiness from cache; warm-up fetch if needed."""
@@ -1321,7 +1433,7 @@ class AsyncSchedulerClient:
         """Interface compat; returns empty (Mgmt process uses local InstanceManager)."""
         return {}, {}
 
-    async def refresh_instances(self, event_type, instances: list[Instance]) -> None:
+    async def refresh_instances(self, event_type, instances: list[Instance]) -> bool:
         request_id = self._next_request_id()
         request = SchedulerRequest(
             request_type=SchedulerRequestType.REFRESH_INSTANCES,
@@ -1335,9 +1447,13 @@ class AsyncSchedulerClient:
         response = await self._transport.send_request(request)
 
         if response and response.response_type == SchedulerResponseType.SUCCESS:
-            logger.info(f"Successfully refreshed instances: {(response.data or {}).get('message', '')}")
-        elif response:
-            logger.error(f"Failed to refresh instances: {response.error}")
+            logger.info("Successfully refreshed instances: %s", (response.data or {}).get("message", ""))
+            return True
+        if response:
+            logger.error("Failed to refresh instances: %s", response.error)
+        else:
+            logger.error("Failed to refresh instances: Scheduler did not respond")
+        return False
 
     async def _on_instance_change_notify(self, version: int | None, delta: dict | None = None) -> None:
         """Called when SUB receives instance-change from Scheduler; dedup by version, then apply the
@@ -1436,7 +1552,10 @@ class AsyncSchedulerClient:
                 instance_id,
             )
         elif event == "success":
-            logger.info(
+            # Success reports fire on every completed inference — keep them at
+            # DEBUG so healthy traffic doesn't spam the log; failures stay at
+            # WARNING (logged above).
+            logger.debug(
                 "CircuitBreaker: reporting success to SchedulerServer: instance_id=%d",
                 instance_id,
             )
@@ -1497,6 +1616,9 @@ class AsyncSchedulerClient:
                     prefill_load_scale=self._kv_affinity_prefill_load_scale,
                     load_weight=self._kv_affinity_load_weight,
                     load_gate_topn=self._kv_affinity_load_gate_topn,
+                    w_npu=self._kv_affinity_w_npu,
+                    w_cpu=self._kv_affinity_w_cpu,
+                    w_disk=self._kv_affinity_w_disk,
                     top_k=max(1, top_k),
                 )
                 if ranked:

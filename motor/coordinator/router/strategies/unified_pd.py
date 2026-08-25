@@ -11,7 +11,7 @@
 import asyncio
 import time
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, AsyncGenerator
 
 import httpx
@@ -19,17 +19,11 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response
 
 import motor.common.utils.error as cancel_error
-from motor.common.resources.dispatch import (
-    DispatchPlan,
-    DispatchStopReason,
-    dispatch_plans_from_capabilities,
-    MOTOR_DISPATCH_KEY,
-    MOTOR_PREFILL_RESULT_KEY,
-    PrefillResult,
-    PrefillResultStatus,
-    PrefillContextBudget,
-)
+from motor.common.utils.error import RequestCancelledError
+from motor.common.utils.env import Env
+from motor.common.utils.net import format_address, is_unspecified_host
 from motor.common.resources.endpoint import WorkloadAction
+from motor.common.resources.dispatch import DispatchPlan
 from motor.common.resources.instance import PDRole
 from motor.config.coordinator import CoordinatorConfig
 from motor.coordinator.domain import (
@@ -38,15 +32,13 @@ from motor.coordinator.domain import (
     UpdateWorkloadParams,
 )
 from motor.coordinator.domain.request_manager import RequestManager
-from motor.coordinator.models.constants import OpenAIField
 from motor.coordinator.models.request import RequestInfo, ReqState
 from motor.coordinator.router.dispatch_session import (
     AttemptContext,
     AttemptState,
+    AttemptStopReason,
     PDDispatchSession,
 )
-from motor.coordinator.router.dispatch_capability import select_dispatch_plan_for_pair
-from motor.coordinator.router.stop_client import DispatchStopClient
 from motor.coordinator.router.strategies.base import BaseRouter, check_cancel_error
 from motor.coordinator.router.strategies.pd_hybrid import PDHybridRouter
 from motor.coordinator.router.rescheduler.rescheduler import (
@@ -55,7 +47,27 @@ from motor.coordinator.router.rescheduler.rescheduler import (
 )
 from motor.coordinator.router.workload import WorkloadActionHandler
 from motor.coordinator.router.precision_sample.request import inject_logprobs
-from motor.coordinator.router.precision_sample import response as sampling_resp
+from motor.coordinator.router.adapters.completion_to_chat import (
+    adapt_completion_nonstream_to_chat,
+    is_completion_like_body,
+)
+from motor.coordinator.router.adapters.pd_protocol import (
+    ADAPTERS,
+    CoordinationMode,
+    EngineEndpointMetadata,
+    EngineProtocolError,
+    EngineRequest,
+    LegContext,
+    PDProtocolAdapter,
+    PrefillMetadata,
+    VllmProtocolAdapter,
+)
+from motor.coordinator.router.adapters.stream import (
+    parse_stream_chunk_json,
+    encode_stream_chunk_bytes,
+    strip_nonstream_response_body_for_client,
+    strip_stream_chunk_bytes_for_client,
+)
 from motor.coordinator.router.stream_response import (
     CommitAwareStreamingResponse,
     StreamCommitController,
@@ -65,11 +77,10 @@ from motor.coordinator.router.upstream_error import (
     is_cb_reportable_failure,
     is_retryable_upstream_error,
 )
-from motor.coordinator.router.adapters.stream import (
-    parse_stream_chunk_json,
-    encode_stream_chunk_bytes,
-    update_token_id_cache,
-)
+
+_SGLANG_PROTOCOL_ADAPTER = ADAPTERS["sglang"]
+_TRIGGER_CAPABILITY = DispatchPlan.CONCURRENT_ENGINE_SYNC.value
+_HANDOFF_CAPABILITY = DispatchPlan.PREFILL_HANDOFF_DECODE.value
 
 
 @dataclass(frozen=True)
@@ -111,13 +122,11 @@ class _ReleaseTaskRecord:
 
 
 class UnifiedPDRouter(BaseRouter):
-    """Unified P/D pair router behind feature flag.
+    """Native-engine P/D router.
 
-    Coordinator owns lifecycle orchestration; EngineServer dispatch adapters own
-    engine-specific request and response normalization.
+    Coordinator owns lifecycle orchestration and uses stateless protocol adapters
+    for native-engine request mapping.
     """
-
-    _DISPATCH_MODE = "pd_pair"
 
     # Background workload-release RPC retry policy.
     _RELEASE_RPC_ATTEMPTS = 3
@@ -149,6 +158,7 @@ class UnifiedPDRouter(BaseRouter):
         self._stream_body_sent = False
         self._active_retry_plan: RetryRequestPlan | None = None
         self._hybrid_stream_fallback_attempted = False  # A request is only allowed to fallback once.
+        self._pd_uses_trigger: bool | None = None
         # Task -> its bookkeeping record (dedup key, logging context, computed work item).
         self._release_records: dict[asyncio.Task[bool], _ReleaseTaskRecord] = {}
         # Dedup reverse index: release key -> the single in-flight task for that key.
@@ -174,6 +184,30 @@ class UnifiedPDRouter(BaseRouter):
         self._capture_prompt_tokens_details(body)
         self.req_info.update_state(ReqState.PREFILL_END)
 
+    def _record_bootstrap_prefill_response(
+        self,
+        attempt: AttemptContext,
+        response: httpx.Response,
+    ) -> None:
+        if not self._is_native_sglang_attempt(attempt):
+            self._record_prefill_complete(response.json())
+            return
+
+        try:
+            body = response.json()
+        except ValueError:
+            # SGLang's native gateway forwards the client's stream flag to both
+            # legs. A streaming P response is internal: consume its SSE frames,
+            # retain usage metadata when present, and never forward P chunks.
+            for line in response.content.splitlines():
+                frame_body = parse_stream_chunk_json(line, self.logger)
+                if frame_body is not None:
+                    self._capture_prompt_tokens_details(frame_body)
+            self.req_info.update_state(ReqState.PREFILL_END)
+            return
+
+        self._record_prefill_complete(body)
+
     def _merge_prompt_tokens_details(self, body: dict[str, Any]) -> bool:
         details = self.req_info.prompt_tokens_details
         usage = body.get("usage")
@@ -196,11 +230,70 @@ class UnifiedPDRouter(BaseRouter):
             return chunk
         return encode_stream_chunk_bytes(chunk, chunk_json)
 
+    @staticmethod
+    def _is_native_sglang_attempt(attempt: AttemptContext | None) -> bool:
+        return UnifiedPDRouter._adapter_for_attempt(attempt) is _SGLANG_PROTOCOL_ADAPTER
+
+    @staticmethod
+    def _adapter_for_attempt(attempt: AttemptContext | None) -> PDProtocolAdapter | None:
+        if attempt is None:
+            return None
+        resource = attempt.prefill_resource or attempt.decode_resource
+        if resource is None:
+            return None
+        engine_type = getattr(resource.instance, "engine_type", None)
+        if not isinstance(engine_type, str):
+            return None
+        return ADAPTERS.get(engine_type.strip().lower())
+
+    @staticmethod
+    def _require_adapter_for_attempt(attempt: AttemptContext) -> PDProtocolAdapter:
+        adapter = UnifiedPDRouter._adapter_for_attempt(attempt)
+        if adapter is not None:
+            return adapter
+        resource = attempt.prefill_resource or attempt.decode_resource
+        engine_type = getattr(resource.instance, "engine_type", None) if resource is not None else None
+        raise RuntimeError(f"Unsupported native engine type for P/D coordination: {engine_type!r}")
+
+    @staticmethod
+    def _strip_native_internal_fields_from_body(body: dict[str, Any], attempt: AttemptContext) -> None:
+        adapter = UnifiedPDRouter._adapter_for_attempt(attempt)
+        if adapter is None:
+            return
+        for field in adapter.internal_response_fields:
+            body.pop(field, None)
+
+    def _strip_native_internal_fields_from_stream_chunk(
+        self,
+        chunk: bytes,
+        attempt: AttemptContext,
+    ) -> bytes:
+        adapter = self._adapter_for_attempt(attempt)
+        if adapter is None:
+            return chunk
+        fields = adapter.internal_response_fields
+        if not any(f'"{field}"'.encode() in chunk for field in fields):
+            return chunk
+        chunk_json = parse_stream_chunk_json(chunk, self.logger)
+        if chunk_json is None:
+            self.logger.warning("Dropping invalid native stream chunk containing internal protocol fields")
+            return b""
+        mutated = False
+        for field in fields:
+            if field in chunk_json:
+                chunk_json.pop(field)
+                mutated = True
+        return encode_stream_chunk_bytes(chunk, chunk_json) if mutated else chunk
+
     async def handle_request(self) -> Response:
         await self.do_encode()
         self.is_meta = False
+        uses_trigger = await self._pd_cluster_uses_trigger()
+        if uses_trigger:
+            self._ensure_trigger_metaserver()
         if self.req_info.req_data.get("stream", False):
-            self._stream_commit_controller = StreamCommitController.requiring({"prefill", "decode"})
+            commit_parts = {"decode"} if uses_trigger else {"prefill", "decode"}
+            self._stream_commit_controller = StreamCommitController.requiring(commit_parts)
             return CommitAwareStreamingResponse(
                 self._generate_stream_response(),
                 self._stream_commit_controller,
@@ -232,6 +325,8 @@ class UnifiedPDRouter(BaseRouter):
         Shared by the non-stream / stream-restart / stream-resume fallback gates so the
         ``get_unblocked_instances`` availability probe stays in one place.
         """
+        if not self.config.scheduler_config.enable_pd_separation_fallback_to_hybrid:
+            return False
         get_unblocked = getattr(self._scheduler, "get_unblocked_instances", None)
         if get_unblocked is None:
             return False
@@ -241,12 +336,12 @@ class UnifiedPDRouter(BaseRouter):
         unblocked_p = await get_unblocked(PDRole.ROLE_P)
         return bool(unblocked_u or unblocked_p)
 
-    async def _should_trigger_hybrid_fallback_nonstream(self) -> bool:
+    async def _should_use_hybrid_fallback_nonstream(self) -> bool:
         if self.req_info.req_data.get("stream", False):
             return False
         return await self._hybrid_fallback_feasible()
 
-    async def _should_trigger_hybrid_fallback_stream_restart(self) -> bool:
+    async def _should_use_hybrid_fallback_stream_restart(self) -> bool:
         if not self.req_info.req_data.get("stream", False):
             return False
         if self._hybrid_stream_fallback_attempted:
@@ -257,7 +352,7 @@ class UnifiedPDRouter(BaseRouter):
             return False
         return await self._hybrid_fallback_feasible()
 
-    async def _should_trigger_hybrid_fallback_stream_resume(self) -> bool:
+    async def _should_use_hybrid_fallback_stream_resume(self) -> bool:
         """Post-commit continuation gate: visible output already sent, decode pool gone.
 
         Requires a replayable token cache (prompt + generated ids) so a single hybrid
@@ -364,15 +459,12 @@ class UnifiedPDRouter(BaseRouter):
         trace_obj = self.req_info.trace_obj
         with self._trace_span("UnifiedPD_Stream", True):
             max_retry = max(self.config.exception_config.transport_retry_limit, 1)
-            session = PDDispatchSession(
-                self.req_info.req_id,
-                prefill_context_budget=self._prefill_context_budget(),
-            )
+            session = PDDispatchSession(self.req_info.req_id)
 
             async with self._manage_request_context():
                 for attempt_index in range(max_retry):
                     attempt: AttemptContext | None = None
-                    cleanup_reason = DispatchStopReason.OTHER
+                    cleanup_reason = AttemptStopReason.OTHER
                     try:
                         self._active_retry_plan = None
                         if attempt_index > 0:
@@ -384,15 +476,17 @@ class UnifiedPDRouter(BaseRouter):
                         if not self._stream_commit_controller.commit_sealed:
                             self._stream_commit_controller.begin_attempt(attempt.attempt_seq)
                         attempt.register_canceller()
-                        dispatch_plan = self._select_dispatch_plan(attempt)
+                        coordination_mode = self._select_coordination_mode(attempt)
                         if attempt_index > 0:
                             self.logger.warning(
-                                f"Rescheduling[{attempt_index}/{max_retry}]: "
-                                f"P=[{self._resource_label(attempt.prefill_resource)}] "
-                                f"D=[{self._resource_label(attempt.decode_resource)}]"
+                                "Rescheduling %d/%d: P=[%s], D=[%s]",
+                                attempt_index,
+                                max_retry,
+                                self._resource_label(attempt.prefill_resource),
+                                self._resource_label(attempt.decode_resource),
                             )
                         attempt.transition(AttemptState.DISPATCHING)
-                        async with aclosing(self._run_stream_attempt(attempt, dispatch_plan)) as attempt_stream:
+                        async with aclosing(self._run_stream_attempt(attempt, coordination_mode)) as attempt_stream:
                             async for chunk in attempt_stream:
                                 attempt.transition(AttemptState.FIRST_VISIBLE)
                                 yield chunk
@@ -409,7 +503,7 @@ class UnifiedPDRouter(BaseRouter):
                         self.logger.info(trace_obj.set_end_and_ttft_tpot())
                         return
                     except GeneratorExit:
-                        cleanup_reason = DispatchStopReason.CLIENT_DISCONNECT
+                        cleanup_reason = AttemptStopReason.CLIENT_DISCONNECT
                         raise
                     except (asyncio.CancelledError, Exception) as e:
                         error, retry = await self._process_response_error(
@@ -418,14 +512,14 @@ class UnifiedPDRouter(BaseRouter):
                             e,
                             allow_retry=self._stream_retry_allowed(),
                         )
-                        if await self._should_trigger_hybrid_fallback_stream_restart():
+                        if await self._should_use_hybrid_fallback_stream_restart():
                             async with aclosing(
                                 self._run_hybrid_fallback_stream_restart(attempt, attempt_index)
                             ) as fallback_stream:
                                 async for chunk in fallback_stream:
                                     yield chunk
                             return
-                        if await self._should_trigger_hybrid_fallback_stream_resume():
+                        if await self._should_use_hybrid_fallback_stream_resume():
                             async with aclosing(
                                 self._run_hybrid_fallback_stream_resume(attempt, attempt_index)
                             ) as fallback_stream:
@@ -448,10 +542,7 @@ class UnifiedPDRouter(BaseRouter):
         trace_obj = self.req_info.trace_obj
         with self._trace_span("UnifiedPD", False):
             max_retry = max(self.config.exception_config.transport_retry_limit, 1)
-            session = PDDispatchSession(
-                self.req_info.req_id,
-                prefill_context_budget=self._prefill_context_budget(),
-            )
+            session = PDDispatchSession(self.req_info.req_id)
 
             async with self._manage_request_context():
                 for attempt_index in range(max_retry):
@@ -459,23 +550,32 @@ class UnifiedPDRouter(BaseRouter):
                     try:
                         attempt = await self._create_attempt(session)
                         attempt.register_canceller()
-                        dispatch_plan = self._select_dispatch_plan(attempt)
+                        coordination_mode = self._select_coordination_mode(attempt)
                         if attempt_index > 0:
                             self.rescheduler.retry_count = attempt_index
                             self.logger.warning(
-                                f"Rescheduling[{attempt_index}/{max_retry}]: "
-                                f"P=[{self._resource_label(attempt.prefill_resource)}] "
-                                f"D=[{self._resource_label(attempt.decode_resource)}]"
+                                "Rescheduling %d/%d: P=[%s], D=[%s]",
+                                attempt_index,
+                                max_retry,
+                                self._resource_label(attempt.prefill_resource),
+                                self._resource_label(attempt.decode_resource),
                             )
                         attempt.transition(AttemptState.DISPATCHING)
-                        body = await self._run_nonstream_attempt(attempt, dispatch_plan)
+                        body = await self._run_nonstream_attempt(attempt, coordination_mode)
                         attempt.unregister_canceller()
                         attempt.transition(AttemptState.DONE)
                         self._merge_prompt_tokens_details(body)
+                        if "chat" in self.req_info.effective_entry_api() and is_completion_like_body(body):
+                            adapt_completion_nonstream_to_chat(body, req_id=self.req_info.req_id)
+                        self._strip_native_internal_fields_from_body(body, attempt)
+                        strip_nonstream_response_body_for_client(
+                            body,
+                            client_return_token_ids=self.req_info.client_expects_token_ids,
+                        )
                         return JSONResponse(content=body)
                     except (asyncio.CancelledError, Exception) as e:
                         error, retry = await self._process_response_error(attempt, attempt_index, e)
-                        if await self._should_trigger_hybrid_fallback_nonstream():
+                        if await self._should_use_hybrid_fallback_nonstream():
                             return await self._run_hybrid_fallback_nonstream()
                         if not retry:
                             raise error
@@ -502,10 +602,10 @@ class UnifiedPDRouter(BaseRouter):
             reason_str, retry = check_cancel_error(error)
             reason = self._cancel_stop_reason(reason_str)
             retry = retry and allow_retry and (attempt_index < max_retry - 1)
-            error = RuntimeError(f"Unified PD cancelled because of {reason_str}")
+            error = RequestCancelledError(reason_str)
             label = f"Unified PD cancelled {attempt_index}/{max_retry}"
         else:
-            reason = DispatchStopReason.PEER_FAILED
+            reason = AttemptStopReason.PEER_FAILED
             reason_str = str(error)
             retry = allow_retry and attempt_index < max_retry - 1
             if isinstance(error, HTTPException):
@@ -535,12 +635,12 @@ class UnifiedPDRouter(BaseRouter):
         return error, retry
 
     @staticmethod
-    def _cancel_stop_reason(reason: str) -> DispatchStopReason:
+    def _cancel_stop_reason(reason: str) -> AttemptStopReason:
         if reason.startswith(cancel_error.NODE_FAULT):
-            return DispatchStopReason.PEER_FAILED
+            return AttemptStopReason.PEER_FAILED
         if reason == cancel_error.CLIENT_DISCONNECT:
-            return DispatchStopReason.CLIENT_DISCONNECT
-        return DispatchStopReason.OTHER
+            return AttemptStopReason.CLIENT_DISCONNECT
+        return AttemptStopReason.OTHER
 
     @staticmethod
     def _resource_label(resource: ScheduledResource | None) -> str:
@@ -550,24 +650,25 @@ class UnifiedPDRouter(BaseRouter):
 
     async def _create_attempt(self, session: PDDispatchSession) -> AttemptContext:
         attempt_seq = session._attempt_seq + 1
-        consumed_output_tokens = (
-            self._active_retry_plan.cached_output_tokens if self._active_retry_plan is not None else 0
-        )
+        if await self._pd_cluster_uses_trigger():
+            self._ensure_trigger_metaserver()
+            d_resource = await self._prepare_attempt_resource(PDRole.ROLE_D, attempt_seq)
+            return session.new_attempt(None, d_resource, self.config)
+
         p_resource = await self._prepare_attempt_resource(PDRole.ROLE_P, attempt_seq)
 
         # Handoff connectors (CPCD-style) do not need a concrete decode endpoint while prefill runs.
         # Allocate D after prefill completes so long prompts do not reserve stale decode workload for
         # the entire prefill window. Concurrent connectors still allocate both legs up front.
         if self._should_defer_decode_allocation(p_resource):
-            return session.new_attempt(
-                p_resource,
-                None,
-                self.config,
-                consumed_output_tokens=consumed_output_tokens,
-            )
+            return session.new_attempt(p_resource, None, self.config)
 
         try:
-            d_resource = await self._prepare_attempt_resource(PDRole.ROLE_D, attempt_seq)
+            d_resource = await self._prepare_attempt_resource(
+                PDRole.ROLE_D,
+                attempt_seq,
+                required_engine_type=str(p_resource.instance.engine_type),
+            )
         except Exception as e:
             error_message = (
                 f"Unified PD D allocation failed after P allocated "
@@ -576,14 +677,8 @@ class UnifiedPDRouter(BaseRouter):
             self.req_info.trace_obj.set_trace_error_message(error_message)
             self.logger.warning(error_message)
             await self._release_attempt_resource(p_resource, attempt_seq, WorkloadAction.RELEASE_TOKENS)
-            await self._release_attempt_resource(p_resource, attempt_seq, WorkloadAction.RELEASE_KV)
             raise
-        return session.new_attempt(
-            p_resource,
-            d_resource,
-            self.config,
-            consumed_output_tokens=consumed_output_tokens,
-        )
+        return session.new_attempt(p_resource, d_resource, self.config)
 
     @staticmethod
     def _should_defer_decode_allocation(
@@ -591,22 +686,107 @@ class UnifiedPDRouter(BaseRouter):
     ) -> bool:
         if prefill_resource is None:
             return False
-        plans = dispatch_plans_from_capabilities(getattr(prefill_resource.instance, "dispatch_capabilities", None))
-        return DispatchPlan.PREFILL_HANDOFF_DECODE in plans and DispatchPlan.CONCURRENT_ENGINE_SYNC not in plans
+        engine_type = getattr(prefill_resource.instance, "engine_type", None)
+        if not isinstance(engine_type, str):
+            return False
+        adapter = ADAPTERS.get(engine_type.strip().lower())
+        return adapter is not None and adapter.coordination_mode == CoordinationMode.HANDOFF
+
+    async def _pd_cluster_uses_trigger(self) -> bool:
+        if self._pd_uses_trigger is not None:
+            return self._pd_uses_trigger
+        self._pd_uses_trigger = await self._detect_vllm_trigger_cluster()
+        return self._pd_uses_trigger
+
+    async def _detect_vllm_trigger_cluster(self) -> bool:
+        p_plans = await self._vllm_dispatch_plans(PDRole.ROLE_P)
+        d_plans = await self._vllm_dispatch_plans(PDRole.ROLE_D)
+        combined = p_plans | d_plans
+        if not combined:
+            return False
+        if _TRIGGER_CAPABILITY in combined and _HANDOFF_CAPABILITY in combined:
+            raise HTTPException(
+                status_code=503,
+                detail="Mixed vLLM handoff and layerwise/trigger P/D instances are not supported",
+            )
+        return combined == {_TRIGGER_CAPABILITY}
+
+    async def _vllm_dispatch_plans(self, role: PDRole) -> set[str]:
+        get_instances = getattr(self._scheduler, "get_local_instances", None)
+        if get_instances is None:
+            get_instances = getattr(self._scheduler, "get_available_instances", None)
+        if get_instances is None:
+            return set()
+        get_unblocked = getattr(self._scheduler, "get_unblocked_instances", None)
+        unblocked_ids = set(await get_unblocked(role)) if get_unblocked is not None else None
+        instances = await get_instances(role)
+        plans: set[str] = set()
+        for inst in instances.values():
+            if unblocked_ids is not None and inst.id not in unblocked_ids:
+                continue
+            if str(getattr(inst, "engine_type", "") or "").strip().lower() != "vllm":
+                continue
+            caps = list(getattr(inst, "dispatch_capabilities", None) or [])
+            if _TRIGGER_CAPABILITY in caps:
+                plans.add(_TRIGGER_CAPABILITY)
+            else:
+                plans.add(_HANDOFF_CAPABILITY)
+        return plans
+
+    def _ensure_trigger_metaserver(self) -> None:
+        port = getattr(self.config, "worker_metaserver_port", None)
+        if not isinstance(port, int) or isinstance(port, bool) or port <= 0:
+            raise HTTPException(
+                status_code=503,
+                detail=("layerwise/trigger PD requires inference_workers_config.worker_metaserver_base_port > 0"),
+            )
+
+    def _trigger_metaserver_url(self, attempt: AttemptContext) -> str:
+        host = Env.pod_ip or self.config.api_config.coordinator_api_host
+        if is_unspecified_host(host):
+            self.logger.error(
+                "Trigger metaserver callback host is unreachable: advertised_host=%s. "
+                "Wildcard listen addresses (0.0.0.0/::) cannot be used as Decode callback targets; "
+                "set POD_IP or a concrete coordinator_api_host",
+                host,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Trigger metaserver requires POD_IP or a concrete coordinator_api_host",
+            )
+        port = self.config.worker_metaserver_port
+        return f"http://{format_address(host, port)}/v1/metaserver?attempt={attempt.attempt_seq}"
+
+    def _bind_trigger_attempt(self, attempt: AttemptContext) -> None:
+        self.req_info._trigger_attempt = attempt
+
+    def _trigger_decode_request_for_attempt(self, attempt: AttemptContext) -> tuple[dict[str, Any], str]:
+        adapter = self._require_adapter_for_attempt(attempt)
+        if not isinstance(adapter, VllmProtocolAdapter):
+            raise RuntimeError(f"Trigger decode requires vLLM adapter, got {adapter.engine_type}")
+        req, api = self._base_request_for_attempt(PDRole.ROLE_D)
+        context = replace(
+            self._native_leg_context(attempt, PDRole.ROLE_D, api),
+            engine_request_id=self.req_info.req_id,
+        )
+        engine_request = adapter.build_trigger_decode_request(req, context, self._trigger_metaserver_url(attempt))
+        return engine_request.body, engine_request.api
 
     async def _run_stream_attempt(
-        self, attempt: AttemptContext, dispatch_plan: DispatchPlan
+        self, attempt: AttemptContext, coordination_mode: CoordinationMode
     ) -> AsyncGenerator[str, None]:
-        if dispatch_plan == DispatchPlan.PREFILL_HANDOFF_DECODE:
+        if coordination_mode == CoordinationMode.HANDOFF:
             run_func = self._run_handoff_stream_attempt
+        elif coordination_mode == CoordinationMode.TRIGGER:
+            run_func = self._run_trigger_stream_attempt
         else:
-            run_func = self._run_concurrent_stream_attempt
+            run_func = self._run_bootstrap_stream_attempt
         async with aclosing(run_func(attempt)) as attempt_stream:
             async for chunk in attempt_stream:
                 yield chunk
         return
 
-    async def _run_concurrent_stream_attempt(self, attempt: AttemptContext) -> AsyncGenerator[str, None]:
+    async def _run_bootstrap_stream_attempt(self, attempt: AttemptContext) -> AsyncGenerator[str, None]:
         attempt.transition(AttemptState.ACTIVE)
         p_req, p_api = self._request_for_attempt(attempt, PDRole.ROLE_P)
         d_req, d_api = self._request_for_attempt(attempt, PDRole.ROLE_D)
@@ -620,15 +800,19 @@ class UnifiedPDRouter(BaseRouter):
 
             async def prefill_task():
                 try:
+                    attempt.mark_dispatched(PDRole.ROLE_P.value)
                     response = await self.forward_request(
                         p_api, p_req, p_client, self.config.exception_config.first_token_timeout
                     )
-                    self._record_prefill_complete(response.json())
+                    attempt.mark_completed(PDRole.ROLE_P.value)
+                    self._record_bootstrap_prefill_response(attempt, response)
                     self._stream_commit_controller.mark_ready("prefill", attempt.attempt_seq)
                     await self._scheduler.report_cb_event(p_instance_id, "success")
                 except asyncio.CancelledError:  # pylint: disable=try-except-raise
                     raise
                 except Exception as e:
+                    if isinstance(e, UpstreamHTTPError):
+                        attempt.mark_completed(PDRole.ROLE_P.value)
                     if is_cb_reportable_failure(e):
                         await self._scheduler.report_cb_event(p_instance_id, "failure")
                     raise
@@ -698,6 +882,7 @@ class UnifiedPDRouter(BaseRouter):
 
         async def decode_task() -> None:
             try:
+                attempt.mark_dispatched(PDRole.ROLE_D.value)
                 async for chunk in self.forward_stream_request(
                     d_api,
                     d_req,
@@ -707,6 +892,7 @@ class UnifiedPDRouter(BaseRouter):
                 ):
                     if chunk:
                         await queue.put(chunk)
+                attempt.mark_completed(PDRole.ROLE_D.value)
                 if not terminal.done():
                     terminal.set_result(("done", None))
                 await self._scheduler.report_cb_event(d_instance_id, "success")
@@ -714,6 +900,8 @@ class UnifiedPDRouter(BaseRouter):
                 if not terminal.done():
                     terminal.set_result(("cancel", e))
             except Exception as e:
+                if isinstance(e, UpstreamHTTPError):
+                    attempt.mark_completed(PDRole.ROLE_D.value)
                 if is_cb_reportable_failure(e):
                     await self._scheduler.report_cb_event(d_instance_id, "failure")
                 if not terminal.done():
@@ -733,7 +921,6 @@ class UnifiedPDRouter(BaseRouter):
         release_prefill_on_stream: bool = False,
     ) -> AsyncGenerator[str, None]:
         queue_task: asyncio.Task | None = None
-        prefill_kv_release_submitted = False
         try:
             while True:
                 # Atomic non-blocking drain: get_nowait() either returns a queued chunk or raises,
@@ -758,6 +945,8 @@ class UnifiedPDRouter(BaseRouter):
                     done, _ = await asyncio.wait(waitables, return_when=asyncio.FIRST_COMPLETED)
 
                     if prefill_task is not None and prefill_task in done:
+                        # Prefill HTTP may only mean "prepared" in trigger mode; do not release
+                        # P load here. Wait for the first decode chunk (below).
                         try:
                             await prefill_task
                         except BaseException as error:
@@ -765,8 +954,6 @@ class UnifiedPDRouter(BaseRouter):
                             await asyncio.gather(queue_task, return_exceptions=True)
                             await attempt.cancel(repr(error))
                             raise
-                        if release_prefill_on_stream:
-                            self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
                         prefill_task = None
 
                     if queue_task in done:
@@ -787,9 +974,12 @@ class UnifiedPDRouter(BaseRouter):
                         except BaseException as error:
                             await attempt.cancel(repr(error))
                             raise
-                        if release_prefill_on_stream:
-                            self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
                         prefill_task = None
+                    # Concurrent/trigger: release P only after decode proves progress (first chunk).
+                    # Earlier P HTTP completion can be a prepared ACK before real prefill/metaserver work.
+                    if release_prefill_on_stream:
+                        self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
+                        release_prefill_on_stream = False
                     if sampling_state is not None:
                         value = self._collect_logprobs_from_stream_chunk(value, sampling_state)
                     if self.config.exception_config.reschedule_enabled:
@@ -802,9 +992,11 @@ class UnifiedPDRouter(BaseRouter):
                         )
                     else:
                         value = self._merge_prompt_tokens_details_into_stream_chunk(value)
-                    if release_prefill_on_stream and not prefill_kv_release_submitted:
-                        self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_KV)
-                        prefill_kv_release_submitted = True
+                        value = strip_stream_chunk_bytes_for_client(
+                            value,
+                            client_return_token_ids=self.req_info.client_expects_token_ids,
+                        )
+                    value = self._strip_native_internal_fields_from_stream_chunk(value, attempt)
                     yield value
                 elif key == "done":
                     if prefill_task is not None:
@@ -816,9 +1008,8 @@ class UnifiedPDRouter(BaseRouter):
                         except BaseException as error:
                             await attempt.cancel(repr(error))
                             raise
-                        if release_prefill_on_stream:
-                            self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
                         prefill_task = None
+                    # No decode chunk arrived: do not early-release P here; _release_attempt cleans up.
                     self.req_info.update_state(ReqState.DECODE_END)
                     if sampling_state is not None:
                         await self._maybe_submit_sample(attempt, sampling_state)
@@ -833,13 +1024,142 @@ class UnifiedPDRouter(BaseRouter):
             if not terminal.done():
                 terminal.cancel()
 
-    async def _run_nonstream_attempt(self, attempt: AttemptContext, dispatch_plan: DispatchPlan) -> dict[str, Any]:
-        if dispatch_plan == DispatchPlan.PREFILL_HANDOFF_DECODE:
+    async def _run_nonstream_attempt(
+        self, attempt: AttemptContext, coordination_mode: CoordinationMode
+    ) -> dict[str, Any]:
+        if coordination_mode == CoordinationMode.HANDOFF:
             return await self._run_handoff_nonstream_attempt(attempt)
-        else:
-            return await self._run_concurrent_nonstream_attempt(attempt)
+        if coordination_mode == CoordinationMode.TRIGGER:
+            return await self._run_trigger_nonstream_attempt(attempt)
+        return await self._run_bootstrap_nonstream_attempt(attempt)
 
-    async def _run_concurrent_nonstream_attempt(self, attempt: AttemptContext) -> dict[str, Any]:
+    async def _run_trigger_stream_attempt(self, attempt: AttemptContext) -> AsyncGenerator[str, None]:
+        self._bind_trigger_attempt(attempt)
+        attempt.transition(AttemptState.ACTIVE)
+        d_req, d_api = self._trigger_decode_request_for_attempt(attempt)
+        stream_adapter_state = {}
+        sampling_state = self._init_sampling_state()
+        async with self._client_for(attempt.decode_resource) as d_client:
+            async with aclosing(
+                self._run_stream_decode_phase(
+                    attempt,
+                    d_client,
+                    d_api,
+                    d_req,
+                    stream_adapter_state,
+                    sampling_state=sampling_state,
+                )
+            ) as decode_stream:
+                async for chunk in decode_stream:
+                    yield chunk
+
+    async def _run_trigger_nonstream_attempt(self, attempt: AttemptContext) -> dict[str, Any]:
+        self._bind_trigger_attempt(attempt)
+        attempt.transition(AttemptState.ACTIVE)
+        d_req, d_api = self._trigger_decode_request_for_attempt(attempt)
+        sampling_state = self._init_sampling_state()
+        async with self._client_for(attempt.decode_resource) as d_client:
+            return await self._await_nonstream_decode(
+                attempt,
+                d_api,
+                d_req,
+                d_client,
+                sampling_state=sampling_state,
+            )
+
+    async def handle_metaserver_request(self, kv_transfer_params: dict[str, Any]) -> dict[str, Any]:
+        """Forward Decode's layerwise metaserver callback to a scheduled Prefill instance."""
+        t0_metaserver = time.perf_counter()
+        attempt = self.req_info._trigger_attempt
+        if not isinstance(attempt, AttemptContext):
+            raise HTTPException(status_code=404, detail="Trigger attempt not found")
+        async with attempt.trigger_lock:
+            if self.req_info.is_cancelled:
+                raise HTTPException(status_code=409, detail="Request already cancelled")
+            if attempt.state in (AttemptState.STOPPING, AttemptState.STOPPED, AttemptState.DONE):
+                raise HTTPException(status_code=409, detail="Trigger attempt is no longer active")
+            if attempt.decode_resource is None:
+                raise HTTPException(status_code=409, detail="Trigger decode resource is missing")
+            if attempt.prefill_completed:
+                return {}
+            if attempt.prefill_dispatched:
+                raise HTTPException(status_code=409, detail="Prefill dispatch did not complete")
+
+            adapter = self._require_adapter_for_attempt(attempt)
+            if not isinstance(adapter, VllmProtocolAdapter):
+                raise HTTPException(status_code=500, detail="Trigger metaserver requires vLLM")
+
+            current_task = asyncio.current_task()
+            if current_task is None:
+                raise RuntimeError("Metaserver callback must run in an asyncio task")
+            attempt.register_prefill_task(current_task)
+            p_instance_id = None
+            try:
+                if attempt.prefill_resource is None:
+                    attempt.prefill_resource = await self._prepare_attempt_resource(
+                        PDRole.ROLE_P,
+                        attempt.attempt_seq,
+                        required_engine_type=str(attempt.decode_resource.instance.engine_type),
+                    )
+                if self.req_info.is_cancelled or attempt.state in (
+                    AttemptState.STOPPING,
+                    AttemptState.STOPPED,
+                    AttemptState.DONE,
+                ):
+                    raise HTTPException(status_code=409, detail="Trigger attempt is no longer active")
+
+                req, api = self._base_request_for_attempt(PDRole.ROLE_P)
+                context = replace(
+                    self._native_leg_context(attempt, PDRole.ROLE_P, api),
+                    engine_request_id=self.req_info.req_id,
+                )
+                engine_request = adapter.build_trigger_prefill_request(req, context, kv_transfer_params)
+                p_instance_id = attempt.prefill_resource.instance.id
+                async with self._client_for(attempt.prefill_resource) as p_client:
+                    attempt.register_canceller()
+                    attempt.mark_dispatched(PDRole.ROLE_P.value)
+                    response = await self.forward_request(
+                        engine_request.api,
+                        engine_request.body,
+                        p_client,
+                        self.config.exception_config.first_token_timeout,
+                    )
+                    attempt.mark_completed(PDRole.ROLE_P.value)
+                    body = response.json()
+                    self._record_prefill_complete(body)
+                    await self._scheduler.report_cb_event(p_instance_id, "success")
+                    self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
+                    elapsed_ms = (time.perf_counter() - t0_metaserver) * 1000
+                    self.logger.info(
+                        "Scheduling latency stage=metaserver_request_total elapsed_ms=%.2f role=ROLE_P req_id=%s",
+                        elapsed_ms,
+                        self.req_info.req_id,
+                    )
+                    return body
+            except asyncio.CancelledError:
+                self.logger.info("Metaserver request was cancelled req_id=%s", self.req_info.req_id)
+                if attempt.state not in (AttemptState.STOPPING, AttemptState.STOPPED, AttemptState.DONE):
+                    await self._stop_attempt(attempt, AttemptStopReason.PEER_FAILED)
+                raise
+            except Exception as e:
+                elapsed_ms = (time.perf_counter() - t0_metaserver) * 1000
+                self.logger.warning(
+                    "Scheduling latency stage=metaserver_request_total elapsed_ms=%.2f error=%s req_id=%s",
+                    elapsed_ms,
+                    e,
+                    self.req_info.req_id,
+                )
+                if p_instance_id is not None and is_cb_reportable_failure(e):
+                    await self._scheduler.report_cb_event(p_instance_id, "failure")
+                if isinstance(e, UpstreamHTTPError):
+                    attempt.mark_completed(PDRole.ROLE_P.value)
+                await self._stop_attempt(attempt, AttemptStopReason.PEER_FAILED)
+                raise
+            finally:
+                if attempt.prefill_task is current_task:
+                    attempt.prefill_task = None
+
+    async def _run_bootstrap_nonstream_attempt(self, attempt: AttemptContext) -> dict[str, Any]:
         attempt.transition(AttemptState.ACTIVE)
         p_req, p_api = self._request_for_attempt(attempt, PDRole.ROLE_P)
         d_req, d_api = self._request_for_attempt(attempt, PDRole.ROLE_D)
@@ -852,14 +1172,18 @@ class UnifiedPDRouter(BaseRouter):
 
             async def prefill_task():
                 try:
+                    attempt.mark_dispatched(PDRole.ROLE_P.value)
                     response = await self.forward_request(
                         p_api, p_req, p_client, self.config.exception_config.first_token_timeout
                     )
-                    self._record_prefill_complete(response.json())
+                    attempt.mark_completed(PDRole.ROLE_P.value)
+                    self._record_bootstrap_prefill_response(attempt, response)
                     await self._scheduler.report_cb_event(p_instance_id, "success")
                 except asyncio.CancelledError:  # pylint: disable=try-except-raise
                     raise
                 except Exception as e:
+                    if isinstance(e, UpstreamHTTPError):
+                        attempt.mark_completed(PDRole.ROLE_P.value)
                     if is_cb_reportable_failure(e):
                         await self._scheduler.report_cb_event(p_instance_id, "failure")
                     raise
@@ -888,14 +1212,18 @@ class UnifiedPDRouter(BaseRouter):
 
         async def decode_task() -> tuple[Any, Any]:
             try:
+                attempt.mark_dispatched(PDRole.ROLE_D.value)
                 response = await self.forward_request(
                     d_api, d_req, d_client, self.config.exception_config.infer_timeout
                 )
+                attempt.mark_completed(PDRole.ROLE_D.value)
                 await self._scheduler.report_cb_event(d_instance_id, "success")
                 return response.json(), None
             except asyncio.CancelledError:  # pylint: disable=try-except-raise
                 raise
             except Exception as e:
+                if isinstance(e, UpstreamHTTPError):
+                    attempt.mark_completed(PDRole.ROLE_D.value)
                 if is_cb_reportable_failure(e):
                     await self._scheduler.report_cb_event(d_instance_id, "failure")
                 return None, e
@@ -908,8 +1236,8 @@ class UnifiedPDRouter(BaseRouter):
                     waitables.append(prefill_task)
                 done, _ = await asyncio.wait(waitables, return_when=asyncio.FIRST_COMPLETED)
                 if prefill_task is not None and prefill_task in done:
+                    # Trigger prepared ACK is not real prefill completion; hold P until decode returns.
                     await prefill_task
-                    self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
                     prefill_task = None
                 if d_task in done:
                     break
@@ -922,7 +1250,9 @@ class UnifiedPDRouter(BaseRouter):
                 raise error
             if prefill_task is not None:
                 await prefill_task
-                self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
+                prefill_task = None
+            # Non-stream concurrent: decode HTTP success is the first-progress signal (no chunks).
+            self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
             self.req_info.update_state(ReqState.DECODE_END)
             if sampling_state is not None:
                 response = self._collect_logprobs_from_nonstream_body(response, sampling_state)
@@ -958,7 +1288,6 @@ class UnifiedPDRouter(BaseRouter):
         )
         late_decode = await self._ensure_handoff_decode_resource(attempt)
         d_req, d_api = self._request_for_attempt(attempt, PDRole.ROLE_D, prefill_result=prefill_result)
-        prefill_kv_released = False
         async with self._client_for(attempt.decode_resource) as d_client:
             if late_decode:
                 # Client is now in the pool; the canceller can bind to it.
@@ -974,14 +1303,6 @@ class UnifiedPDRouter(BaseRouter):
                 )
             ) as decode_stream:
                 async for chunk in decode_stream:
-                    if not prefill_kv_released and chunk:
-                        self._submit_release_attempt_resource_background(
-                            attempt.prefill_resource,
-                            attempt.attempt_seq,
-                            WorkloadAction.RELEASE_KV,
-                            attempt,
-                        )
-                        prefill_kv_released = True
                     yield chunk
 
     async def _run_handoff_nonstream_attempt(self, attempt: AttemptContext) -> dict[str, Any]:
@@ -1014,7 +1335,12 @@ class UnifiedPDRouter(BaseRouter):
         if attempt.decode_resource is not None:
             return False
         start = time.perf_counter()
-        d_resource = await self._prepare_attempt_resource(PDRole.ROLE_D, attempt.attempt_seq)
+        adapter = self._require_adapter_for_attempt(attempt)
+        d_resource = await self._prepare_attempt_resource(
+            PDRole.ROLE_D,
+            attempt.attempt_seq,
+            required_engine_type=adapter.engine_type,
+        )
         elapsed_ms = (time.perf_counter() - start) * 1000
         self.logger.info(
             "Scheduling latency stage=late_select_d elapsed_ms=%.2f instance_id=%s endpoint_id=%s req_id=%s",
@@ -1025,12 +1351,10 @@ class UnifiedPDRouter(BaseRouter):
         )
         attempt.decode_resource = d_resource
         try:
-            dispatch_plan = select_dispatch_plan_for_pair(
-                prefill=attempt.prefill_resource,
-                decode=attempt.decode_resource,
-            )
-            if dispatch_plan != DispatchPlan.PREFILL_HANDOFF_DECODE:
-                raise RuntimeError(f"Late decode allocation selected unsupported plan: {dispatch_plan}")
+            adapter = self._require_adapter_for_attempt(attempt)
+            decode_engine_type = getattr(attempt.decode_resource.instance, "engine_type", None)
+            if not isinstance(decode_engine_type, str) or decode_engine_type.strip().lower() != adapter.engine_type:
+                raise RuntimeError(f"{adapter.engine_type} handoff requires a matching decode instance")
         except Exception:
             await self._release_attempt_resource(
                 d_resource,
@@ -1042,7 +1366,11 @@ class UnifiedPDRouter(BaseRouter):
             raise
         return True
 
-    async def _await_handoff_prefill(self, attempt: AttemptContext, p_client) -> PrefillResult:
+    async def _await_handoff_prefill(
+        self,
+        attempt: AttemptContext,
+        p_client,
+    ) -> PrefillMetadata:
         p_instance_id = attempt.prefill_resource.instance.id
 
         async def prefill_task():
@@ -1066,15 +1394,23 @@ class UnifiedPDRouter(BaseRouter):
         attempt: AttemptContext,
         role: PDRole,
         *,
-        prefill_result: PrefillResult | None = None,
+        prefill_result: PrefillMetadata | None = None,
     ) -> (dict[str, Any], str):
+        req, api = self._base_request_for_attempt(role)
+        adapter = self._require_adapter_for_attempt(attempt)
+        return self._native_request_for_attempt(
+            attempt,
+            role,
+            adapter=adapter,
+            req=req,
+            api=api,
+            prefill_metadata=prefill_result,
+        )
+
+    def _base_request_for_attempt(self, role: PDRole) -> tuple[dict[str, Any], str]:
         api = self.req_info.entry_api
         req = self.req_info.req_data.copy()
         stream = self.req_info.req_data.get("stream", False)
-        req["request_id"] = f"{attempt.root_request_id}#a{attempt.attempt_seq}"
-        if role == PDRole.ROLE_P:
-            req["stream"] = False
-            req = self._apply_prefill_params(req, set_min_tokens=False)
         if stream and self.config.exception_config.reschedule_enabled:
             req["return_token_ids"] = True
             if self._active_retry_plan is not None:
@@ -1085,89 +1421,171 @@ class UnifiedPDRouter(BaseRouter):
                 )
         if (
             role == PDRole.ROLE_D
-            and self.config.token_sampling_config.precision_check_enabled
+            and self.config.precision_detection_config.precision_check_enabled
             and self._sampling_manager is not None
         ):
-            inject_logprobs(req, self.config.token_sampling_config, req_id=self.req_info.req_id)
-        req[MOTOR_DISPATCH_KEY] = attempt.dispatch_for(role, self._DISPATCH_MODE).model_dump(mode="json")
-        if prefill_result is not None:
-            req[MOTOR_PREFILL_RESULT_KEY] = prefill_result.model_dump(mode="json")
-        return (req, api)
+            inject_logprobs(req, self.config.precision_detection_config, req_id=self.req_info.req_id)
+        return req, api
 
-    def _prefill_context_budget(self) -> PrefillContextBudget | None:
-        """Return the client budget before the prefill leg is rewritten to one token."""
-        for field in (OpenAIField.MAX_COMPLETION_TOKENS, OpenAIField.MAX_TOKENS):
-            value = self.req_info.req_data.get(field)
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-                return PrefillContextBudget(
-                    max_output_tokens=value,
-                    parameter=field.value,
-                )
-        return None
+    def _native_request_for_attempt(
+        self,
+        attempt: AttemptContext,
+        role: PDRole,
+        *,
+        adapter: PDProtocolAdapter,
+        req: dict[str, Any],
+        api: str,
+        prefill_metadata: PrefillMetadata | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        context = self._native_leg_context(attempt, role, api)
+        if role == PDRole.ROLE_P:
+            engine_request = adapter.build_prefill_request(req, context)
+        else:
+            engine_request = adapter.build_decode_request(req, context, prefill_metadata)
+        return engine_request.body, engine_request.api
 
-    async def _request_prefill_result(self, attempt: AttemptContext, p_client) -> PrefillResult:
+    @staticmethod
+    def _native_leg_context(attempt: AttemptContext, role: PDRole, api: str) -> LegContext:
+        resource = attempt.prefill_resource if role == PDRole.ROLE_P else attempt.decode_resource
+        if resource is None:
+            raise RuntimeError(f"Missing {role.value} resource for native engine request")
+        peer_resource = attempt.decode_resource if role == PDRole.ROLE_P else attempt.prefill_resource
+        return LegContext(
+            engine_request_id=f"{attempt.root_request_id}#a{attempt.attempt_seq}",
+            pair_id=attempt.pair_id,
+            attempt_seq=attempt.attempt_seq,
+            api=api,
+            endpoint=UnifiedPDRouter._native_endpoint_metadata(resource),
+            peer_endpoint=(
+                UnifiedPDRouter._native_endpoint_metadata(peer_resource) if peer_resource is not None else None
+            ),
+        )
+
+    @staticmethod
+    def _native_endpoint_metadata(resource: ScheduledResource) -> EngineEndpointMetadata:
+        endpoint = resource.endpoint
+        return EngineEndpointMetadata(
+            host=endpoint.ip,
+            bootstrap_port=endpoint.bootstrap_port,
+        )
+
+    async def _request_prefill_result(
+        self,
+        attempt: AttemptContext,
+        p_client,
+    ) -> PrefillMetadata:
         p_req, p_api = self._request_for_attempt(attempt, PDRole.ROLE_P)
-        response = await self.forward_request(p_api, p_req, p_client, self.config.exception_config.first_token_timeout)
+        attempt.mark_dispatched(PDRole.ROLE_P.value)
+        try:
+            response = await self.forward_request(
+                p_api,
+                p_req,
+                p_client,
+                self.config.exception_config.first_token_timeout,
+            )
+        except UpstreamHTTPError:
+            attempt.mark_completed(PDRole.ROLE_P.value)
+            raise
+        attempt.mark_completed(PDRole.ROLE_P.value)
         response_body = response.json()
-        self._capture_prompt_tokens_details(response_body)
-        prefill_result = PrefillResult.model_validate(response_body)
-        self._validate_prefill_result(attempt, prefill_result, expected_status=PrefillResultStatus.COMPLETED)
+        adapter = self._require_adapter_for_attempt(attempt)
+        try:
+            prefill_metadata = adapter.parse_prefill_response(response_body)
+        except EngineProtocolError as error:
+            raise UpstreamHTTPError(
+                status_code=502,
+                body=str(error).encode("utf-8"),
+                headers={"content-type": "text/plain; charset=utf-8"},
+                phase="prefill",
+            ) from error
+        if prefill_metadata.usage is not None:
+            self._capture_prompt_tokens_details({"usage": prefill_metadata.usage})
         self.req_info.update_state(ReqState.PREFILL_END)
         if self._stream_commit_controller is not None:
             self._stream_commit_controller.mark_ready("prefill", attempt.attempt_seq)
-        return prefill_result
+        return prefill_metadata
 
-    @staticmethod
-    def _validate_prefill_result(
-        attempt: AttemptContext,
-        prefill_result: PrefillResult,
-        *,
-        expected_status: PrefillResultStatus,
-    ) -> None:
-        if (
-            prefill_result.root_request_id != attempt.root_request_id
-            or prefill_result.pair_id != attempt.pair_id
-            or prefill_result.attempt_seq != attempt.attempt_seq
-        ):
-            raise RuntimeError("PrefillResult does not match current dispatch attempt")
-        if prefill_result.status != expected_status.value:
-            raise RuntimeError(f"Unexpected PrefillResult status: {prefill_result.status}")
+    def _select_coordination_mode(self, attempt: AttemptContext) -> CoordinationMode:
+        adapter = self._require_adapter_for_attempt(attempt)
+        if adapter.coordination_mode == CoordinationMode.BOOTSTRAP:
+            if attempt.decode_resource is None:
+                raise RuntimeError(f"{adapter.engine_type} bootstrap requires a decode instance")
+            if attempt.prefill_resource is not None:
+                decode_engine_type = getattr(attempt.decode_resource.instance, "engine_type", None)
+                if not isinstance(decode_engine_type, str) or decode_engine_type.strip().lower() != adapter.engine_type:
+                    raise RuntimeError(
+                        f"P/D engine types must match: prefill={adapter.engine_type}, decode={decode_engine_type!r}"
+                    )
+            return CoordinationMode.BOOTSTRAP
+        # Prefer cluster detection already done in create_attempt: ALLOCATE_ONLY historically
+        # dropped dispatch_capabilities, which would otherwise fall back to adapter HANDOFF.
+        if self._pd_uses_trigger:
+            return self._require_trigger_decode(attempt)
+        resource = attempt.prefill_resource or attempt.decode_resource
+        caps = list(getattr(resource.instance, "dispatch_capabilities", None) or []) if resource is not None else []
+        if _TRIGGER_CAPABILITY in caps:
+            return self._require_trigger_decode(attempt)
+        if attempt.decode_resource is not None and attempt.prefill_resource is not None:
+            decode_engine_type = getattr(attempt.decode_resource.instance, "engine_type", None)
+            if not isinstance(decode_engine_type, str) or decode_engine_type.strip().lower() != adapter.engine_type:
+                raise RuntimeError(
+                    f"P/D engine types must match: prefill={adapter.engine_type}, decode={decode_engine_type!r}"
+                )
+        return adapter.coordination_mode
 
-    def _select_dispatch_plan(self, attempt: AttemptContext) -> DispatchPlan:
+    def _require_trigger_decode(self, attempt: AttemptContext) -> CoordinationMode:
         if attempt.decode_resource is None:
-            if self._should_defer_decode_allocation(attempt.prefill_resource):
-                return DispatchPlan.PREFILL_HANDOFF_DECODE
-            raise RuntimeError("Decode resource is required before selecting a concurrent P/D dispatch plan")
-        return select_dispatch_plan_for_pair(
-            prefill=attempt.prefill_resource,
-            decode=attempt.decode_resource,
-        )
+            self.logger.error(
+                "Trigger mode selected without a decode resource req_id=%s attempt=%s",
+                self.req_info.req_id,
+                attempt.attempt_seq,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Trigger P/D requires a decode instance; cluster detection and "
+                    "allocated instance capabilities are inconsistent"
+                ),
+            )
+        return CoordinationMode.TRIGGER
 
-    async def _prepare_attempt_resource(self, role: PDRole, attempt_seq: int) -> ScheduledResource:
+    async def _prepare_attempt_resource(
+        self,
+        role: PDRole,
+        attempt_seq: int,
+        *,
+        required_engine_type: str | None = None,
+    ) -> ScheduledResource:
         self.req_info.update_state(ReqState.P_SCHEDULING if role == PDRole.ROLE_P else ReqState.D_SCHEDULING)
         target_instance_id = None
         constraint = self.req_info.scheduling_constraint
         if constraint is not None:
             target_instance_id = constraint.target_for_role(role)
-        result = await self._scheduler.select_and_allocate(
-            role,
-            self.req_info,
-            target_instance_id=target_instance_id,
-        )
+        scheduler_kwargs = {"target_instance_id": target_instance_id}
+        if required_engine_type is not None:
+            scheduler_kwargs["required_engine_type"] = required_engine_type
+        result = await self._scheduler.select_and_allocate(role, self.req_info, **scheduler_kwargs)
         if result is None:
             error_message = f"No instance available for role {role}"
+            if required_engine_type is not None:
+                error_message += f" with engine_type={required_engine_type}"
             self.req_info.trace_obj.set_trace_error_message(error_message)
+            if required_engine_type is not None:
+                raise HTTPException(status_code=503, detail=error_message)
             raise RuntimeError(error_message)
         ins, endpoint, workload = result
-        await self._record_attempt_workload(attempt_seq, role, workload)
-        self.req_info.update_state(ReqState.P_ALLOCATED if role == PDRole.ROLE_P else ReqState.D_ALLOCATED)
-        return ScheduledResource(instance=ins, endpoint=endpoint)
-
-    async def _record_attempt_workload(self, attempt_seq: int, role: PDRole, workload) -> None:
-        if not await self._request_manager.add_req_attempt_workload(self.req_info.req_id, attempt_seq, role, workload):
+        if not await self._request_manager.add_req_attempt_workload(
+            self.req_info.req_id,
+            attempt_seq,
+            role,
+            workload,
+        ):
+            await self._rollback_allocated_workload(ins, endpoint, role, workload)
             raise RuntimeError(
                 f"Request {self.req_info.req_id} already allocated for attempt {attempt_seq} role {role}"
             )
+        self.req_info.update_state(ReqState.P_ALLOCATED if role == PDRole.ROLE_P else ReqState.D_ALLOCATED)
+        return ScheduledResource(instance=ins, endpoint=endpoint)
 
     async def _release_attempt(self, attempt: AttemptContext, *, wait: bool = True) -> None:
         if attempt.prefill_resource:
@@ -1175,13 +1593,6 @@ class UnifiedPDRouter(BaseRouter):
                 attempt.prefill_resource,
                 attempt.attempt_seq,
                 WorkloadAction.RELEASE_TOKENS,
-                attempt,
-                wait=wait,
-            )
-            await self._release_attempt_resource(
-                attempt.prefill_resource,
-                attempt.attempt_seq,
-                WorkloadAction.RELEASE_KV,
                 attempt,
                 wait=wait,
             )
@@ -1307,7 +1718,30 @@ class UnifiedPDRouter(BaseRouter):
             record = self._release_records.get(current_task) if current_task is not None else None
             if record is not None:
                 record.item = item
-            return await self._send_release_work_item(item)
+            ok = await self._send_release_work_item(item)
+            if ok:
+                # Scheduler ACKed the release: drop the worker-side ledger record that
+                # compute_and_update intentionally retained for failure recomputation.
+                try:
+                    await self._workload_action_handler.finalize_release(self.req_info.req_id, item.role, attempt_seq)
+                except Exception as exc:
+                    # The scheduler already applied the release; a finalize failure only leaves
+                    # a stale local record (a later re-release is deduped by operation_id).
+                    # Log it but do not turn the ACKed release into a failure/retry.
+                    self.logger.warning(
+                        "finalize_release failed after scheduler ACK req_id=%s attempt_seq=%s action=%s: %s",
+                        self.req_info.req_id,
+                        attempt_seq,
+                        action.value,
+                        exc,
+                    )
+                else:
+                    # Mark released only after the local record is gone: a finalize failure
+                    # leaves the release unmarked, so a later re-enqueue can recompute the
+                    # delta and finalize again instead of skipping as already-released.
+                    if item.attempt is not None:
+                        self._mark_released(item.attempt, item.role, item.action)
+            return ok
         except Exception as exc:
             self._log_release_task_result_error(None, "raised", exc, context=task_context)
             return False
@@ -1413,8 +1847,9 @@ class UnifiedPDRouter(BaseRouter):
                     exc,
                 )
             if ok:
-                if item.attempt is not None:
-                    self._mark_released(item.attempt, item.role, item.action)
+                # NOTE: the release is NOT marked here. The mark happens in the caller only after
+                # finalize_release removed the local ledger record, so a finalize failure leaves
+                # the release unmarked and a later re-enqueue can recompute and finalize it.
                 elapsed_ms = (time.perf_counter() - start) * 1000
                 self.logger.info(
                     "Release workload succeeded stage=%s elapsed_ms=%.2f instance_id=%s endpoint_id=%s role=%s action=%s retry=%d",
@@ -1561,15 +1996,11 @@ class UnifiedPDRouter(BaseRouter):
         role = PDRole(resource.instance.role)
         if role == PDRole.ROLE_P and action == WorkloadAction.RELEASE_TOKENS:
             return "release_p_tokens"
-        if role == PDRole.ROLE_P and action == WorkloadAction.RELEASE_KV:
-            return "release_p_kv"
         if role == PDRole.ROLE_D and action == WorkloadAction.RELEASE_TOKENS:
             return "release_d_tokens"
-        if role == PDRole.ROLE_D and action == WorkloadAction.RELEASE_KV:
-            return "release_d_kv"
         return f"release_{role.value}_{action.value.lower()}"
 
-    async def _stop_attempt(self, attempt: AttemptContext | None, reason: DispatchStopReason) -> None:
+    async def _stop_attempt(self, attempt: AttemptContext | None, reason: AttemptStopReason) -> None:
         if attempt is None:
             return
         async with attempt.stop_lock:
@@ -1578,15 +2009,8 @@ class UnifiedPDRouter(BaseRouter):
                 return
 
             attempt.stop()
+            await self._abort_native_attempt(attempt)
             await attempt.cancel(reason.value)
-            client = DispatchStopClient(self.config)
-            tasks = []
-            if attempt.prefill_resource:
-                tasks.append(client.stop(attempt.prefill_resource, attempt, reason))
-            if attempt.decode_resource:
-                tasks.append(client.stop(attempt.decode_resource, attempt, reason))
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
             await self._release_attempt(attempt, wait=False)
             try:
                 await self._drain_release_tasks()
@@ -1599,6 +2023,55 @@ class UnifiedPDRouter(BaseRouter):
                 )
             attempt.transition(AttemptState.STOPPED)
 
+    async def _abort_native_attempt(self, attempt: AttemptContext) -> None:
+        """Best-effort native cancellation; failures never mask the original stop reason."""
+        try:
+            adapter = self._require_adapter_for_attempt(attempt)
+        except Exception:
+            return
+        aborts = []
+        for role, resource in (
+            (PDRole.ROLE_P, attempt.prefill_resource),
+            (PDRole.ROLE_D, attempt.decode_resource),
+        ):
+            if resource is None or not attempt.needs_abort(role.value):
+                continue
+            context = self._native_leg_context(attempt, role, self.req_info.entry_api)
+            abort_request = adapter.build_abort_request(context)
+            if abort_request is not None:
+                aborts.append(self._send_native_abort(resource, abort_request))
+        if aborts:
+            await asyncio.gather(*aborts)
+
+    async def _send_native_abort(self, resource: ScheduledResource, request: EngineRequest) -> None:
+        try:
+            async with self._client_for(resource) as client:
+                timeout = min(float(self.config.exception_config.first_token_timeout), 1.0)
+                response = await asyncio.wait_for(
+                    client.post(
+                        f"/{request.api}",
+                        json=request.body,
+                        timeout=timeout,
+                    ),
+                    timeout=timeout,
+                )
+                if response.status_code >= 400:
+                    self.logger.warning(
+                        "Native abort rejected engine=%s instance_id=%s endpoint_id=%s status=%s",
+                        resource.instance.engine_type,
+                        resource.instance.id,
+                        resource.endpoint.id,
+                        response.status_code,
+                    )
+        except Exception as err:
+            self.logger.warning(
+                "Native abort failed engine=%s instance_id=%s endpoint_id=%s error=%s",
+                resource.instance.engine_type,
+                resource.instance.id,
+                resource.endpoint.id,
+                err,
+            )
+
     def _client_for(self, resource: ScheduledResource):
         if resource is None:
             raise RuntimeError("Scheduled resource is missing")
@@ -1609,12 +2082,8 @@ class UnifiedPDRouter(BaseRouter):
         flags = attempt.release_flags
         if role == PDRole.ROLE_P and action == WorkloadAction.RELEASE_TOKENS:
             return flags.prefill_tokens
-        if role == PDRole.ROLE_P and action == WorkloadAction.RELEASE_KV:
-            return flags.prefill_kv
         if role == PDRole.ROLE_D and action == WorkloadAction.RELEASE_TOKENS:
             return flags.decode_tokens
-        if role == PDRole.ROLE_D and action == WorkloadAction.RELEASE_KV:
-            return flags.decode_kv
         return False
 
     @staticmethod
@@ -1622,58 +2091,12 @@ class UnifiedPDRouter(BaseRouter):
         flags = attempt.release_flags
         if role == PDRole.ROLE_P and action == WorkloadAction.RELEASE_TOKENS:
             flags.prefill_tokens = True
-        elif role == PDRole.ROLE_P and action == WorkloadAction.RELEASE_KV:
-            flags.prefill_kv = True
         elif role == PDRole.ROLE_D and action == WorkloadAction.RELEASE_TOKENS:
             flags.decode_tokens = True
-        elif role == PDRole.ROLE_D and action == WorkloadAction.RELEASE_KV:
-            flags.decode_kv = True
 
     # ------------------------------------------------------------------
     # Precision sampling helpers
     # ------------------------------------------------------------------
-
-    def _init_sampling_state(self) -> dict:
-        return {
-            "enabled": self.config.token_sampling_config.precision_check_enabled,
-            "client_logprobs": bool(self.req_info.req_data.get("logprobs")),
-            "lp_count": self.config.token_sampling_config.logprobs_count,
-            "info": {},
-        }
-
-    def _collect_logprobs_from_stream_chunk(self, chunk: bytes, sampling_state: dict) -> bytes:
-        if not sampling_state["enabled"] or not chunk:
-            return chunk
-        chunk_json = parse_stream_chunk_json(chunk, self.logger)
-        if chunk_json is None:
-            return chunk
-        update_token_id_cache(sampling_state["info"], chunk_json)
-        sampling_resp.update_logprob_cache(
-            sampling_state["info"],
-            chunk_json,
-            logprobs_count=sampling_state["lp_count"],
-        )
-        sampling_resp.strip_logprobs_for_client(
-            chunk_json,
-            client_requested_logprobs=sampling_state["client_logprobs"],
-        )
-        return encode_stream_chunk_bytes(chunk, chunk_json)
-
-    def _collect_logprobs_from_nonstream_body(self, body: dict, sampling_state: dict) -> dict:
-        if not sampling_state["enabled"]:
-            return body
-        info = sampling_state["info"]
-        update_token_id_cache(info, body)
-        sampling_resp.update_logprob_cache(info, body, logprobs_count=sampling_state["lp_count"])
-        return body
-
-    def _strip_logprobs_for_client(self, body: dict, sampling_state: dict) -> None:
-        if not sampling_state["enabled"]:
-            return
-        sampling_resp.strip_logprobs_for_client(
-            body,
-            client_requested_logprobs=sampling_state["client_logprobs"],
-        )
 
     async def _maybe_submit_sample(self, attempt: AttemptContext, sampling_state: dict) -> None:
         self.logger.debug(
@@ -1692,49 +2115,6 @@ class UnifiedPDRouter(BaseRouter):
         d_id = attempt.decode_resource.instance.id
         if await self._sampling_manager.confirm_sample((p_id, d_id), time.time()):
             await self._submit_token_sample(p_id, d_id, info, attempt.decode_resource)
-
-    # ------------------------------------------------------------------
-    # Metaserver forward entry point (CDP mode: D-side prefill → P instance)
-    # ------------------------------------------------------------------
-
-    async def handle_metaserver_request(self) -> dict[str, Any]:
-        self.is_meta = True
-        schedule_resource: ScheduledResource = None
-        try:
-            schedule_resource = await self.prepare_resource(PDRole.ROLE_P)
-            req_data = self.req_info.req_data.copy()
-            req_data["stream"] = False
-            async with self._client_for(schedule_resource) as client:
-                response = await self.forward_request(
-                    self.req_info.api,
-                    req_data,
-                    client,
-                    self.config.exception_config.first_token_timeout,
-                )
-            resp_json = response.json()
-            self.logger.debug("Prefill response received")
-            self._capture_prompt_tokens_details(resp_json)
-            self.req_info.update_state(ReqState.PREFILL_END)
-            if hasattr(self.req_info, "p_instance_id"):
-                self.req_info.p_instance_id = schedule_resource.instance.id
-            return resp_json
-        except asyncio.CancelledError:
-            self.req_info.trace_obj.set_trace_prompt(self.req_info.req_data)
-            self.logger.info("Metaserver request was cancelled")
-            self.req_info.cancel_scope()
-            raise
-        except Exception:
-            self.req_info.trace_obj.set_trace_prompt(self.req_info.req_data)
-            self.req_info.cancel_scope()
-            self.req_info.update_state(ReqState.EXCEPTION)
-            raise
-        finally:
-            if schedule_resource and self.req_info.state != ReqState.PREFILL_END:
-                if not await self.release_all(schedule_resource):
-                    self.logger.debug(
-                        "release_all(prefill) returned False instance_id=%s",
-                        schedule_resource.instance.id,
-                    )
 
     @staticmethod
     async def _cancel_task_quietly(task: asyncio.Task | None) -> None:

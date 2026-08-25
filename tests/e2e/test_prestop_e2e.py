@@ -40,6 +40,16 @@ from motor.common.resources.instance import (  # noqa: E402
     PDRole,
 )
 
+from motor.controller.core.observer import ObserverEvent  # noqa: E402
+from examples.deployer.prestop.prestop import (  # noqa: E402
+    build_curl_tls_args,
+    get_engine_metrics,
+    get_engine_type,
+    get_infer_tls_config,
+    wait_for_engine_drain,
+)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -50,7 +60,6 @@ def _make_endpoint(endpoint_id: int, ip: str, status: EndpointStatus = EndpointS
         id=endpoint_id,
         ip=ip,
         business_port="8000",
-        mgmt_port="9000",
         status=status,
         hb_timestamp=time.time(),
     )
@@ -85,8 +94,7 @@ class TestHeartbeatManagerPrestop:
             mock_cfg.return_value = MagicMock()
             mock_thread.return_value = MagicMock()
             # Clear singleton
-            if hasattr(HeartbeatManager, '_instances'):
-                HeartbeatManager._instances.clear()
+            HeartbeatManager._instances.clear()
             mgr = HeartbeatManager(MagicMock())
             yield mgr
 
@@ -147,6 +155,85 @@ class TestHeartbeatManagerPrestop:
         with heartbeat_mgr._endpoint_lock:
             heartbeat_mgr._endpoints = []
         heartbeat_mgr.pause_all_endpoints()  # no exception
+
+
+def test_prestop_uses_inference_tls_for_native_metrics():
+    config = {
+        "motor_deploy_config": {
+            "tls_config": {
+                "infer_tls_config": {
+                    "enable_tls": True,
+                    "ca_file": "/certs/ca.pem",
+                    "cert_file": "/certs/client.pem",
+                    "key_file": "/certs/client.key",
+                    "crl_file": "/certs/ca.crl",
+                }
+            }
+        }
+    }
+
+    tls_config = get_infer_tls_config(config)
+
+    assert build_curl_tls_args(tls_config) == [
+        "--cacert",
+        "/certs/ca.pem",
+        "--cert",
+        "/certs/client.pem",
+        "--key",
+        "/certs/client.key",
+        "--crlfile",
+        "/certs/ca.crl",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("engine_type", "metrics_text"),
+    [
+        ("vllm", "vllm:num_requests_waiting 2\nvllm:num_requests_running 3\n"),
+        ("sglang", "sglang:num_waiting_reqs 4\nsglang:num_running_reqs 5\n"),
+    ],
+)
+def test_prestop_parses_engine_specific_drain_metrics(engine_type, metrics_text):
+    with patch("examples.deployer.prestop.prestop._http_get_text", return_value=metrics_text):
+        assert get_engine_metrics("http://engine/metrics", {}, engine_type) == {
+            "waiting": 2 if engine_type == "vllm" else 4,
+            "running": 3 if engine_type == "vllm" else 5,
+        }
+
+
+def test_prestop_missing_required_metric_is_not_treated_as_drained():
+    with patch(
+        "examples.deployer.prestop.prestop._http_get_text",
+        return_value="sglang:num_waiting_reqs 0\n",
+    ):
+        assert get_engine_metrics("http://engine/metrics", {}, "sglang") is None
+
+
+def test_prestop_retries_when_metrics_are_temporarily_unavailable():
+    # Patch prestop's `time` name, not stdlib time.sleep/monotonic. Patching
+    # attributes on the shared time module records sleeps from other threads
+    # (pytest workers, leaked heartbeat loops) and makes this assertion flake.
+    fake_time = MagicMock()
+    fake_time.monotonic.side_effect = [0, 0, 1, 1]
+    with (
+        patch(
+            "examples.deployer.prestop.prestop.get_engine_metrics",
+            side_effect=[None, {"waiting": 0, "running": 0}],
+        ) as get_metrics,
+        patch("examples.deployer.prestop.prestop.time", fake_time),
+    ):
+        drained = wait_for_engine_drain(["http://engine/metrics"], {}, "sglang", 10, 3)
+
+    assert drained is True
+    assert get_metrics.call_count == 2
+    fake_time.sleep.assert_called_once_with(3)
+
+
+@patch.dict("os.environ", {"ROLE": "decode"}, clear=False)
+def test_prestop_resolves_engine_type_from_active_role():
+    config = {"motor_engine_decode_config": {"engine_type": "sglang"}}
+
+    assert get_engine_type(config) == "sglang"
 
 
 # ---------------------------------------------------------------------------
@@ -233,8 +320,7 @@ class TestControllerInstanceManagerPrestop:
             mock_thread.return_value = MagicMock()
             mock_ep.return_value = MagicMock()
             # Clear singleton
-            if hasattr(InstanceManager, '_instances'):
-                InstanceManager._instances.clear()
+            InstanceManager._instances.clear()
             mgr = InstanceManager(MagicMock())
             yield mgr
 
@@ -265,15 +351,12 @@ class TestControllerInstanceManagerPrestop:
         assert result is True
         assert active_instance.status == InsStatus.PAUSED
 
-        # Notification sent
-        from motor.controller.core.observer import ObserverEvent
-
         mock_obs.update.assert_called_once()
         call_args = mock_obs.update.call_args
         assert call_args[0][1] == ObserverEvent.INSTANCE_PAUSED
 
     def test_handle_state_transition_paused_to_active_on_resume(self, im):
-        """PAUSED + endpoints back to NORMAL → ACTIVE (via _handle_active, INSTANCE_READY)."""
+        """PAUSED + endpoints back to NORMAL → ACTIVE (via INSTANCE_RESUMED → ObserverEvent.INSTANCE_RESUMED)."""
         endpoints = {
             "10.0.0.1": {
                 0: _make_endpoint(0, "10.0.0.1", EndpointStatus.NORMAL),
@@ -289,11 +372,51 @@ class TestControllerInstanceManagerPrestop:
         assert result is True
         assert inst.status == InsStatus.ACTIVE
 
-        from motor.controller.core.observer import ObserverEvent
-
         call_args = mock_obs.update.call_args
         # When PAUSED + NORMAL endpoints, is_all_endpoints_ready() is True,
-        # which triggers INSTANCE_NORMAL → _handle_active → INSTANCE_READY.
+        # from_state == PAUSED → triggers INSTANCE_RESUMED → _handle_active → ObserverEvent.INSTANCE_RESUMED.
+        assert call_args[0][1] == ObserverEvent.INSTANCE_RESUMED
+
+    def test_handle_state_transition_initial_to_active_sends_ready(self, im):
+        """INITIAL + all endpoints ready → ACTIVE, sends INSTANCE_READY (not INSTANCE_RESUMED)."""
+        endpoints = {
+            "10.0.0.1": {
+                0: _make_endpoint(0, "10.0.0.1", EndpointStatus.NORMAL),
+            },
+        }
+        inst = _make_instance(1, "test-job", endpoints=endpoints)
+        inst.status = InsStatus.INITIAL
+
+        mock_obs = MagicMock()
+        im.observers.append(mock_obs)
+
+        result = im._handle_state_transition(inst)
+        assert result is True
+        assert inst.status == InsStatus.ACTIVE
+
+        call_args = mock_obs.update.call_args
+        # from_state is INITIAL (not PAUSED) → INSTANCE_NORMAL → _handle_active → INSTANCE_READY.
+        assert call_args[0][1] == ObserverEvent.INSTANCE_READY
+
+    def test_handle_state_transition_inactive_to_active_sends_ready(self, im):
+        """INACTIVE + all endpoints ready → ACTIVE, sends INSTANCE_READY (not INSTANCE_RESUMED)."""
+        endpoints = {
+            "10.0.0.1": {
+                0: _make_endpoint(0, "10.0.0.1", EndpointStatus.NORMAL),
+            },
+        }
+        inst = _make_instance(1, "test-job", endpoints=endpoints)
+        inst.status = InsStatus.INACTIVE
+
+        mock_obs = MagicMock()
+        im.observers.append(mock_obs)
+
+        result = im._handle_state_transition(inst)
+        assert result is True
+        assert inst.status == InsStatus.ACTIVE
+
+        call_args = mock_obs.update.call_args
+        # from_state is INACTIVE (not PAUSED) → INSTANCE_NORMAL → _handle_active → INSTANCE_READY.
         assert call_args[0][1] == ObserverEvent.INSTANCE_READY
 
     def test_paused_detection_priority_over_ready(self, im, active_instance):
@@ -372,8 +495,6 @@ class TestEventPusherPrestop:
 
     def test_update_instance_paused_removes_from_instances(self, pusher):
         """PAUSED event removes the instance from local tracking."""
-        from motor.controller.core.observer import ObserverEvent
-
         mock_inst = MagicMock()
         mock_inst.job_name = "test-job"
         mock_inst.to_instance.return_value = _make_instance(1, "test-job")
@@ -393,8 +514,6 @@ class TestEventPusherPrestop:
 
     def test_update_instance_resumed_adds_back(self, pusher):
         """RESUMED event adds instance back to local tracking."""
-        from motor.controller.core.observer import ObserverEvent
-
         mock_inst = MagicMock()
         mock_inst.job_name = "test-job"
         mock_inst.to_instance.return_value = _make_instance(1, "test-job")
@@ -408,8 +527,6 @@ class TestEventPusherPrestop:
 
     def test_update_paused_does_nothing_for_unknown_instance(self, pusher):
         """PAUSED for an instance not in local dict is silently ignored."""
-        from motor.controller.core.observer import ObserverEvent
-
         mock_inst = MagicMock()
         mock_inst.job_name = "unknown-job"
         mock_inst.to_instance.return_value = _make_instance(99, "unknown-job")
@@ -543,7 +660,9 @@ class TestCoordinatorInstanceManagerPrestop:
     # -- _compute_set_diff with paused pool --
 
     def test_compute_set_diff_includes_paused_pool(self):
-        """SET event should NOT treat paused instances as to-be-deleted."""
+        """SET with empty list removes instances from paused pool too
+        (SET faithfully makes pools match the event — no instance survives outside the event).
+        """
         inst = _make_instance(1, "job-1", role=PDRole.ROLE_P)
         self.im._available_pool[inst.id] = inst
         self.im._prefill_pool[inst.id] = inst
@@ -551,12 +670,12 @@ class TestCoordinatorInstanceManagerPrestop:
         # Simulate pause
         self.im._pause_instances([inst])
 
-        # SET event with empty list (no ACTIVE instances)
+        # SET event with empty list (no instances)
         to_add, to_remove = self.im._compute_set_diff([])
 
-        # paused instance should NOT appear in to_remove
+        # paused instance IS discovered and WILL be removed (SET is authoritative)
         paused_ids = {i.id for i in to_remove}
-        assert inst.id not in paused_ids
+        assert inst.id in paused_ids
 
     # -- refresh_instances with PAUSE / RESUME (async) --
 
@@ -632,7 +751,6 @@ class TestE2EPrestopFlow:
 
         # --- Step 3: State transition ACTIVE → PAUSED ---
         from motor.controller.core.instance_manager import InstanceManager
-        from motor.controller.core.observer import ObserverEvent
 
         with (
             patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd,
@@ -641,8 +759,7 @@ class TestE2EPrestopFlow:
         ):
             mock_etcd.return_value = MagicMock()
             mock_thread.return_value = MagicMock()
-            if hasattr(InstanceManager, '_instances'):
-                InstanceManager._instances.clear()
+            InstanceManager._instances.clear()
             im = InstanceManager(MagicMock())
             mock_obs = MagicMock()
             im.observers.append(mock_obs)
@@ -729,3 +846,92 @@ class TestE2EPrestopFlow:
         im_c._resume_instances([inst])
         assert inst.id in im_c.get_available_instances(PDRole.ROLE_P)
         assert inst.id not in im_c._paused_pool
+
+    def test_full_flow_pause_then_resume_emits_resumed_event(self):
+        """E2E: pause then resume → Controller emits INSTANCE_RESUMED (not INSTANCE_READY).
+
+        This test validates the key behavior introduced by the state transition fix:
+        only PAUSED→ACTIVE path triggers INSTANCE_RESUMED observer event (which routes
+        to EventType.RESUME through EventPusher), while other →ACTIVE paths still use
+        the regular INSTANCE_READY event.
+        """
+        from motor.controller.core.instance_manager import InstanceManager
+
+        endpoints_dict = {
+            "10.0.0.1": {
+                0: _make_endpoint(0, "10.0.0.1", EndpointStatus.NORMAL),
+            },
+        }
+        inst = _make_instance(1, "e2e-pause-resume", endpoints=endpoints_dict)
+        inst.status = InsStatus.ACTIVE
+
+        with (
+            patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd,
+            patch('threading.Thread') as mock_thread,
+            patch('motor.controller.core.instance_manager.EventPusher'),
+        ):
+            mock_etcd.return_value = MagicMock()
+            mock_thread.return_value = MagicMock()
+            InstanceManager._instances.clear()
+            im = InstanceManager(MagicMock())
+            mock_obs = MagicMock()
+            im.observers.append(mock_obs)
+
+            # --- Phase 1: Pause (ACTIVE → PAUSED) ---
+            for pod_eps in inst.endpoints.values():
+                for ep in pod_eps.values():
+                    ep.status = EndpointStatus.PAUSED
+
+            result = im._handle_state_transition(inst)
+            assert result is True
+            assert inst.status == InsStatus.PAUSED
+            mock_obs.update.assert_called_once()
+            assert mock_obs.update.call_args[0][1] == ObserverEvent.INSTANCE_PAUSED
+            mock_obs.reset_mock()
+
+            # --- Phase 2: Resume (PAUSED → ACTIVE) ---
+            for pod_eps in inst.endpoints.values():
+                for ep in pod_eps.values():
+                    ep.status = EndpointStatus.NORMAL
+
+            result = im._handle_state_transition(inst)
+            assert result is True
+            assert inst.status == InsStatus.ACTIVE
+            mock_obs.update.assert_called_once()
+            # Critical assertion: resume from PAUSED must emit RESUMED, not READY
+            assert mock_obs.update.call_args[0][1] == ObserverEvent.INSTANCE_RESUMED
+
+    def test_full_flow_cross_pod_both_resumed_emits_resumed(self):
+        """Cross-pod E2E: both pods paused then both resumed → INSTANCE_RESUMED event."""
+        from motor.controller.core.instance_manager import InstanceManager
+
+        endpoints_dict = {
+            "10.0.0.1": {0: _make_endpoint(0, "10.0.0.1", EndpointStatus.PAUSED)},
+            "10.0.0.2": {1: _make_endpoint(1, "10.0.0.2", EndpointStatus.PAUSED)},
+        }
+        inst = _make_instance(1, "cross-pod-resume", endpoints=endpoints_dict)
+        inst.status = InsStatus.PAUSED
+        assert inst.is_all_endpoints_paused() is True
+
+        with (
+            patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd,
+            patch('threading.Thread') as mock_thread,
+            patch('motor.controller.core.instance_manager.EventPusher'),
+        ):
+            mock_etcd.return_value = MagicMock()
+            mock_thread.return_value = MagicMock()
+            InstanceManager._instances.clear()
+            im = InstanceManager(MagicMock())
+            mock_obs = MagicMock()
+            im.observers.append(mock_obs)
+
+            # Resume both pods
+            for pod_eps in inst.endpoints.values():
+                for ep in pod_eps.values():
+                    ep.status = EndpointStatus.NORMAL
+
+            result = im._handle_state_transition(inst)
+            assert result is True
+            assert inst.status == InsStatus.ACTIVE
+            mock_obs.update.assert_called_once()
+            assert mock_obs.update.call_args[0][1] == ObserverEvent.INSTANCE_RESUMED

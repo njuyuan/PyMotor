@@ -1,0 +1,445 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+
+import json
+
+import pytest
+
+from motor.config.endpoint import DeployConfig, EndpointConfig, EngineConfig, ModelConfig, ParallelConfig
+from motor.node_manager.core.services.native_engine.backends.vllm.config import VLLMConfig
+
+
+def _make_endpoint_config(
+    nnodes=1,
+    master_port=None,
+    node_rank=0,
+    master_dp_ip="192.168.1.1",
+    dp_size=1,
+    tp_size=4,
+    pcp_size=1,
+):
+    """Build an EndpointConfig with minimal fields for testing _flatten_config."""
+    engine_cfg = {
+        "tensor_parallel_size": tp_size,
+        "data_parallel_size": dp_size,
+    }
+    if nnodes > 1:
+        engine_cfg["nnodes"] = nnodes
+    if master_port is not None:
+        engine_cfg["master_port"] = master_port
+
+    deploy_config = DeployConfig(
+        engine_type="vllm",
+        model_config=ModelConfig(
+            model_name="test",
+            model_path="/path/to/model",
+            npu_mem_utils=0.9,
+            encode_parallel_config=ParallelConfig(),
+            prefill_parallel_config=ParallelConfig(dp_size=dp_size, tp_size=tp_size, pcp_size=pcp_size),
+            decode_parallel_config=ParallelConfig(dp_size=dp_size, tp_size=tp_size),
+        ),
+        engine_config=EngineConfig.from_dict(engine_cfg),
+        mgmt_tls_config=None,
+        infer_tls_config=None,
+    )
+    return EndpointConfig(
+        deploy_config=deploy_config,
+        host="127.0.0.1",
+        port=8000,
+        role="union",
+        node_rank=node_rank,
+        master_dp_ip=master_dp_ip,
+        dp_rank=0,
+    )
+
+
+def _set_min_kv_transfer_config(endpoint_config: EndpointConfig) -> None:
+    endpoint_config.deploy_config.engine_config.set(
+        "kv_transfer_config",
+        {
+            "kv_connector": "MooncakeLayerwiseConnector",
+            "kv_port": "30001",
+            "kv_connector_extra_config": {},
+        },
+    )
+
+
+def test_no_pcp_params_when_nnodes_is_one():
+    """When nnodes=1, no PCP params should be added."""
+    endpoint_config = _make_endpoint_config(nnodes=1)
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert "node_rank" not in flattened
+    assert "master_addr" not in flattened
+    assert "headless" not in flattened
+
+
+def test_snapshot_config_enables_auto_checkpoint_for_vllm_cli():
+    endpoint_config = _make_endpoint_config()
+    endpoint_config.snapshot_metadata = "/snapshot/metadata.json"
+    endpoint_config.enable_auto_checkpoint = True
+
+    flattened = VLLMConfig(endpoint_config=endpoint_config)._flatten_config()
+
+    assert flattened["snapshot_config"] == {
+        "snapshot_metadata": "/snapshot/metadata.json",
+        "enable_auto_checkpoint": True,
+    }
+
+
+def test_no_pcp_params_when_nnodes_gt_1_but_no_master_port():
+    """When nnodes > 1 but master_port is missing, no PCP params added."""
+    endpoint_config = _make_endpoint_config(nnodes=2, master_port=None)
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert "node_rank" not in flattened
+    assert "master_addr" not in flattened
+    assert "headless" not in flattened
+
+
+def test_pcp_params_added_for_master_node():
+    """Master node (node_rank=0) gets node_rank and master_addr but NOT headless."""
+    endpoint_config = _make_endpoint_config(
+        nnodes=2,
+        master_port=7001,
+        node_rank=0,
+        master_dp_ip="10.0.0.1",
+    )
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened.get("nnodes") == 2
+    assert flattened.get("master_port") == 7001
+    assert flattened.get("node_rank") == 0
+    assert flattened.get("master_addr") == "10.0.0.1"
+    assert "headless" not in flattened
+
+
+def test_pcp_params_added_for_slave_node():
+    """Slave node (node_rank > 0) gets node_rank, master_addr, AND headless."""
+    endpoint_config = _make_endpoint_config(
+        nnodes=2,
+        master_port=7001,
+        node_rank=1,
+        master_dp_ip="10.0.0.1",
+    )
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened.get("nnodes") == 2
+    assert flattened.get("master_port") == 7001
+    assert flattened.get("node_rank") == 1
+    assert flattened.get("master_addr") == "10.0.0.1"
+    assert flattened.get("headless") is True
+
+
+def test_pcp_params_engine_config_takes_precedence():
+    """Engine_config values for nnodes/master_port take precedence."""
+    endpoint_config = _make_endpoint_config(
+        nnodes=3,
+        master_port=6001,
+        node_rank=0,
+    )
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened.get("nnodes") == 3
+    assert flattened.get("master_port") == 6001
+    assert flattened.get("node_rank") == 0
+
+
+def test_pcp_params_added_when_nnodes_is_string():
+    """When nnodes is a string, int() conversion makes it work."""
+    endpoint_config = _make_endpoint_config(nnodes=1, master_port=7001)
+    endpoint_config.deploy_config.engine_config.set("nnodes", "2")
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    # nnodes="2" → int("2")=2 > 1 → PCP active
+    assert flattened.get("node_rank") == 0
+    assert flattened.get("master_addr") == "192.168.1.1"
+    assert "headless" not in flattened
+
+
+def test_master_dp_ip_none_handled_gracefully():
+    """When master_dp_ip is None, master_addr should not be set."""
+    endpoint_config = _make_endpoint_config(
+        nnodes=2,
+        master_port=7001,
+        node_rank=0,
+        master_dp_ip=None,
+    )
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened.get("node_rank") == 0
+    assert "master_addr" not in flattened
+    assert "headless" not in flattened
+
+
+def test_pcp_params_with_master_port_dash_variant():
+    """PCP detection works with master-port (dash) in engine_config."""
+    endpoint_config = _make_endpoint_config(
+        nnodes=2,
+        master_port=None,
+        node_rank=0,
+    )
+    # Simulate user writing "master-port" (vLLM native style) instead of "master_port"
+    endpoint_config.deploy_config.engine_config.set("master-port", 7001)
+    endpoint_config.deploy_config.engine_config.configs.pop("master_port", None)
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened.get("node_rank") == 0
+    assert flattened.get("master_addr") == "192.168.1.1"
+    assert "headless" not in flattened
+
+
+# --- UCM store connector (MultiConnector[Mooncake, UCM]) ---------------------------------
+
+_UCM_INLINE = {
+    "ucm_connectors": [
+        {
+            "ucm_connector_name": "UcmPipelineStore",
+            "ucm_connector_config": {
+                "store_pipeline": "Cache|Posix",
+                "storage_backends": "/mnt/ucm",
+            },
+        }
+    ],
+    "enable_event_sync": True,
+    "use_layerwise": True,
+}
+
+
+def _make_prefill_with_store(store_connector: dict) -> VLLMConfig:
+    """Prefill VLLMConfig whose kv_transfer_config is MultiConnector[Mooncake, store]."""
+    endpoint_config = _make_endpoint_config(dp_size=1, tp_size=4)
+    endpoint_config.role = "prefill"
+    endpoint_config.deploy_config.engine_config.set(
+        "kv_transfer_config",
+        {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {
+                "connectors": [
+                    {"kv_connector": "MooncakeConnectorV1", "kv_port": "20001", "kv_connector_extra_config": {}},
+                    store_connector,
+                ]
+            },
+        },
+    )
+    return VLLMConfig(endpoint_config=endpoint_config)
+
+
+def _ucm_store() -> dict:
+    return {
+        "kv_connector": "UCMConnector",
+        "kv_role": "kv_both",
+        "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+        "kv_connector_extra_config": json.loads(json.dumps(_UCM_INLINE)),  # deep copy
+    }
+
+
+def test_ucm_store_keeps_kv_both_and_injects_no_port():
+    """UCM connectors[1] must stay kv_both and receive no rpc/lookup port."""
+    config = _make_prefill_with_store(_ucm_store())
+    config.initialize()
+    store = json.loads(config.kv_transfer_config)["kv_connector_extra_config"]["connectors"][1]
+
+    assert store["kv_role"] == "kv_both"
+    assert store["kv_connector_module_path"] == "ucm.integration.vllm.ucm_connector"
+    extra = store["kv_connector_extra_config"]
+    assert "lookup_rpc_port" not in extra
+    assert "mooncake_rpc_port" not in extra
+
+
+def test_ucm_store_inline_config_not_polluted():
+    """The inline UCM config must pass through verbatim, with no injected keys."""
+    config = _make_prefill_with_store(_ucm_store())
+    config.initialize()
+    extra = json.loads(config.kv_transfer_config)["kv_connector_extra_config"]["connectors"][1][
+        "kv_connector_extra_config"
+    ]
+
+    assert extra["ucm_connectors"][0]["ucm_connector_name"] == "UcmPipelineStore"
+    assert extra["enable_event_sync"] is True
+    assert set(extra.keys()) == {"ucm_connectors", "enable_event_sync", "use_layerwise"}
+
+
+def test_ascend_store_still_gets_lookup_rpc_port():
+    """Regression: AscendStore path is unchanged (kv_role producer + lookup_rpc_port)."""
+    config = _make_prefill_with_store({"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {}})
+    config.initialize()
+    store = json.loads(config.kv_transfer_config)["kv_connector_extra_config"]["connectors"][1]
+
+    assert store["kv_role"] == "kv_producer"
+    assert store["kv_connector_extra_config"]["lookup_rpc_port"] == str(config.endpoint_config.instance_id)
+
+
+def test_unknown_store_connector_still_raises():
+    """An unrecognized store connector must still be rejected."""
+    config = _make_prefill_with_store({"kv_connector": "NotARealStore", "kv_connector_extra_config": {}})
+    with pytest.raises(ValueError):
+        config.initialize()
+
+
+def test_standalone_ucm_connector_rejected_in_prefill():
+    """A top-level standalone UCMConnector (not wrapped in MultiConnector) must fail loud in
+    prefill/decode roles instead of silently getting mooncake-style prefill/decode keys
+    injected into its inline config.
+    """
+    endpoint_config = _make_endpoint_config(dp_size=1, tp_size=4)
+    endpoint_config.role = "prefill"
+    endpoint_config.deploy_config.engine_config.set(
+        "kv_transfer_config",
+        {
+            "kv_connector": "UCMConnector",
+            "kv_role": "kv_both",
+            "kv_connector_module_path": "ucm.integration.vllm.ucm_connector",
+            "kv_connector_extra_config": json.loads(json.dumps(_UCM_INLINE)),
+        },
+    )
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    with pytest.raises(ValueError):
+        config.initialize()
+
+
+def test_ucm_as_transport_position_rejected():
+    """UCM placed as connectors[0] would silently get mooncake-style keys injected into its
+    inline config (connectors[0] is always processed as the transport) — reject loudly.
+    """
+    endpoint_config = _make_endpoint_config(dp_size=1, tp_size=4)
+    endpoint_config.role = "prefill"
+    endpoint_config.deploy_config.engine_config.set(
+        "kv_transfer_config",
+        {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {
+                "connectors": [
+                    _ucm_store(),
+                    {"kv_connector": "MooncakeConnectorV1", "kv_port": "20001", "kv_connector_extra_config": {}},
+                ]
+            },
+        },
+    )
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    with pytest.raises(ValueError, match=r"connectors\[1\]"):
+        config.initialize()
+
+
+def test_cross_node_overrides_placeholder_master_addr_and_node_rank():
+    """Runtime node_rank/master_dp_ip must override engine_config placeholders."""
+    endpoint_config = _make_endpoint_config(
+        nnodes=2,
+        master_port=7060,
+        node_rank=1,
+        master_dp_ip="192.168.66.62",
+    )
+    # User left static placeholders in engine_config; runtime values must win.
+    endpoint_config.deploy_config.engine_config.set("master_addr", "placeholder")
+    endpoint_config.deploy_config.engine_config.set("node_rank", 0)
+
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened.get("master_addr") == "192.168.66.62"
+    assert flattened.get("node_rank") == 1
+    assert flattened.get("headless") is True
+
+
+def test_cross_node_rank0_clears_stale_headless():
+    """Master must not keep a leftover headless=True from engine_config."""
+    endpoint_config = _make_endpoint_config(
+        nnodes=2,
+        master_port=7060,
+        node_rank=0,
+        master_dp_ip="192.168.66.62",
+    )
+    endpoint_config.deploy_config.engine_config.set("headless", True)
+
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened.get("node_rank") == 0
+    assert "headless" not in flattened
+
+
+def test_mooncake_connector_preserves_pp_layer_partition():
+    """Non-parallel keys such as pp_layer_partition must survive parallel injection."""
+    endpoint_config = _make_endpoint_config(dp_size=1, tp_size=16)
+    config = VLLMConfig(endpoint_config=endpoint_config)
+
+    kv_config = {
+        "kv_connector": "MooncakeLayerwiseConnector",
+        "kv_connector_extra_config": {
+            "prefill": {"pp_layer_partition": "41,37"},
+            "decode": {"pp_layer_partition": "78"},
+        },
+    }
+
+    config._process_mooncake_connector(kv_config, add_engine_id=False)
+
+    extra = kv_config["kv_connector_extra_config"]
+    # User-provided non-parallel keys preserved.
+    assert extra["prefill"]["pp_layer_partition"] == "41,37"
+    assert extra["decode"]["pp_layer_partition"] == "78"
+    # Parallel keys still injected.
+    assert extra["prefill"]["dp_size"] == 1
+    assert extra["prefill"]["tp_size"] == 16
+    assert "pp_size" in extra["prefill"]
+    assert "pp_size" in extra["decode"]
+
+
+def test_access_log_endpoints_excluded_by_default():
+    """Health/metrics are excluded from the vLLM access log unless user configures otherwise."""
+    endpoint_config = _make_endpoint_config()
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened["disable_access_log_for_endpoints"] == "/health,/metrics,/snapshot/health"
+    cli_args = config.get_cli_args()
+    assert cli_args[cli_args.index("--disable-access-log-for-endpoints") + 1] == "/health,/metrics,/snapshot/health"
+
+
+def test_access_log_endpoints_user_override_wins():
+    """A user-set access-log exclusion list overrides the default."""
+    endpoint_config = _make_endpoint_config()
+    endpoint_config.deploy_config.engine_config.set("disable_access_log_for_endpoints", "/ping")
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert flattened["disable_access_log_for_endpoints"] == "/ping"
+
+
+def test_access_log_endpoints_dash_style_user_override_wins():
+    """vLLM-native dash style key wins and must not duplicate the default into two args."""
+    endpoint_config = _make_endpoint_config()
+    endpoint_config.deploy_config.engine_config.set("disable-access-log-for-endpoints", "/v1/models")
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    config.initialize()
+    flattened = config._flatten_config()
+
+    assert "disable_access_log_for_endpoints" not in flattened
+    assert flattened["disable-access-log-for-endpoints"] == "/v1/models"
