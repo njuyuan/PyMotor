@@ -65,6 +65,13 @@ class RequestInfo(BaseModel):
         "scheduler's global fresh-load re-rank and logs matched/load for the committed endpoint. "
         "Keyed by (instance_id, endpoint_id) tuples, so excluded from serialization.",
     )
+    kv_affinity_pool: dict | None = Field(
+        default=None,
+        exclude=True,
+        description="Tenant-wide conductor `_pool` aggregate from /query: exclusive "
+        "NPU/CPU/Disk coverage of the max prefix available anywhere in the tenant. "
+        "Excluded from serialization.",
+    )
     api: str = Field(..., description="API need to be forwarded")
     entry_api: str = Field(
         default="",

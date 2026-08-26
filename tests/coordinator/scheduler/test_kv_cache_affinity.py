@@ -440,6 +440,54 @@ class TestKvCacheAffinityPolicy(unittest.TestCase):
             ),
             120,
         )
+        self.assertEqual(
+            KvCacheAffinityPolicy._weighted_matched_tokens(
+                {"XPU_blk": 2, "CPU_blk": 1, "DISK_blk": 0},
+                block_size=4,
+                w_npu=1.0,
+                w_cpu=1.0,
+                w_disk=0.0,
+            ),
+            12,
+        )
+
+    @patch('motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor')
+    @patch('motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager')
+    def test_select_endpoint_keeps_instance_hits_and_stashes_pool(
+        self, mock_tokenizer_manager, mock_query_conductor
+    ):
+        """/query returns per-node DP plus `_pool`; selection uses the node, pool is cached."""
+        ep = _make_endpoint(0, active_tokens=10.0)
+        mock_instance = Mock()
+        mock_instance.id = "inst"
+        mock_instance.endpoints = {"group": {0: ep}}
+        mock_instance.get_all_endpoints.return_value = (ep,)
+
+        mock_req_info = Mock()
+        mock_req_info.req_data = {"prompt": "hello"}
+
+        mock_tokenizer = Mock()
+        mock_tokenizer.encode.return_value = list(range(500))
+        mock_tokenizer_manager.return_value = mock_tokenizer
+
+        pool = {
+            "longest_matched": 256,
+            "matched_tokens": 256,
+            "npu_blocks": 1,
+            "cpu_blocks": 2,
+            "disk_blocks": 0,
+        }
+        mock_query_conductor.return_value = {
+            TENANT_ID: {
+                "vllm-prefill-inst": {"DP": {"0": 200}},
+                "_pool": pool,
+            }
+        }
+
+        result = KvCacheAffinityPolicy.select_endpoint_from_list([mock_instance], mock_req_info)
+        self.assertIsNotNone(result)
+        self.assertEqual(result[1].id, 0)
+        self.assertEqual(mock_req_info.kv_affinity_pool, pool)
 
     @patch('motor.coordinator.scheduler.policy.kv_cache_affinity.ConductorApiClient.query_conductor')
     @patch('motor.coordinator.scheduler.policy.kv_cache_affinity.TokenizerManager')

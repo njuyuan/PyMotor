@@ -78,6 +78,22 @@ struct MediumEnds {
     disk: u32,
 }
 
+impl MediumEnds {
+    /// Exclusive block counts with priority NPU > CPU > Disk.
+    fn exclusive_blocks(self) -> (u32, u32, u32) {
+        let npu = self.npu;
+        let cpu = self.cpu.saturating_sub(self.npu);
+        let disk = self.disk.saturating_sub(self.npu.max(self.cpu));
+        (npu, cpu, disk)
+    }
+
+    fn absorb(&mut self, other: MediumEnds) {
+        self.npu = self.npu.max(other.npu);
+        self.cpu = self.cpu.max(other.cpu);
+        self.disk = self.disk.max(other.disk);
+    }
+}
+
 /// Upstream-tier match breakpoint used to continue into the next lower tier.
 #[derive(Debug, Clone)]
 struct TierBreakpoint {
@@ -1060,11 +1076,11 @@ impl Indexer {
         }
 
         let mut instance_data: HashMap<String, InstanceMatchData> = HashMap::new();
+        let mut pool_ends = MediumEnds::default();
 
         for ((instance_id, dp_rank), ends) in medium_ends {
-            let npu = ends.npu;
-            let cpu = ends.cpu.saturating_sub(ends.npu);
-            let disk = ends.disk.saturating_sub(ends.npu.max(ends.cpu));
+            pool_ends.absorb(*ends);
+            let (npu, cpu, disk) = ends.exclusive_blocks();
             let covered = npu.saturating_add(cpu).saturating_add(disk);
 
             let dp_rank_str = dp_rank.to_string();
@@ -1080,10 +1096,17 @@ impl Indexer {
             imd.longest_matched = imd.dp.values().map(|d| d.matched_tokens).max().unwrap_or(0);
         }
 
+        let (npu, cpu, disk) = pool_ends.exclusive_blocks();
+        let pool = PoolMatchData::from_exclusive(npu, cpu, disk, block_size);
+
         let mut response = QueryResponse::default();
-        response
-            .tenants
-            .insert(tenant_id.to_string(), instance_data);
+        response.tenants.insert(
+            tenant_id.to_string(),
+            TenantMatchData {
+                instances: instance_data,
+                pool,
+            },
+        );
 
         Ok(response)
     }

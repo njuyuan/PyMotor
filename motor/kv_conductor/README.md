@@ -193,6 +193,13 @@ Coordinator                                  KV Conductor
       │            "disk_blocks": 0            │  <- exclusive Disk beyond max(NPU,CPU)
       │          }                             │
       │        }                               │
+      │      },                                │
+      │      "_pool": {                        │  <- tenant-wide max-end exclusive hit
+      │        "longest_matched": 640,         │
+      │        "matched_tokens": 640,          │
+      │        "npu_blocks": 3,                │
+      │        "cpu_blocks": 2,                │
+      │        "disk_blocks": 0                │
       │      }                                 │
       │    }                                   │
       │  }                                     │
@@ -208,12 +215,14 @@ Coordinator                                  KV Conductor
    - `disk_blocks = max(0, disk_end - max(npu_end, cpu_end))`
 3. `matched_tokens = (npu + cpu + disk) × block_size`（未加权覆盖）
 4. `longest_matched = max(各 DP matched_tokens)`
+5. `_pool`：对各 DP 的绝对终点取 max，再按同一互斥规则切分（集群整体命中）
 
 | 字段 | 含义 |
 |------|------|
 | `npu_blocks` / `cpu_blocks` / `disk_blocks` | 该 DP 互斥真实命中块数（同前缀副本只归最高优先级介质） |
 | `matched_tokens` | 互斥块数之和 × `block_size`（真实覆盖长度） |
 | `longest_matched` | 该实例所有 DP 的 `matched_tokens` 最大值 |
+| `_pool` | 租户内所有实例/DP 的最大覆盖终点再互斥切分；字段与 DP 条目相同 |
 
 调度器读取 `DP[<dp_rank>]` 的 `*_blocks`，按 `scheduler_config.kv_affinity`
 中的 `w_npu/w_cpu/w_disk`（默认 `1.0/1.0/0.0`）加权后再算亲和分（见亲和性调度文档）。

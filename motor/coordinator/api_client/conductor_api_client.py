@@ -22,6 +22,8 @@ from motor.config.coordinator import CoordinatorConfig
 
 
 TENANT_ID = "default"
+# Reserved conductor /query key for the tenant-wide pool aggregate.
+POOL_QUERY_KEY = "_pool"
 logger = get_logger(__name__)
 # Roles whose KV events should be registered with the conductor.
 _KVA_ROLES = frozenset({PDRole.ROLE_P, PDRole.ROLE_U})
@@ -56,6 +58,20 @@ def conductor_instance_id(instance: Instance) -> str:
     if instance.role == PDRole.ROLE_U:
         return f"vllm-union-{instance.id}"
     return f"vllm-prefill-{instance.id}"
+
+
+def split_conductor_tenant(tenant: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Split a /query tenant map into per-instance hits and the `_pool` aggregate.
+
+    Instance keys are unchanged. `_pool` is the tenant-wide exclusive partition
+    of max coverage ends (NPU > CPU > Disk) and is never used as an instance id.
+    """
+    if not isinstance(tenant, dict):
+        return {}, {}
+    pool = tenant.get(POOL_QUERY_KEY)
+    pool_data = pool if isinstance(pool, dict) else {}
+    instances = {key: value for key, value in tenant.items() if key != POOL_QUERY_KEY}
+    return instances, pool_data
 
 
 class ConductorApiClient:

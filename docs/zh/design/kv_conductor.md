@@ -54,6 +54,8 @@
 `matched_tokens = (npu + cpu + disk) × block_size`（未加权真实覆盖）。亲和性评分由
 Coordinator 调度器（`kv_cache_affinity`）按 `*_blocks` 与配置项
 `scheduler_config.kv_affinity.w_npu/w_cpu/w_disk`（默认 `1.0/1.0/0.0`）加权后完成。
+同一 tenant 的 `/query` 响应在实例条目之外带 `_pool`：对各 DP 绝对终点取 max 后再做
+同样的互斥切分，表示池中整体可用前缀（调度仍按各实例 `DP` 选点）。
 
 ---
 

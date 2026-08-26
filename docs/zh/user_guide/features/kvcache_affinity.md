@@ -317,6 +317,13 @@ hash_block_size = 512
           "disk_blocks": 0
         }
       }
+    },
+    "_pool": {
+      "longest_matched": 640,
+      "matched_tokens": 640,
+      "npu_blocks": 3,
+      "cpu_blocks": 2,
+      "disk_blocks": 0
     }
   }
 }
@@ -327,6 +334,7 @@ hash_block_size = 512
 | `npu_blocks` / `cpu_blocks` / `disk_blocks` | 互斥真实命中块数（优先级 NPU > CPU > Disk；同前缀副本只归最高层） |
 | `matched_tokens` | `(npu + cpu + disk) × block_size`（未加权真实覆盖） |
 | `longest_matched` | 实例内各 DP `matched_tokens` 的最大值 |
+| `_pool` | 租户内所有实例/DP 的最大覆盖终点再按同一互斥规则切分（整体命中）；调度仍读各实例 `DP` |
 
 匹配方式：
 

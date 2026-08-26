@@ -202,6 +202,11 @@ matched_tokens = (npu + cpu + disk) × block_size   # unweighted coverage
 longest_matched = max(matched_tokens over DP ranks)
 ```
 
+`_pool` (reserved tenant-map key, sibling of instance IDs) applies the same
+exclusive partition to the **max** `npu_end` / `cpu_end` / `disk_end` across
+every instance/DP in the tenant. Scheduler ranking still reads per-instance
+`DP`; Coordinator stashes `_pool` on `req_info.kv_affinity_pool`.
+
 The conductor reports **raw coverage**, not weighted scores — the old
 `--hbm-weight/--cpu-weight/--disk-weight` CLI flags and `total_score`
 response field no longer exist. Coordinator `kv_cache_affinity` applies tier
@@ -425,7 +430,7 @@ Indexer.query(model, tenant, token_ids, block_size)
       per-DP exclusive *_blocks (NPU > CPU > Disk)
       matched_tokens = (npu + cpu + disk) × block_size
       (no server-side weighting — Coordinator applies kv_affinity)
-      Group by: tenant → instance → DP
+      Group by: tenant → instance → DP, plus tenant `_pool`
 ```
 
 **Response shape:**
@@ -441,6 +446,13 @@ Indexer.query(model, tenant, token_ids, block_size)
         "cpu_blocks": 0,
         "disk_blocks": 0
       }}
+    },
+    "_pool": {
+      "longest_matched": 384,
+      "matched_tokens": 384,
+      "npu_blocks": 3,
+      "cpu_blocks": 0,
+      "disk_blocks": 0
     }
   }
 }
@@ -450,6 +462,8 @@ Example assumes exclusive `npu_blocks=3`, `block_size=128` → coverage `matched
 Coordinator affinity re-weights `*_blocks` via `scheduler_config.kv_affinity`.
 Each `DpBlocks` object carries `matched_tokens` (cached prefix length in
 tokens) and exclusive `npu_blocks` / `cpu_blocks` / `disk_blocks` raw counts.
+`_pool` is the same exclusive partition applied to the max coverage end of
+each medium across the tenant.
 
 ---
 

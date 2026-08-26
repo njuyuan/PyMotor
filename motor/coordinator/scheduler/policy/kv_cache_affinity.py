@@ -32,6 +32,7 @@ from motor.coordinator.api_client.conductor_api_client import (
     ConductorApiClient,
     TENANT_ID,
     conductor_instance_id,
+    split_conductor_tenant,
 )
 from motor.coordinator.scheduler.policy.utils import (
     preprocess_input,
@@ -173,6 +174,7 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
         encoded_ids = KvCacheAffinityPolicy._ensure_token_ids(req_info)
 
         block_size = KvCacheAffinityPolicy._conductor_block_size()
+        pool: dict = {}
         if block_size > 0 and len(encoded_ids) < block_size:
             # Sub-block prompt: the indexer hashes only whole blocks, so a query can only ever
             # report a zero match. Skip the blocking HTTP round-trip and rank against an all-zero
@@ -181,14 +183,17 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
             tenant = {conductor_instance_id(inst): {"DP": {}} for inst in instances}
         else:
             rsp = ConductorApiClient.query_conductor(instances, encoded_ids)
-            tenant = rsp.get(TENANT_ID, None)
-            if tenant is None:
+            tenant_raw = rsp.get(TENANT_ID, None)
+            if tenant_raw is None:
                 logger.warning(
                     "kv_cache_affinity: conductor query returned no tenant data (tenant_id=%s, instances=%d)",
                     TENANT_ID,
                     len(instances),
                 )
                 return None
+            tenant, pool = split_conductor_tenant(tenant_raw)
+
+        KvCacheAffinityPolicy._stash_pool_match(req_info, pool)
 
         if mode == KV_AFFINITY_MODE_LOAD_GATED:
             topn = load_gate_topn if (load_gate_topn and load_gate_topn > 0) else _DEFAULT_LOAD_GATE_TOPN
@@ -345,9 +350,9 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
         ``matched_tokens`` (or a plain int) when blocks are unavailable.
         """
         if isinstance(matched_raw, dict):
-            npu = matched_raw.get("npu_blocks")
-            cpu = matched_raw.get("cpu_blocks")
-            disk = matched_raw.get("disk_blocks")
+            npu = matched_raw.get("npu_blocks", matched_raw.get("XPU_blk"))
+            cpu = matched_raw.get("cpu_blocks", matched_raw.get("CPU_blk"))
+            disk = matched_raw.get("disk_blocks", matched_raw.get("DISK_blk"))
             if npu is not None or cpu is not None or disk is not None:
                 if block_size > 0:
                     effective = float(npu or 0) * w_npu + float(cpu or 0) * w_cpu + float(disk or 0) * w_disk
@@ -427,6 +432,16 @@ class KvCacheAffinityPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
             }
         except Exception as e:  # pragma: no cover - req_info may be immutable in some callers
             logger.debug("Could not cache kv_affinity_debug on req_info: %s", e)
+
+    @staticmethod
+    def _stash_pool_match(req_info: RequestInfo | None, pool: dict) -> None:
+        """Cache the tenant-wide `_pool` aggregate on ``req_info`` (best-effort)."""
+        if req_info is None:
+            return
+        try:
+            req_info.kv_affinity_pool = dict(pool) if pool else {}
+        except Exception as e:  # pragma: no cover - req_info may be immutable in some callers
+            logger.debug("Could not cache kv_affinity_pool on req_info: %s", e)
 
     @staticmethod
     def _select_with_load(

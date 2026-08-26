@@ -20,6 +20,8 @@ from motor.coordinator.api_client.conductor_api_client import (
     TENANT_ID,
     ConductorApiClient,
     conductor_instance_id,
+    split_conductor_tenant,
+    POOL_QUERY_KEY,
 )
 
 # ------------------------------------------------------------------
@@ -110,6 +112,26 @@ class TestConductorInstanceId:
     def test_role_d_falls_to_prefill_prefix(self):
         inst = _make_instance(inst_id=9, role=PDRole.ROLE_D)
         assert conductor_instance_id(inst) == "vllm-prefill-9"
+
+
+class TestSplitConductorTenant:
+    def test_splits_pool_from_instances(self):
+        tenant = {
+            "vllm-prefill-1": {"longest_matched": 128, "DP": {"0": 128}},
+            POOL_QUERY_KEY: {"longest_matched": 256, "cpu_blocks": 2, "npu_blocks": 1},
+        }
+        instances, pool = split_conductor_tenant(tenant)
+        assert "vllm-prefill-1" in instances
+        assert POOL_QUERY_KEY not in instances
+        assert pool["longest_matched"] == 256
+        assert pool["cpu_blocks"] == 2
+
+    def test_empty_and_non_dict(self):
+        assert split_conductor_tenant(None) == ({}, {})
+        assert split_conductor_tenant("bad") == ({}, {})
+        instances, pool = split_conductor_tenant({"vllm-prefill-1": {"DP": {}}})
+        assert instances == {"vllm-prefill-1": {"DP": {}}}
+        assert pool == {}
 
 
 # ------------------------------------------------------------------

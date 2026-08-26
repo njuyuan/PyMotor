@@ -52,6 +52,9 @@ fn test_indexer_get_or_create_and_query() {
         (dp0.npu_blocks + dp0.cpu_blocks + dp0.disk_blocks) * 4
     );
     assert_eq!(imd.longest_matched, dp0.matched_tokens);
+    assert_eq!(tenant.pool.npu_blocks, dp0.npu_blocks);
+    assert_eq!(tenant.pool.cpu_blocks, 0);
+    assert_eq!(tenant.pool.matched_tokens, dp0.matched_tokens);
 }
 
 #[test]
@@ -209,6 +212,9 @@ fn test_cpu_continuation_from_hbm_breakpoint() {
     assert_eq!(dp0.disk_blocks, 0);
     assert_eq!(dp0.matched_tokens, 3 * 4);
     assert_eq!(resp.tenants["t1"]["inst-1"].longest_matched, 12);
+    assert_eq!(resp.tenants["t1"].pool.npu_blocks, 2);
+    assert_eq!(resp.tenants["t1"].pool.cpu_blocks, 1);
+    assert_eq!(resp.tenants["t1"].pool.matched_tokens, 12);
 }
 
 #[test]
@@ -1015,4 +1021,111 @@ fn test_disk_only_coverage_matched_tokens() {
     assert_eq!(dp0.cpu_blocks, 0);
     assert_eq!(dp0.disk_blocks, 1);
     assert_eq!(dp0.matched_tokens, 4);
+    assert_eq!(resp.tenants["t1"].pool.disk_blocks, 1);
+    assert_eq!(resp.tenants["t1"].pool.matched_tokens, 4);
+}
+
+#[test]
+fn test_pool_aggregate_across_instances() {
+    let indexer = Indexer::new();
+    let entry = indexer.get_or_create("model-pool", "default");
+
+    let tokens: Vec<i64> = (0..12).collect();
+    let hashes = compute_block_hash_for_seq(&tokens, 4);
+    assert_eq!(hashes.len(), 3);
+
+    // Node A HBM: first prefix block only.
+    let wk_a = WorkerKey {
+        instance_id: "inst-a".into(),
+        backend_id: "inst-a".into(),
+        dp_rank: 0,
+        medium: StorageMedium::Npu,
+    };
+    entry
+        .apply_event(
+            &wk_a,
+            &KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: None,
+                start_position: None,
+                blocks: vec![KvCacheStoredBlockData {
+                    block_hash: 100,
+                    tokens_hash: hashes[0].0,
+                }],
+            }),
+        )
+        .unwrap();
+
+    // Node B HBM: two-block prefix.
+    let wk_b = WorkerKey {
+        instance_id: "inst-b".into(),
+        backend_id: "inst-b".into(),
+        dp_rank: 0,
+        medium: StorageMedium::Npu,
+    };
+    entry
+        .apply_event(
+            &wk_b,
+            &KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: None,
+                start_position: None,
+                blocks: vec![
+                    KvCacheStoredBlockData {
+                        block_hash: 200,
+                        tokens_hash: hashes[0].0,
+                    },
+                    KvCacheStoredBlockData {
+                        block_hash: 201,
+                        tokens_hash: hashes[1].0,
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+
+    // CPU on A continues from A's HBM breakpoint through the remaining query.
+    let wk_cpu_a = WorkerKey {
+        instance_id: "inst-a".into(),
+        backend_id: "pool".into(),
+        dp_rank: 0,
+        medium: StorageMedium::Cpu,
+    };
+    entry
+        .apply_event(
+            &wk_cpu_a,
+            &KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: Some(100),
+                start_position: None,
+                blocks: vec![
+                    KvCacheStoredBlockData {
+                        block_hash: 300,
+                        tokens_hash: hashes[1].0,
+                    },
+                    KvCacheStoredBlockData {
+                        block_hash: 301,
+                        tokens_hash: hashes[2].0,
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+
+    let resp = indexer.query("model-pool", "default", &tokens, 4).unwrap();
+    let tenant = &resp.tenants["default"];
+
+    assert_eq!(tenant["inst-a"].dp["0"].npu_blocks, 1);
+    assert_eq!(tenant["inst-a"].dp["0"].cpu_blocks, 2);
+    assert_eq!(tenant["inst-b"].dp["0"].npu_blocks, 2);
+    assert_eq!(tenant["inst-b"].dp["0"].cpu_blocks, 0);
+
+    // Pool takes max ends (npu=2, cpu=3) then exclusive-partitions: 2 / 1 / 0.
+    assert_eq!(tenant.pool.npu_blocks, 2);
+    assert_eq!(tenant.pool.cpu_blocks, 1);
+    assert_eq!(tenant.pool.disk_blocks, 0);
+    assert_eq!(tenant.pool.matched_tokens, 12);
+    assert_eq!(tenant.pool.longest_matched, 12);
+
+    let json = serde_json::to_value(&resp).unwrap();
+    assert_eq!(json["default"]["_pool"]["npu_blocks"], 2);
+    assert_eq!(json["default"]["_pool"]["cpu_blocks"], 1);
+    assert_eq!(json["default"]["inst-a"]["DP"]["0"]["npu_blocks"], 1);
 }
