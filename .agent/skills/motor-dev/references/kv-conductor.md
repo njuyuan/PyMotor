@@ -181,26 +181,36 @@ Each `Block` node:
 
 ### CPU/Disk: FxHashMap (Flat)
 
-**Why flat:** Pool blocks (CPU/Disk) are isolated single blocks — there is no chain relationship between consecutive blocks. The only question is "does any worker have this block cached?" A flat `tokens_hash → {workers}` map suffices and avoids tree overhead.
+**Why flat membership for lookup:** Pool blocks are readable from any node.
+The index maps `tokens_hash → workers`. The query walks the request in order
+and stops at the first hash no tenant pool worker owns; a DP then reports
+local hits inside that contiguous prefix.
 
 ```rust
-cpu_blocks:  Arc<RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>>
-disk_blocks: Arc<RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>>
+by_hash: RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>
 ```
 
-**Parallel optimization:** When query hashes exceed `FLAT_PAR_THRESHOLD` (4096), CPU and Disk lookups run in parallel via `rayon::join`.
+`store_blocks` / `remove_blocks` / `clear_worker` keep `by_hash` in sync with
+the continuation-edge map.
 
 ### Scoring Model
 
-Per DP, Conductor exclusive-partitions absolute coverage ends (NPU > CPU > Disk):
+Per DP, Conductor walks after the HBM prefix and exclusive-partitions inside
+the contiguous tenant-wide pool window (NPU > CPU > Disk):
 
 ``` text
+pool_end    = first index >= npu_end missing from the tenant CPU/Disk union
 npu_blocks  = npu_end
-cpu_blocks  = max(0, cpu_end - npu_end)
-disk_blocks = max(0, disk_end - max(npu_end, cpu_end))
+cpu_blocks  = |local cpu indices in [npu_end, pool_end)|
+disk_blocks = |local disk indices in [npu_end, pool_end) not in cpu|
 matched_tokens = (npu + cpu + disk) × block_size   # unweighted coverage
 longest_matched = max(matched_tokens over DP ranks)
 ```
+
+`_pool` (reserved tenant-map key, sibling of instance IDs) takes `max(npu_end)`
+and the same contiguous walk on the union of CPU/Disk indices, then applies
+the same exclusive split. Scheduler ranking still reads per-instance
+`DP`; Coordinator stashes `_pool` on `req_info.kv_affinity_pool`.
 
 The conductor reports **raw coverage**, not weighted scores — the old
 `--hbm-weight/--cpu-weight/--disk-weight` CLI flags and `total_score`
@@ -416,16 +426,18 @@ Indexer.query(model, tenant, token_ids, block_size)
   │   Workers that drop out get their match depth recorded.
   │   → {WorkerKey(w1): depth=3, WorkerKey(w2): depth=1}
   │
-  ├─ CPU flat lookup (sequential or parallel based on FLAT_PAR_THRESHOLD)
-  │   For each hash: if cpu_blocks[hash] → add score per worker
+  ├─ CPU membership lookup
+  │   For each hash: if by_hash[hash] → record query index on those workers
   │
-  ├─ Disk flat lookup (same pattern)
+  ├─ Disk membership lookup (same pattern)
   │
-  └─ Score aggregation (build_response):
-      per-DP exclusive *_blocks (NPU > CPU > Disk)
+  └─ Sequential pool gate (build_response):
+      pool_union = union of all CPU/Disk indices
+      per-DP: walk from npu; stop at first index missing from pool_union;
+      count local hits inside that window; exclusive *_blocks
       matched_tokens = (npu + cpu + disk) × block_size
       (no server-side weighting — Coordinator applies kv_affinity)
-      Group by: tenant → instance → DP
+      `_pool` = same walk from max(npu) on the union
 ```
 
 **Response shape:**
@@ -441,6 +453,13 @@ Indexer.query(model, tenant, token_ids, block_size)
         "cpu_blocks": 0,
         "disk_blocks": 0
       }}
+    },
+    "_pool": {
+      "longest_matched": 384,
+      "matched_tokens": 384,
+      "npu_blocks": 3,
+      "cpu_blocks": 0,
+      "disk_blocks": 0
     }
   }
 }
@@ -448,8 +467,10 @@ Indexer.query(model, tenant, token_ids, block_size)
 
 Example assumes exclusive `npu_blocks=3`, `block_size=128` → coverage `matched_tokens=384`.
 Coordinator affinity re-weights `*_blocks` via `scheduler_config.kv_affinity`.
-Each `DpBlocks` object carries `matched_tokens` (cached prefix length in
+Each `DpBlocks` object carries `matched_tokens` (coverage length in
 tokens) and exclusive `npu_blocks` / `cpu_blocks` / `disk_blocks` raw counts.
+`_pool` is the contiguous prefix of the tenant CPU/Disk union after
+`max(npu)`, exclusive-partitioned the same way.
 
 ---
 

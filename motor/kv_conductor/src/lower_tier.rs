@@ -18,22 +18,19 @@
 // (http://license.coscl.org.cn/MulanPSL2). Redistribution of this file must
 // still comply with Apache License 2.0.
 
-//! Lower-tier (CPU / Disk) continuation-edge index.
+//! Lower-tier (CPU / Disk) index.
 //!
 //! Derived from NVIDIA Dynamo kv-router `LowerTierIndexer`
 //! (`lib/kv-router/src/indexer/lower_tier.rs`, Apache-2.0). See
 //! `THIRD_PARTY_NOTICES.md`.
 //!
-//! Stores worker ownership over shared continuation edges:
-//! ``(parent_sequence_hash, local_hash) -> child_sequence_hash``.
-//!
-//! Unlike the HBM radix tree, this index does **not** score from root by
-//! default. Queries continue from caller-provided per-worker continuation
-//! points (HBM → CPU; max(HBM, CPU) → Disk) and count how many
-//! **consecutive** lower-tier blocks are present. The caller also issues an
-//! unconditional root-walk candidate per worker owning the first edge, so a
-//! longer full replica on this tier is never hidden by a shorter upstream
-//! hit; the walk keeps the candidate with the farthest absolute end.
+//! Stores worker ownership over shared continuation edges
+//! ``(parent_sequence_hash, local_hash) -> child_sequence_hash`` for
+//! two-phase offload/pool ingest and O(1) remove. A parallel
+//! ``tokens_hash → workers`` map serves the query path: pooled KV is
+//! readable from any node. The lookup answers whether a worker holds a
+//! given content hash; the query path then walks the request in order and
+//! stops at the first hash no worker in the tenant pool owns.
 
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -196,6 +193,8 @@ pub struct LowerTierIndexer {
     edges: RwLock<FxHashMap<TransitionKey, EdgeOwnersEntry>>,
     /// Per-worker reverse lookup: ``block_hash ->TransitionKey`` for O(1) remove.
     worker_blocks: RwLock<FxHashMap<WorkerKey, FxHashMap<SequenceBlockHash, TransitionKey>>>,
+    /// ``tokens_hash → workers`` for membership lookup.
+    by_hash: RwLock<FxHashMap<LocalBlockHash, WorkerSet>>,
 }
 
 impl LowerTierIndexer {
@@ -225,18 +224,20 @@ impl LowerTierIndexer {
             .unwrap_or_default()
     }
 
-    /// Insert a stored chain as continuation edges.
+    /// Insert a stored chain as continuation edges and membership hashes.
     pub fn store_blocks(&self, worker: &WorkerKey, store_data: &KvCacheStoreData) {
         let mut parent_hash = store_data.parent_hash.map(SequenceBlockHash);
         let mut worker_blocks = self.worker_blocks.write();
         let worker_map = worker_blocks.entry(worker.clone()).or_default();
         let mut edges = self.edges.write();
+        let mut by_hash = self.by_hash.write();
 
         for block in &store_data.blocks {
             let child = SequenceBlockHash(block.block_hash);
+            let local_hash = LocalBlockHash(block.tokens_hash);
             let key = TransitionKey {
                 parent_hash,
-                local_hash: LocalBlockHash(block.tokens_hash),
+                local_hash,
             };
 
             // Conflicting reverse mapping for the same block_hash ->stop chain.
@@ -260,6 +261,10 @@ impl LowerTierIndexer {
             }
 
             worker_map.insert(child, key);
+            by_hash
+                .entry(local_hash)
+                .or_default()
+                .insert(worker.clone());
             parent_hash = Some(child);
         }
     }
@@ -271,6 +276,7 @@ impl LowerTierIndexer {
             return;
         };
         let mut edges = self.edges.write();
+        let mut by_hash = self.by_hash.write();
 
         for &h in block_hashes {
             let seq = SequenceBlockHash(h);
@@ -281,6 +287,10 @@ impl LowerTierIndexer {
                 if edge.remove(worker) {
                     edges.remove(&key);
                 }
+            }
+            let still_owns = worker_map.values().any(|k| k.local_hash == key.local_hash);
+            if !still_owns {
+                Self::forget_hash_owner(&mut by_hash, worker, key.local_hash);
             }
         }
 
@@ -296,13 +306,61 @@ impl LowerTierIndexer {
             return;
         };
         let mut edges = self.edges.write();
+        let mut by_hash = self.by_hash.write();
         for (_, key) in worker_map {
             if let Some(edge) = edges.get_mut(&key) {
                 if edge.remove(worker) {
                     edges.remove(&key);
                 }
             }
+            Self::forget_hash_owner(&mut by_hash, worker, key.local_hash);
         }
+    }
+
+    fn forget_hash_owner(
+        by_hash: &mut FxHashMap<LocalBlockHash, WorkerSet>,
+        worker: &WorkerKey,
+        local_hash: LocalBlockHash,
+    ) {
+        let Some(owners) = by_hash.get_mut(&local_hash) else {
+            return;
+        };
+        owners.remove(worker);
+        if owners.is_empty() {
+            by_hash.remove(&local_hash);
+        }
+    }
+
+    /// Workers that currently own ``tokens_hash`` on this tier.
+    pub fn owners_of(&self, local_hash: LocalBlockHash) -> Vec<WorkerKey> {
+        self.by_hash
+            .read()
+            .get(&local_hash)
+            .map(|owners| owners.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Per-worker query indices whose ``tokens_hash`` is present on that worker.
+    ///
+    /// The caller walks those indices in request order and stops at the first
+    /// hash no tenant pool worker owns; local hits are reported only inside
+    /// that contiguous prefix.
+    pub fn query_membership(
+        &self,
+        local_hashes: &[LocalBlockHash],
+    ) -> FxHashMap<WorkerKey, FxHashSet<u32>> {
+        let by_hash = self.by_hash.read();
+        let mut hits: FxHashMap<WorkerKey, FxHashSet<u32>> = FxHashMap::default();
+        for (i, hash) in local_hashes.iter().enumerate() {
+            let Some(owners) = by_hash.get(hash) else {
+                continue;
+            };
+            let idx = i as u32;
+            for owner in owners {
+                hits.entry(owner.clone()).or_default().insert(idx);
+            }
+        }
+        hits
     }
 
     /// Look up `(parent_hash, tokens_hash)` for an engine `block_hash` owned
@@ -511,5 +569,59 @@ mod tests {
         let hits = idx.query_contiguous_hits(&[LocalBlockHash(11), LocalBlockHash(12)], &conts);
         assert_eq!(hits.get(&a).map(|h| h.count), Some(0));
         assert_eq!(hits.get(&b).map(|h| h.count), Some(2));
+    }
+
+    #[test]
+    fn membership_counts_holes() {
+        let idx = LowerTierIndexer::new();
+        let w = worker("w1");
+        // Stored chain is A, B, F (local 11, 12, 15) — D is absent.
+        idx.store_blocks(&w, &store(None, &[(101, 11), (102, 12), (105, 15)]));
+
+        let hits = idx.query_membership(&[
+            LocalBlockHash(11),
+            LocalBlockHash(12),
+            LocalBlockHash(13),
+            LocalBlockHash(14),
+            LocalBlockHash(15),
+        ]);
+        let indices = hits.get(&w).expect("worker should hit");
+        assert_eq!(indices.len(), 3);
+        assert!(indices.contains(&0));
+        assert!(indices.contains(&1));
+        assert!(indices.contains(&4));
+        assert!(!indices.contains(&2));
+        assert!(!indices.contains(&3));
+    }
+
+    #[test]
+    fn membership_drops_removed_hash() {
+        let idx = LowerTierIndexer::new();
+        let w = worker("w1");
+        idx.store_blocks(&w, &store(None, &[(101, 11), (102, 12), (103, 13)]));
+        idx.remove_blocks(&w, &[102]);
+
+        let hits =
+            idx.query_membership(&[LocalBlockHash(11), LocalBlockHash(12), LocalBlockHash(13)]);
+        let indices = hits.get(&w).expect("worker should hit remaining hashes");
+        assert_eq!(indices.len(), 2);
+        assert!(indices.contains(&0));
+        assert!(indices.contains(&2));
+        assert!(!indices.contains(&1));
+        assert!(idx.owners_of(LocalBlockHash(12)).is_empty());
+    }
+
+    #[test]
+    fn membership_shared_owner_survives_other_remove() {
+        let idx = LowerTierIndexer::new();
+        let a = worker("a");
+        let b = worker("b");
+        idx.store_blocks(&a, &store(None, &[(101, 11)]));
+        idx.store_blocks(&b, &store(None, &[(101, 11)]));
+        idx.remove_blocks(&a, &[101]);
+
+        let hits = idx.query_membership(&[LocalBlockHash(11)]);
+        assert!(!hits.contains_key(&a));
+        assert_eq!(hits.get(&b).map(|s| s.len()), Some(1));
     }
 }

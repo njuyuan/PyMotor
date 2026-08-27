@@ -86,7 +86,9 @@ TTL 清理由后台周期任务完成，ingest 路径不再执行惰性全量扫
 
 ## 功能
 
-KV Conductor 维护三层存储介质的 KV Cache 索引，按绝对覆盖终点做互斥切分后
+KV Conductor 维护三层存储介质的 KV Cache 索引：HBM 按前缀匹配，CPU/Disk 按
+请求顺序在全局池化上连续走查（本节点只报告该前缀里本地持有的块），再按
+NPU > CPU > Disk 对下标互斥切分后
 返回各介质 `*_blocks` 与未加权覆盖长度 `matched_tokens`；介质亲和权重由
 Coordinator 调度器（`kv_affinity_w_*`）在计分时应用。
 
@@ -154,11 +156,8 @@ Engine Worker           Pool Master               KV Conductor
       │                      │                      │   tier remove) -> Disk index
 ```
 
-- **索引结构**：`LowerTierIndexer`，按 `(parent_seq_hash, tokens_hash)` 记录 continuation edge
-- **匹配语义**：
-  - CPU：从 HBM 断点续查；root 链（首块副本）无条件走——更长副本不会被上游较短命中掩盖
-  - Disk：从 `max(HBM, CPU)` 断点续查（CPU 更长时优先接 CPU）；root 链同 CPU 层无条件走
-- **连续匹配**：走到第一个缺失边即停；同一 worker 多条候选链（root + 断点）取绝对终点最远者
+- **索引结构**：`LowerTierIndexer`，ingest 记 continuation edge，查询用 `tokens_hash → workers`
+- **匹配语义**：按请求顺序走，全局池化（任意节点）有该块则继续、否则终止；全局有之后若本节点也有则计入本地 `cpu_blocks` / `disk_blocks`
 - **content 保留**：pool 确认后始终保留 `(tokens_hash, parent_hash)`（无需配置），跨 tier 移除存活，CPU 已驱逐后、保留窗口（300s TTL）内仍可解析 Disk store；窗口关闭自动清除，内存有界（条目为 tier 数据拷贝 + 短暂迁移残留）。未确认的 offload **无 TTL、无硬容量上限**，随未确认块增长，仅在匹配成功或引擎驱逐时清除
 
 各后端的 CPU/Disk 适配差异：
@@ -171,7 +170,7 @@ Engine Worker           Pool Master               KV Conductor
 
 ### 查询
 
-Coordinator 发起查询，conductor 汇总三层介质的**连续匹配 block 数**：
+Coordinator 发起查询，conductor 汇总 HBM 前缀与全局连续池化命中：
 
 ```text
 Coordinator                                  KV Conductor
@@ -189,10 +188,17 @@ Coordinator                                  KV Conductor
       │          "0": {                        │
       │            "matched_tokens": 640,      │  <- exclusive sum × block_size
       │            "npu_blocks": 3,            │  <- exclusive NPU blocks
-      │            "cpu_blocks": 2,            │  <- exclusive CPU beyond NPU
-      │            "disk_blocks": 0            │  <- exclusive Disk beyond max(NPU,CPU)
+      │            "cpu_blocks": 2,            │  <- exclusive CPU indices beyond NPU
+      │            "disk_blocks": 0            │  <- exclusive Disk indices beyond NPU/CPU
       │          }                             │
       │        }                               │
+      │      },                                │
+      │      "_pool": {                        │  <- contiguous tenant-pool prefix
+      │        "longest_matched": 640,         │
+      │        "matched_tokens": 640,          │
+      │        "npu_blocks": 3,                │
+      │        "cpu_blocks": 2,                │
+      │        "disk_blocks": 0                │
       │      }                                 │
       │    }                                   │
       │  }                                     │
@@ -201,19 +207,22 @@ Coordinator                                  KV Conductor
 
 字段计算（每 DP / rank）：
 
-1. 收集各介质绝对覆盖终点 `npu_end` / `cpu_end` / `disk_end`
-2. 互斥切分（优先级 NPU > CPU > Disk）：
+1. HBM：最长连续前缀长度 `npu_end`
+2. 租户 CPU/Disk 并集：各请求下标是否被任意节点持有
+3. 从 `npu_end` 起顺序走：全局并集有该下标则继续，否则终止，得到窗口 `[npu_end, pool_end)`
+4. 窗口内本 DP 持有的下标，按 NPU > CPU > Disk 互斥：
    - `npu_blocks = npu_end`
-   - `cpu_blocks = max(0, cpu_end - npu_end)`
-   - `disk_blocks = max(0, disk_end - max(npu_end, cpu_end))`
-3. `matched_tokens = (npu + cpu + disk) × block_size`（未加权覆盖）
-4. `longest_matched = max(各 DP matched_tokens)`
+   - `cpu_blocks` / `disk_blocks` = 窗口内本 DP 的 CPU/Disk 命中数
+5. `matched_tokens = (npu + cpu + disk) × block_size`（未加权覆盖）
+6. `longest_matched = max(各 DP matched_tokens)`
+7. `_pool`：从 `max(npu_end)` 对全局并集做同样的连续走查后再互斥（集群整体连续命中）
 
 | 字段 | 含义 |
 |------|------|
-| `npu_blocks` / `cpu_blocks` / `disk_blocks` | 该 DP 互斥真实命中块数（同前缀副本只归最高优先级介质） |
+| `npu_blocks` / `cpu_blocks` / `disk_blocks` | 该 DP 互斥真实命中块数（同一请求下标只归最高优先级介质） |
 | `matched_tokens` | 互斥块数之和 × `block_size`（真实覆盖长度） |
 | `longest_matched` | 该实例所有 DP 的 `matched_tokens` 最大值 |
+| `_pool` | 租户内 HBM 前缀 max + 全局池化连续并集前缀再互斥切分；字段与 DP 条目相同 |
 
 调度器读取 `DP[<dp_rank>]` 的 `*_blocks`，按 `scheduler_config.kv_affinity`
 中的 `w_npu/w_cpu/w_disk`（默认 `1.0/1.0/0.0`）加权后再算亲和分（见亲和性调度文档）。

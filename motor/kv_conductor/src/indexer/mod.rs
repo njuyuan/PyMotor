@@ -13,12 +13,13 @@
 //! Each `IndexerEntry` manages:
 //!
 //! - **HBM tree** (`hbm_tree`) — prefix-chain radix tree for NPU blocks.
-//! - **CPU / Disk continuation indexes** (`cpu_tiers` / `disk_tiers`) —
-//!   ``(parent_seq_hash, tokens_hash) → child`` edges (see `lower_tier`
-//!   and `THIRD_PARTY_NOTICES.md`). CPU continues from the HBM
-//!   breakpoint; Disk continues from ``max(HBM, CPU)`` (CPU preferred
-//!   when it extends further). Root chains are walked unconditionally so
-//!   longer lower-tier replicas are never hidden by shorter upstream hits.
+//! - **CPU / Disk indexes** (`cpu_tiers` / `disk_tiers`) —
+//!   continuation edges for two-phase ingest (see `lower_tier` and
+//!   `THIRD_PARTY_NOTICES.md`) plus a ``tokens_hash → workers`` map.
+//!   A query walks the request in order: continue only while the block
+//!   exists in the tenant-wide pool (any node); then report it on this
+//!   DP if a local pool worker holds it. `_pool` is that same contiguous
+//!   prefix of the union.
 //! - **offload_pool_state** — bidirectional offload/pool event matching
 //!   (see [`OffloadPoolState`]). The `offload` side now also carries the
 //!   originating `parent_hash` so that lower-tier continuation edges are
@@ -40,7 +41,7 @@ use serde::Serialize;
 use crate::concurrent_tree::{ConcurrentRadixTree, PrefixMatch, WorkerLookup};
 use crate::error::KvConductorError;
 use crate::hashing::compute_block_hash_for_seq;
-use crate::lower_tier::{ContiguousHit, LowerTierContinuation, LowerTierIndexer};
+use crate::lower_tier::LowerTierIndexer;
 use crate::protocols::*;
 
 /// TTL for stale pending pool entries (60 seconds).
@@ -70,23 +71,66 @@ impl Default for CacheMaintenanceConfig {
     }
 }
 
-/// Per-DP absolute coverage ends (in blocks) on each storage medium.
-#[derive(Debug, Clone, Copy, Default)]
-struct MediumEnds {
+/// Per-DP coverage: HBM prefix length plus CPU/Disk membership indices.
+#[derive(Debug, Clone, Default)]
+struct DpCoverage {
+    /// HBM longest contiguous prefix from root, in blocks.
     npu: u32,
-    cpu: u32,
-    disk: u32,
+    /// Query indices whose `tokens_hash` is present on this DP's CPU workers.
+    cpu: FxHashSet<u32>,
+    /// Query indices whose `tokens_hash` is present on this DP's Disk workers.
+    disk: FxHashSet<u32>,
 }
 
-/// Upstream-tier match breakpoint used to continue into the next lower tier.
-#[derive(Debug, Clone)]
-struct TierBreakpoint {
-    instance_id: String,
-    dp_rank: DpRank,
-    /// Absolute index in the query hash sequence where the next tier starts.
-    end_pos: usize,
-    /// Sequence hash of the last matched upstream block.
-    last_seq: SequenceBlockHash,
+/// First index at or after `start` missing from `present`, or `query_len`.
+fn pool_contiguous_end(start: u32, query_len: u32, present: &FxHashSet<u32>) -> u32 {
+    let mut i = start;
+    while i < query_len && present.contains(&i) {
+        i += 1;
+    }
+    i
+}
+
+fn pool_union_indices(coverages: &FxHashMap<(String, DpRank), DpCoverage>) -> FxHashSet<u32> {
+    let mut present = FxHashSet::default();
+    for cov in coverages.values() {
+        present.extend(cov.cpu.iter().copied());
+        present.extend(cov.disk.iter().copied());
+    }
+    present
+}
+
+/// Exclusive block counts in `[npu, end)` with priority NPU > CPU > Disk.
+fn exclusive_in_window(
+    npu: u32,
+    end: u32,
+    cpu: &FxHashSet<u32>,
+    disk: &FxHashSet<u32>,
+) -> (u32, u32, u32) {
+    let cpu_n = cpu.iter().filter(|&&i| i >= npu && i < end).count() as u32;
+    let disk_n = disk
+        .iter()
+        .filter(|&&i| i >= npu && i < end && !cpu.contains(&i))
+        .count() as u32;
+    (npu, cpu_n, disk_n)
+}
+
+fn pool_exclusive(
+    coverages: &FxHashMap<(String, DpRank), DpCoverage>,
+    query_len: u32,
+) -> (u32, u32, u32) {
+    let pool_npu = coverages.values().map(|c| c.npu).max().unwrap_or(0);
+    let mut cpu = FxHashSet::default();
+    let mut disk = FxHashSet::default();
+    for cov in coverages.values() {
+        cpu.extend(cov.cpu.iter().copied());
+        disk.extend(cov.disk.iter().copied());
+    }
+    let mut present = FxHashSet::default();
+    present.extend(cpu.iter().copied());
+    present.extend(disk.iter().copied());
+    let end = pool_contiguous_end(pool_npu, query_len, &present);
+    exclusive_in_window(pool_npu, end, &cpu, &disk)
 }
 
 // ---------------------------------------------------------------------------
@@ -198,9 +242,9 @@ pub struct IndexerEntry {
     /// HBM per-worker reverse lookups: WorkerKey → WorkerLookup.
     pub lookups: Arc<RwLock<FxHashMap<WorkerKey, WorkerLookup>>>,
 
-    /// CPU continuation-edge index.
+    /// CPU continuation-edge + membership index.
     pub cpu_tiers: Arc<LowerTierIndexer>,
-    /// Disk continuation-edge index.
+    /// Disk continuation-edge + membership index.
     pub disk_tiers: Arc<LowerTierIndexer>,
 
     /// Bidirectional offload/pool event matching state.
@@ -258,19 +302,21 @@ impl IndexerEntry {
         self.find_matches_with_coverage(block_hashes).0
     }
 
-    /// Query with per-DP absolute coverage ends per medium (in blocks).
+    /// Query with per-DP HBM prefix and CPU/Disk hits inside the contiguous
+    /// tenant-wide pool prefix.
     ///
-    /// Matching still records per-worker segment lengths in `OverlapBlocks`
-    /// (for diagnostics / unit tests). Response assembly uses `MediumEnds`
-    /// absolute ends, then exclusive-partitions them into `*_blocks`.
+    /// At each request index after this DP's HBM prefix: continue only if
+    /// any node holds the block in CPU/Disk; then count it locally if this
+    /// DP holds it. Matching still records per-worker hit counts in
+    /// `OverlapBlocks` (for diagnostics / unit tests).
     fn find_matches_with_coverage(
         &self,
         block_hashes: &[LocalBlockHash],
-    ) -> (OverlapBlocks, FxHashMap<(String, DpRank), MediumEnds>) {
+    ) -> (OverlapBlocks, FxHashMap<(String, DpRank), DpCoverage>) {
         let mut overlap = OverlapBlocks::default();
-        let mut medium_ends: FxHashMap<(String, DpRank), MediumEnds> = FxHashMap::default();
+        let mut coverages: FxHashMap<(String, DpRank), DpCoverage> = FxHashMap::default();
 
-        // 1) HBM prefix match.
+        // 1) HBM prefix match (contiguous from root; first miss stops).
         let hbm: FxHashMap<WorkerKey, PrefixMatch> =
             self.hbm_tree.find_matches_detailed(block_hashes);
         for (worker, m) in &hbm {
@@ -278,177 +324,59 @@ impl IndexerEntry {
                 continue;
             }
             overlap.add_blocks(worker.clone(), m.depth);
-            Self::note_medium_end(
-                &mut medium_ends,
-                &worker.instance_id,
-                worker.dp_rank,
-                StorageMedium::Npu,
-                m.depth,
-            );
+            let entry = coverages
+                .entry((worker.instance_id.clone(), worker.dp_rank))
+                .or_default();
+            entry.npu = entry.npu.max(m.depth);
         }
 
-        // Breakpoints need last_seq_hash for continuation.
-        let hbm_breaks: Vec<TierBreakpoint> = hbm
-            .iter()
-            .filter(|(_, m)| m.depth > 0)
-            .filter_map(|(w, m)| {
-                Some(TierBreakpoint {
-                    instance_id: w.instance_id.clone(),
-                    dp_rank: w.dp_rank,
-                    end_pos: m.depth as usize,
-                    last_seq: m.last_seq_hash?,
-                })
-            })
-            .collect();
+        // 2) CPU / Disk membership, then sequential gate on the tenant pool.
+        let cpu_hits = self.lower_tier_membership(block_hashes, &self.cpu_tiers, &mut coverages);
+        let disk_hits = self.lower_tier_membership(block_hashes, &self.disk_tiers, &mut coverages);
 
-        // 2) CPU: continue from HBM breakpoints; root walk runs for every
-        //    worker owning the first edge so longer lower-tier replicas are
-        //    never hidden by a shorter upstream hit.
-        let cpu_hits = self.lower_tier_lookup(
-            block_hashes,
-            &hbm_breaks,
-            &self.cpu_tiers,
-            &mut overlap,
-            &mut medium_ends,
-        );
+        let query_len = block_hashes.len() as u32;
+        let pool_union = pool_union_indices(&coverages);
+        for (worker, indices) in cpu_hits.into_iter().chain(disk_hits) {
+            let npu = coverages
+                .get(&(worker.instance_id.clone(), worker.dp_rank))
+                .map(|c| c.npu)
+                .unwrap_or(0);
+            let end = pool_contiguous_end(npu, query_len, &pool_union);
+            let n = indices.iter().filter(|&&i| i >= npu && i < end).count();
+            if n > 0 {
+                overlap.add_blocks(worker, n as u32);
+            }
+        }
 
-        let cpu_breaks: Vec<TierBreakpoint> = cpu_hits
-            .iter()
-            .filter(|(_, h)| h.count > 0)
-            .filter_map(|(w, h)| {
-                Some(TierBreakpoint {
-                    instance_id: w.instance_id.clone(),
-                    dp_rank: w.dp_rank,
-                    end_pos: h.end_pos(),
-                    last_seq: h.last_matched_hash?,
-                })
-            })
-            .collect();
-
-        // 3) Disk: continue from max(HBM, CPU) per DP (CPU wins when it
-        //    extends further — matches vLLM lookup: CPU then Disk after NPU).
-        let disk_breaks = Self::merge_tier_breakpoints(&hbm_breaks, &cpu_breaks);
-        self.lower_tier_lookup(
-            block_hashes,
-            &disk_breaks,
-            &self.disk_tiers,
-            &mut overlap,
-            &mut medium_ends,
-        );
-
-        (overlap, medium_ends)
+        (overlap, coverages)
     }
 
-    #[inline]
-    fn note_medium_end(
-        medium_ends: &mut FxHashMap<(String, DpRank), MediumEnds>,
-        instance_id: &str,
-        dp_rank: DpRank,
-        medium: StorageMedium,
-        end: u32,
-    ) {
-        let entry = medium_ends
-            .entry((instance_id.to_string(), dp_rank))
-            .or_default();
-        match medium {
-            StorageMedium::Npu | StorageMedium::Unknown => {
-                entry.npu = entry.npu.max(end);
-            }
-            StorageMedium::Cpu => {
-                entry.cpu = entry.cpu.max(end);
-            }
-            StorageMedium::Disk => {
-                entry.disk = entry.disk.max(end);
-            }
-        }
-    }
-
-    /// Per `(instance_id, dp_rank)`, keep the farther breakpoint.
-    ///
-    /// `preferred` (CPU) overwrites `fallback` (HBM) when ``end_pos`` is
-    /// greater or equal — so Disk resumes after the longest upstream prefix.
-    fn merge_tier_breakpoints(
-        fallback: &[TierBreakpoint],
-        preferred: &[TierBreakpoint],
-    ) -> Vec<TierBreakpoint> {
-        let mut best: HashMap<(String, DpRank), TierBreakpoint> = HashMap::new();
-        for b in fallback {
-            best.insert((b.instance_id.clone(), b.dp_rank), b.clone());
-        }
-        for b in preferred {
-            let key = (b.instance_id.clone(), b.dp_rank);
-            match best.get(&key) {
-                Some(existing) if b.end_pos < existing.end_pos => {}
-                _ => {
-                    best.insert(key, b.clone());
-                }
-            }
-        }
-        best.into_values().collect()
-    }
-
-    /// Build continuations and count contiguous lower-tier hits.
-    ///
-    /// - Root walks run for **every** worker owning the first edge so a
-    ///   longer replica on this tier is never hidden by an upstream
-    ///   (possibly shorter) hit.
-    /// - Continuation starts from each upstream ``TierBreakpoint``; a worker
-    ///   may hold several candidates (root + breakpoints), and the one with
-    ///   the farthest absolute end wins inside
-    ///   [`LowerTierIndexer::query_contiguous_hits`].
-    fn lower_tier_lookup(
+    /// Record every query index whose `tokens_hash` is present on a worker.
+    fn lower_tier_membership(
         &self,
         block_hashes: &[LocalBlockHash],
-        upstream_breaks: &[TierBreakpoint],
         tiers: &LowerTierIndexer,
-        overlap: &mut OverlapBlocks,
-        medium_ends: &mut FxHashMap<(String, DpRank), MediumEnds>,
-    ) -> FxHashMap<WorkerKey, ContiguousHit> {
+        coverages: &mut FxHashMap<(String, DpRank), DpCoverage>,
+    ) -> FxHashMap<WorkerKey, FxHashSet<u32>> {
         if block_hashes.is_empty() {
             return FxHashMap::default();
         }
-
-        let mut continuations: FxHashMap<WorkerKey, Vec<LowerTierContinuation>> =
-            FxHashMap::default();
-
-        // Root walk: unconditional, so a longer replica on this tier is never
-        // hidden by an upstream (possibly shorter) hit.
-        for w in tiers.root_workers(block_hashes[0]) {
-            continuations
-                .entry(w)
-                .or_default()
-                .push(LowerTierContinuation::from_root(0));
-        }
-
-        // Continue from each upstream breakpoint (candidate list — the walk
-        // keeps the farthest end per worker).
-        for b in upstream_breaks {
-            if b.end_pos >= block_hashes.len() {
+        let hits = tiers.query_membership(block_hashes);
+        for (worker, indices) in &hits {
+            if indices.is_empty() {
                 continue;
             }
-            for w in tiers.edge_owners(Some(b.last_seq), block_hashes[b.end_pos]) {
-                continuations
-                    .entry(w)
-                    .or_default()
-                    .push(LowerTierContinuation::new(b.end_pos, b.last_seq));
-            }
-        }
-
-        if continuations.is_empty() {
-            return FxHashMap::default();
-        }
-
-        let hits = tiers.query_contiguous_hits(block_hashes, &continuations);
-        for (worker, hit) in &hits {
-            if hit.count > 0 {
-                overlap.add_blocks(worker.clone(), hit.count as u32);
-                Self::note_medium_end(
-                    medium_ends,
-                    &worker.instance_id,
-                    worker.dp_rank,
-                    worker.medium,
-                    hit.end_pos() as u32,
-                );
+            let entry = coverages
+                .entry((worker.instance_id.clone(), worker.dp_rank))
+                .or_default();
+            match worker.medium {
+                StorageMedium::Cpu => {
+                    entry.cpu.extend(indices.iter().copied());
+                }
+                StorageMedium::Disk => {
+                    entry.disk.extend(indices.iter().copied());
+                }
+                StorageMedium::Npu | StorageMedium::Unknown => {}
             }
         }
         hits
@@ -986,7 +914,7 @@ impl Indexer {
         let t_hash = std::time::Instant::now();
         let block_hashes = compute_block_hash_for_seq(token_ids, block_size);
         let hash_us = t_hash.elapsed().as_micros();
-        let (overlap, medium_ends) = entry.find_matches_with_coverage(&block_hashes);
+        let (overlap, coverages) = entry.find_matches_with_coverage(&block_hashes);
         tracing::debug!(
             num_tokens = token_ids.len(),
             block_size,
@@ -997,13 +925,18 @@ impl Indexer {
         );
         let t_tree = t0.elapsed();
 
-        let resp = self.build_response(&overlap, &medium_ends, model_name, tenant_id, block_size);
+        let resp = self.build_response(
+            &overlap,
+            &coverages,
+            model_name,
+            tenant_id,
+            block_size,
+            block_hashes.len() as u32,
+        );
         let total = t0.elapsed();
 
-        // Longest per-medium coverage across workers, in blocks.
-        let npu_blocks = medium_ends.values().map(|m| m.npu).max().unwrap_or(0);
-        let cpu_blocks = medium_ends.values().map(|m| m.cpu).max().unwrap_or(0);
-        let disk_blocks = medium_ends.values().map(|m| m.disk).max().unwrap_or(0);
+        let (npu_blocks, cpu_blocks, disk_blocks) =
+            pool_exclusive(&coverages, block_hashes.len() as u32);
 
         tracing::debug!(
             num_tokens = token_ids.len(),
@@ -1033,24 +966,35 @@ impl Indexer {
                 tenant_id: tenant_id.to_string(),
             })?;
 
-        let (overlap, medium_ends) = entry.find_matches_with_coverage(block_hashes);
+        let (overlap, coverages) = entry.find_matches_with_coverage(block_hashes);
         // Default to 1 token per hash (no scaling) since we don't know the
         // original block_size from the hash alone.
-        self.build_response(&overlap, &medium_ends, model_name, tenant_id, 1)
+        self.build_response(
+            &overlap,
+            &coverages,
+            model_name,
+            tenant_id,
+            1,
+            block_hashes.len() as u32,
+        )
     }
 
-    /// Build a `QueryResponse` from per-DP absolute medium ends.
+    /// Build a `QueryResponse` from per-DP HBM prefix + CPU/Disk membership.
     ///
-    /// `*_blocks` are exclusive contributions (priority NPU > CPU > Disk).
+    /// Walk is sequential: after this DP's HBM prefix, continue only while
+    /// the tenant-wide pool (any node, CPU or Disk) holds the next block;
+    /// then count a local hit if this DP holds it. `_pool` uses the same
+    /// contiguous prefix of the union, exclusive-split against `max(npu)`.
     /// `matched_tokens = (npu + cpu + disk) × block_size` (unweighted coverage;
     /// Coordinator applies tier affinity weights).
     fn build_response(
         &self,
         overlap: &OverlapBlocks,
-        medium_ends: &FxHashMap<(String, DpRank), MediumEnds>,
+        coverages: &FxHashMap<(String, DpRank), DpCoverage>,
         model_name: &str,
         tenant_id: &str,
         block_size: u32,
+        query_len: u32,
     ) -> Result<QueryResponse, KvConductorError> {
         if overlap.is_empty() {
             return Err(KvConductorError::NoWorkers {
@@ -1060,11 +1004,11 @@ impl Indexer {
         }
 
         let mut instance_data: HashMap<String, InstanceMatchData> = HashMap::new();
+        let pool_union = pool_union_indices(coverages);
 
-        for ((instance_id, dp_rank), ends) in medium_ends {
-            let npu = ends.npu;
-            let cpu = ends.cpu.saturating_sub(ends.npu);
-            let disk = ends.disk.saturating_sub(ends.npu.max(ends.cpu));
+        for ((instance_id, dp_rank), cov) in coverages {
+            let end = pool_contiguous_end(cov.npu, query_len, &pool_union);
+            let (npu, cpu, disk) = exclusive_in_window(cov.npu, end, &cov.cpu, &cov.disk);
             let covered = npu.saturating_add(cpu).saturating_add(disk);
 
             let dp_rank_str = dp_rank.to_string();
@@ -1080,10 +1024,17 @@ impl Indexer {
             imd.longest_matched = imd.dp.values().map(|d| d.matched_tokens).max().unwrap_or(0);
         }
 
+        let (npu, cpu, disk) = pool_exclusive(coverages, query_len);
+        let pool = PoolMatchData::from_exclusive(npu, cpu, disk, block_size);
+
         let mut response = QueryResponse::default();
-        response
-            .tenants
-            .insert(tenant_id.to_string(), instance_data);
+        response.tenants.insert(
+            tenant_id.to_string(),
+            TenantMatchData {
+                instances: instance_data,
+                pool,
+            },
+        );
 
         Ok(response)
     }

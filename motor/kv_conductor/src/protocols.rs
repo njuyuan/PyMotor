@@ -247,7 +247,12 @@ pub struct QueryByHashRequest {
 //   rsp[tenant_id][instance_id]["longest_matched"]            (in tokens)
 //   rsp[tenant_id][instance_id]["DP"][dp_rank_str]            (DpBlocks obj:
 //     matched_tokens / npu_blocks / cpu_blocks / disk_blocks)
+//   rsp[tenant_id]["_pool"]                                   (cluster-wide union)
 // ---------------------------------------------------------------------------
+
+/// Reserved tenant-map key for the cluster-wide pool aggregate. Coordinator
+/// instance IDs (`vllm-prefill-*` / `vllm-union-*`) cannot collide.
+pub const POOL_QUERY_KEY: &str = "_pool";
 
 /// Per-DP matched block counts across storage media.
 #[derive(Debug, Clone, Serialize, Default)]
@@ -256,33 +261,87 @@ pub struct DpBlocks {
     /// `(npu_blocks + cpu_blocks + disk_blocks) × block_size`.
     ///
     /// Per-medium `*_blocks` are exclusive contributions after partitioning
-    /// absolute coverage ends with priority NPU > CPU > Disk (replicas of the
-    /// same prefix are attributed to the highest tier only). Coordinator
-    /// applies tier affinity weights when scoring.
+    /// with priority NPU > CPU > Disk. NPU is a contiguous prefix. CPU/Disk
+    /// are request indices inside the contiguous tenant-wide pool prefix
+    /// (walk stops at the first block no node holds). A replica of the same
+    /// index is attributed to the highest tier only. Coordinator applies
+    /// tier affinity weights when scoring.
     pub matched_tokens: u32,
     /// Exclusive HBM (NPU) matched block count.
     pub npu_blocks: u32,
-    /// Exclusive CPU matched block count (beyond NPU coverage).
+    /// Exclusive CPU matched block count (request indices in the contiguous
+    /// tenant pool prefix that this DP holds on CPU, not covered by HBM).
     pub cpu_blocks: u32,
-    /// Exclusive Disk matched block count (beyond max(NPU, CPU) coverage).
+    /// Exclusive Disk matched block count (same prefix window, not covered
+    /// by HBM or CPU).
     pub disk_blocks: u32,
 }
 
 /// Per-instance match data returned in query response.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct InstanceMatchData {
-    /// Longest continuous prefix match across all DP ranks, in tokens.
+    /// Longest unweighted coverage across all DP ranks, in tokens.
     pub longest_matched: u32,
     /// Per-DP-rank matched block counts across media.
     #[serde(rename = "DP")]
     pub dp: HashMap<String, DpBlocks>,
 }
 
-/// Full query response: { tenant_id: { instance_id: InstanceMatchData } }
+/// Tenant-wide pool hit: contiguous prefix of the union of per-DP CPU/Disk
+/// indices, exclusive-partitioned against `max(npu)` (NPU > CPU > Disk).
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub struct PoolMatchData {
+    /// Unweighted tenant coverage, in tokens (same value as `matched_tokens`).
+    pub longest_matched: u32,
+    pub matched_tokens: u32,
+    pub npu_blocks: u32,
+    pub cpu_blocks: u32,
+    pub disk_blocks: u32,
+}
+
+impl PoolMatchData {
+    pub fn from_exclusive(
+        npu_blocks: u32,
+        cpu_blocks: u32,
+        disk_blocks: u32,
+        block_size: u32,
+    ) -> Self {
+        let matched_tokens = npu_blocks
+            .saturating_add(cpu_blocks)
+            .saturating_add(disk_blocks)
+            .saturating_mul(block_size);
+        Self {
+            longest_matched: matched_tokens,
+            matched_tokens,
+            npu_blocks,
+            cpu_blocks,
+            disk_blocks,
+        }
+    }
+}
+
+/// Per-tenant query payload: flattened instance map plus `_pool`.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct TenantMatchData {
+    #[serde(flatten)]
+    pub instances: HashMap<InstanceId, InstanceMatchData>,
+    #[serde(rename = "_pool")]
+    pub pool: PoolMatchData,
+}
+
+impl std::ops::Index<&str> for TenantMatchData {
+    type Output = InstanceMatchData;
+
+    fn index(&self, instance_id: &str) -> &InstanceMatchData {
+        &self.instances[instance_id]
+    }
+}
+
+/// Full query response: `{ tenant_id: { instance_id: InstanceMatchData, "_pool": PoolMatchData } }`
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct QueryResponse {
     #[serde(flatten)]
-    pub tenants: HashMap<String, HashMap<InstanceId, InstanceMatchData>>,
+    pub tenants: HashMap<String, TenantMatchData>,
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +358,8 @@ pub struct QueryResponse {
 //
 // ```text
 // { tenant_id: { instance_id: { longest_matched, DP:
-//   { rank: { matched_tokens, npu_blocks, cpu_blocks, disk_blocks } } } } }
+//   { rank: { matched_tokens, npu_blocks, cpu_blocks, disk_blocks } } },
+//   "_pool": { longest_matched, matched_tokens, npu_blocks, cpu_blocks, disk_blocks } } }
 // ```
 
 /// Content-Type values accepted as MessagePack on the query endpoints.
@@ -323,6 +383,34 @@ pub fn is_msgpack_content_type(headers: &axum::http::HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+fn encode_dp_blocks(out: &mut Vec<u8>, blocks: &DpBlocks) {
+    use rmp::encode::*;
+    write_map_len(out, 4).expect("blocks map len");
+    write_str(out, "matched_tokens").expect("write key");
+    write_u32(out, blocks.matched_tokens).expect("write matched_tokens");
+    write_str(out, "npu_blocks").expect("write key");
+    write_u32(out, blocks.npu_blocks).expect("write npu_blocks");
+    write_str(out, "cpu_blocks").expect("write key");
+    write_u32(out, blocks.cpu_blocks).expect("write cpu_blocks");
+    write_str(out, "disk_blocks").expect("write key");
+    write_u32(out, blocks.disk_blocks).expect("write disk_blocks");
+}
+
+fn encode_pool_match(out: &mut Vec<u8>, pool: &PoolMatchData) {
+    use rmp::encode::*;
+    write_map_len(out, 5).expect("pool map len");
+    write_str(out, "longest_matched").expect("write key");
+    write_u32(out, pool.longest_matched).expect("write longest_matched");
+    write_str(out, "matched_tokens").expect("write key");
+    write_u32(out, pool.matched_tokens).expect("write matched_tokens");
+    write_str(out, "npu_blocks").expect("write key");
+    write_u32(out, pool.npu_blocks).expect("write npu_blocks");
+    write_str(out, "cpu_blocks").expect("write key");
+    write_u32(out, pool.cpu_blocks).expect("write cpu_blocks");
+    write_str(out, "disk_blocks").expect("write key");
+    write_u32(out, pool.disk_blocks).expect("write disk_blocks");
+}
+
 /// Encode a full `/query` response into MessagePack.
 ///
 /// Written with `rmp::encode` instead of `rmp_serde` to avoid the
@@ -334,34 +422,28 @@ pub fn encode_query_response_msgpack(response: &QueryResponse, out: &mut Vec<u8>
         u32::try_from(response.tenants.len()).expect("tenants len fits u32"),
     )
     .expect("write map len");
-    for (tenant, instances) in &response.tenants {
+    for (tenant, data) in &response.tenants {
         write_str(out, tenant).expect("write tenant");
-        write_map_len(
-            out,
-            u32::try_from(instances.len()).expect("instances len fits u32"),
-        )
-        .expect("write map len");
-        for (instance, data) in instances {
+        let map_len = u32::try_from(data.instances.len())
+            .expect("instances len fits u32")
+            .checked_add(1)
+            .expect("instances + _pool fits u32");
+        write_map_len(out, map_len).expect("write map len");
+        for (instance, inst) in &data.instances {
             write_str(out, instance).expect("write instance");
             write_map_len(out, 2).expect("instance map len");
             write_str(out, "longest_matched").expect("write key");
-            write_u32(out, data.longest_matched).expect("write longest_matched");
+            write_u32(out, inst.longest_matched).expect("write longest_matched");
             write_str(out, "DP").expect("write key");
-            write_map_len(out, u32::try_from(data.dp.len()).expect("dp len fits u32"))
+            write_map_len(out, u32::try_from(inst.dp.len()).expect("dp len fits u32"))
                 .expect("write map len");
-            for (rank, blocks) in &data.dp {
+            for (rank, blocks) in &inst.dp {
                 write_str(out, rank).expect("write rank");
-                write_map_len(out, 4).expect("blocks map len");
-                write_str(out, "matched_tokens").expect("write key");
-                write_u32(out, blocks.matched_tokens).expect("write matched_tokens");
-                write_str(out, "npu_blocks").expect("write key");
-                write_u32(out, blocks.npu_blocks).expect("write npu_blocks");
-                write_str(out, "cpu_blocks").expect("write key");
-                write_u32(out, blocks.cpu_blocks).expect("write cpu_blocks");
-                write_str(out, "disk_blocks").expect("write key");
-                write_u32(out, blocks.disk_blocks).expect("write disk_blocks");
+                encode_dp_blocks(out, blocks);
             }
         }
+        write_str(out, POOL_QUERY_KEY).expect("write pool key");
+        encode_pool_match(out, &data.pool);
     }
 }
 
@@ -1045,8 +1127,26 @@ mod tests {
                 dp,
             },
         );
-        tenants.insert("default".to_string(), instances);
+        tenants.insert(
+            "default".to_string(),
+            TenantMatchData {
+                instances,
+                // Union exclusive of max HBM prefix npu=3: leftover cpu=1.
+                pool: PoolMatchData::from_exclusive(3, 1, 0, 128),
+            },
+        );
         QueryResponse { tenants }
+    }
+
+    #[test]
+    fn test_query_response_includes_pool_key() {
+        let response = sample_query_response();
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["default"]["prefill-0"]["longest_matched"], 512);
+        assert_eq!(json["default"]["_pool"]["npu_blocks"], 3);
+        assert_eq!(json["default"]["_pool"]["cpu_blocks"], 1);
+        assert_eq!(json["default"]["_pool"]["matched_tokens"], 512);
+        assert!(json["default"].get("DP").is_none());
     }
 
     #[test]
