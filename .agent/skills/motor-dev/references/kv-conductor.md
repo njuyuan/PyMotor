@@ -181,30 +181,33 @@ Each `Block` node:
 
 ### CPU/Disk: FxHashMap (Flat)
 
-**Why flat:** Pool blocks (CPU/Disk) are isolated single blocks — there is no chain relationship between consecutive blocks. The only question is "does any worker have this block cached?" A flat `tokens_hash → {workers}` map suffices and avoids tree overhead.
+**Why flat membership for query:** Pool blocks are readable from any node.
+The query asks which request hashes this worker holds, including holes.
+Continuation edges remain for two-phase ingest and O(1) remove.
 
 ```rust
-cpu_blocks:  Arc<RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>>
-disk_blocks: Arc<RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>>
+by_hash: RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>
 ```
 
-**Parallel optimization:** When query hashes exceed `FLAT_PAR_THRESHOLD` (4096), CPU and Disk lookups run in parallel via `rayon::join`.
+`store_blocks` / `remove_blocks` / `clear_worker` keep `by_hash` in sync with
+the continuation-edge map.
 
 ### Scoring Model
 
-Per DP, Conductor exclusive-partitions absolute coverage ends (NPU > CPU > Disk):
+Per DP, Conductor exclusive-partitions HBM prefix length vs CPU/Disk
+membership indices (NPU > CPU > Disk):
 
 ``` text
 npu_blocks  = npu_end
-cpu_blocks  = max(0, cpu_end - npu_end)
-disk_blocks = max(0, disk_end - max(npu_end, cpu_end))
+cpu_blocks  = |cpu_indices where i >= npu_end|
+disk_blocks = |disk_indices where i >= npu_end and i not in cpu|
 matched_tokens = (npu + cpu + disk) × block_size   # unweighted coverage
 longest_matched = max(matched_tokens over DP ranks)
 ```
 
-`_pool` (reserved tenant-map key, sibling of instance IDs) applies the same
-exclusive partition to the **max** `npu_end` / `cpu_end` / `disk_end` across
-every instance/DP in the tenant. Scheduler ranking still reads per-instance
+`_pool` (reserved tenant-map key, sibling of instance IDs) takes `max(npu_end)`
+and the union of CPU/Disk index sets across every instance/DP, then applies
+the same exclusive split. Scheduler ranking still reads per-instance
 `DP`; Coordinator stashes `_pool` on `req_info.kv_affinity_pool`.
 
 The conductor reports **raw coverage**, not weighted scores — the old
@@ -421,16 +424,17 @@ Indexer.query(model, tenant, token_ids, block_size)
   │   Workers that drop out get their match depth recorded.
   │   → {WorkerKey(w1): depth=3, WorkerKey(w2): depth=1}
   │
-  ├─ CPU flat lookup (sequential or parallel based on FLAT_PAR_THRESHOLD)
-  │   For each hash: if cpu_blocks[hash] → add score per worker
+  ├─ CPU membership lookup
+  │   For each hash: if by_hash[hash] → record query index on those workers
   │
-  ├─ Disk flat lookup (same pattern)
+  ├─ Disk membership lookup (same pattern)
   │
   └─ Score aggregation (build_response):
-      per-DP exclusive *_blocks (NPU > CPU > Disk)
+      per-DP exclusive *_blocks (NPU prefix vs CPU/Disk index sets)
       matched_tokens = (npu + cpu + disk) × block_size
       (no server-side weighting — Coordinator applies kv_affinity)
       Group by: tenant → instance → DP, plus tenant `_pool`
+      `_pool` = max(npu) + union of cpu/disk indices, then exclusive split
 ```
 
 **Response shape:**
@@ -460,10 +464,10 @@ Indexer.query(model, tenant, token_ids, block_size)
 
 Example assumes exclusive `npu_blocks=3`, `block_size=128` → coverage `matched_tokens=384`.
 Coordinator affinity re-weights `*_blocks` via `scheduler_config.kv_affinity`.
-Each `DpBlocks` object carries `matched_tokens` (cached prefix length in
+Each `DpBlocks` object carries `matched_tokens` (coverage length in
 tokens) and exclusive `npu_blocks` / `cpu_blocks` / `disk_blocks` raw counts.
-`_pool` is the same exclusive partition applied to the max coverage end of
-each medium across the tenant.
+`_pool` is the same exclusive partition applied to `max(npu)` plus the union
+of CPU/Disk membership indices across the tenant.
 
 ---
 

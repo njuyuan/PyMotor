@@ -22,8 +22,8 @@
    Coordinator          │    │ (RadixTree)  │  │ (LowerTier)  ││
        |                │    │              │  │              ││
        |  200 OK        │    │ prefix chain │  │ continuation ││
-       <----------------│    │ matched      │  │ edges        ││
-                        │    │ block counts │  │ matched      ││
+       <----------------│    │ matched      │  │ edges + hash ││
+                        │    │ block counts │  │ membership   ││
                         │    └──────────────┘  │ block counts ││
                         │                      └──────────────┘│
                         └──────────────────────────────────────┘
@@ -37,7 +37,7 @@
 | Worker Registry | `registry.rs` | 注册/注销，事件/查询路由，ZMQ 订阅管理 |
 | Indexer | `indexer/mod.rs` | Per-(model, tenant) 索引生命周期、两阶段缓存、三层匹配聚合与维护 |
 | HBM Tree | `concurrent_tree.rs` | 并发 Radix Tree，前缀链匹配 |
-| CPU/Disk Index | `lower_tier.rs` | Continuation-edge 图，断点续查 + root 走查 |
+| CPU/Disk Index | `lower_tier.rs` | Continuation-edge 图（ingest）+ `tokens_hash` 成员查询 |
 | Hashing | `hashing.rs` | XXH3 token → LocalBlockHash |
 | Backend | `backend.rs` | 多后端适配（Mooncake/Memcache/YuanRong） |
 | ZMQ | `zmq_subscriber.rs` | ZMQ SUB 事件接入 |
@@ -49,13 +49,16 @@
 同一实例同一 DP 的 HBM / CPU / Disk 块是三个不同的 WorkerKey，查询时按 `(instance_id, dp_rank)`
 聚合跨介质命中。`backend_id` 是块的来源后端（引擎实例或 pool daemon），用于事件路由。
 
-**匹配语义**：查询先收集每 DP 各介质的绝对覆盖终点，再按优先级 NPU > CPU > Disk
-互斥切分为 `npu_blocks` / `cpu_blocks` / `disk_blocks`（同前缀副本只归最高优先级介质）。
+**匹配语义**：HBM 按 RadixTree 最长连续前缀匹配。CPU/Disk 按请求块 `tokens_hash`
+是否存在于该 DP 的 pool worker 上计数（空洞也计入；vLLM 可从不同节点读取池化 KV）。
+再按优先级 NPU > CPU > Disk 对**下标集合**互斥切分为 `npu_blocks` / `cpu_blocks` /
+`disk_blocks`（同一请求下标的副本只归最高优先级介质）。
 `matched_tokens = (npu + cpu + disk) × block_size`（未加权真实覆盖）。亲和性评分由
 Coordinator 调度器（`kv_cache_affinity`）按 `*_blocks` 与配置项
 `scheduler_config.kv_affinity.w_npu/w_cpu/w_disk`（默认 `1.0/1.0/0.0`）加权后完成。
-同一 tenant 的 `/query` 响应在实例条目之外带 `_pool`：对各 DP 绝对终点取 max 后再做
-同样的互斥切分，表示池中整体可用前缀（调度仍按各实例 `DP` 选点）。
+同一 tenant 的 `/query` 响应在实例条目之外带 `_pool`：`npu` 取各 DP 前缀的 max，
+CPU/Disk 对各 DP 命中下标取并集后再做同样的互斥切分（集群整体可用块；调度仍按各实例
+`DP` 选点）。
 
 ---
 
@@ -72,8 +75,8 @@ Coordinator 调度器（`kv_cache_affinity`）按 `*_blocks` 与配置项
    │  │  (NPU)   │   │  (Host DDR)  │   │  (SSD/NVMe)  │ │
    │  │          │   │              │   │              │ │
    │  │  Radix   │   │ Continuation │   │ Continuation │ │
-   │  │   Tree   │   │    Edges     │   │    Edges     │ │
-   │  │          │   │              │   │              │ │
+   │  │   Tree   │   │ edges+hash   │   │ edges+hash   │ │
+   │  │          │   │ membership   │   │ membership   │ │
    │  └────┬─────┘   └──────┬───────┘   └──────┬───────┘ │
    │       │                │                  │         │
    │       └────────────────┼──────────────────┘         │
@@ -86,8 +89,9 @@ Coordinator 调度器（`kv_cache_affinity`）按 `*_blocks` 与配置项
    └─────────────────────────────────────────────────────┘
 ```
 
-- 上层介质命中后，下层介质**从上层断点续查**；同时对拥有首边的 worker **无条件 root 走查**，与续接链并列，取绝对终点最远者（如实报告更长副本）
-- HBM 是前缀树（从 root 走）；CPU/Disk 是 continuation-edge 图（断点续查 + root 走查）
+- HBM 是前缀树（从 root 走，第一个缺失即停）
+- CPU/Disk 存储 continuation-edge 图（两阶段 ingest / 按 seq 删除）；查询走
+  ``tokens_hash → workers`` 成员表，请求中出现且本节点 pool 持有的块都计入
 - 同一 `(instance_id, dp_rank)` 的跨介质命中在响应中聚合到同一个 DP 条目
 
 ### HBM 索引：ConcurrentRadixTree
@@ -135,12 +139,14 @@ HBM 使用前缀链 Radix Tree，每个节点以 `LocalBlockHash`（XXH3 token-c
 
 ### CPU/Disk 索引：LowerTierIndexer
 
-CPU/DISK 不使用完整 RadixTree，而是轻量的 **continuation-edge 图**：
+CPU/DISK 不使用完整 RadixTree。ingest 侧是轻量的 **continuation-edge 图**；
+查询侧另有 ``tokens_hash → workers`` 成员表：
 
 ```text
-  TransitionKey: (parent_seq_hash, local_hash) -> child_seq_hash
+  TransitionKey: (parent_seq_hash, local_hash) -> child_seq_hash   // ingest / remove
+  by_hash:       tokens_hash -> {WorkerKey}                        // query
 
-  Example:
+  Example edges:
     (None,    H0)  --> seq100    <- from root
     (seq100,  H1)  --> seq200    <- continue
     (seq200,  H2)  --> seq300    <- continue
@@ -149,36 +155,38 @@ CPU/DISK 不使用完整 RadixTree，而是轻量的 **continuation-edge 图**�
 **为什么不用 RadixTree？**
 
 - CPU/Disk block 数量远大于 HBM（可能千万级），完整树内存开销过大
-- Continuation-edge 图只存 `(parent, local_hash) → child` 边，内存高效；首边
-  `(None, H₀)` 即 root 入口，断点处的边则可直接续接，无需物化整棵前缀树
-- 查询时对拥有首边的 worker **无条件做 root 走查**，并与上游断点续查并列，
-  每 worker 取绝对终点最远者——更长副本不被上游较短命中掩盖（旧 `skip_root`
-  语义已弃用，见下文「匹配逻辑与查询流程」）
-- 边以 `(parent_seq_hash, tokens_hash)` 双键定位——`parent_hash` 保证续接自正确的
-  上游块，`tokens_hash` 保证命中相同内容（见 commit 29157f9）
+- Continuation-edge 图只存 `(parent, local_hash) → child` 边，供两阶段
+  offload/pool 按正确父块插入、以及按引擎 `block_hash` O(1) 删除
+- 查询不走边：pool 块可从任意节点读取，请求序列中的空洞只要内容哈希在该
+  worker 上存在即计入
 
 **边所有权**：每条边有一个或多个 owner Worker（`Single` / `Multi` 双形态存储），
-同一 block 被多个 Worker 共享时边自动升级为 `Multi`。查询要求走查路径上**每个 block
-都由该 Worker 持有**——与 HBM 树的"Worker 集合逐层求交"语义一致。
+同一 block 被多个 Worker 共享时边自动升级为 `Multi`。成员表与边图在
+`store_blocks` / `remove_blocks` / `clear_worker` 中同步更新。
 
-**续查语义**（断点续查与 root 走查并列，取绝对终点最远者）：
+**查询语义**（HBM 前缀 + 本节点成员 + 租户并集）：
 
 ```text
-  query: [H0, H1, H2, H3, H4]
-  HBM tree returns: W1 depth=2, last_seq=seq200
+  query: [A, B, C, D, E, F]
 
-  Candidate a) breakpoint resume from (seq200, H2):
-    edge(seq200, H2) -> seq300  OK
-    edge(seq300, H3) -> seq400  OK
-    edge(seq400, H4) -> ???     MISSING -> stop
-    -> absolute end = 4
+  Node1 HBM: A B                 -> npu_end = 2
+  Node1 CPU: A B C F             -> cpu indices {0,1,2,5}
+  Node2 CPU: D E                 -> cpu indices {3,4}
 
-  Candidate b) root walk (always, if W1 owns edge (None, H0)):
-    edge(None, H0) -> ... walk until first missing edge
-    -> compare with a); keep farther absolute end
+  DP1 exclusive:
+    npu_blocks = 2
+    cpu_blocks = |{2,5}| = 2     // C, F (drop HBM prefix 0,1)
+    matched_tokens = 4 * block_size
 
-  Absolute ends: npu_end=2, cpu_end=<farthest absolute end>
-  Exclusive: npu_blocks=npu_end, cpu_blocks=max(0, cpu_end-npu_end)
+  _pool:
+    pool_npu = max(npu_end) = 2
+    pool_cpu = {0,1,2,5} ∪ {3,4} minus {0,1} = {2,3,4,5}   // CDEF
+    cpu_blocks = 4
+    matched_tokens = 6 * block_size
+
+  Exclusive: npu_blocks = npu_end
+             cpu_blocks = |cpu_indices where i >= npu_end|
+             disk_blocks = |disk_indices where i >= npu_end and i not in cpu|
   matched_tokens = (npu + cpu + disk) × block_size   // unweighted coverage
   // Coordinator affinity: round((npu×w_npu + cpu×w_cpu + disk×w_disk) × block_size)
 ```
@@ -328,72 +336,48 @@ CPU/DISK 不使用完整 RadixTree，而是轻量的 **continuation-edge 图**�
   │    W1: PrefixMatch { depth: 3, last_seq_hash: seq300 }   │
   │    W2: PrefixMatch { depth: 1, last_seq_hash: seq100 }   │
   │  }                                                       │
-  │  -> overlap.npu_blocks[worker] = depth                   │
-  │  -> collect TierBreakpoint {instance, dp_rank,           │
-  │       end_pos: depth, last_seq: last_seq_hash}           │
+  │  -> overlap.blocks[worker] = depth                       │
+  │  -> coverage[(instance, dp)].npu = max depth             │
   └──────────────────────────────────────────────────────────┘
                            │
                            ▼
-  ┌─ Phase 2: CPU Continuation ──────────────────────────────┐
-  │  lower_tier_lookup(hashes, hbm_breaks, cpu_tiers)        │
-  │                                                          │
-  │  Continuation sources:                                   │
-  │    a) breakpoint resume: edge(seq300, H3) -> ...         │
-  │       (only when end_pos < N)                            │
-  │    b) root walk: always (report first-block              │
-  │       replicas; longer replicas not masked by            │
-  │       shorter upstream hits)                             │
-  │                                                          │
-  │  query_contiguous_hits: per worker, walk each            │
-  │    candidate chain (root + breakpoints); stop at         │
-  │    first missing edge; keep farthest absolute end        │
-  │  -> overlap.cpu_blocks[worker] = winning length          │
-  │    (root win = full span, may overlap NPU; not           │
-  │     "tail continuation only")                            │
+  ┌─ Phase 2: CPU membership ────────────────────────────────┐
+  │  cpu_tiers.query_membership(hashes)                      │
+  │  for each query index i: if tokens_hash in by_hash,      │
+  │    record i on that worker's (instance, dp) cpu set      │
+  │  holes count; no edge walk                               │
   └──────────────────────────────────────────────────────────┘
                            │
                            ▼
-  ┌─ Phase 3: Disk Continuation ─────────────────────────────┐
-  │  disk_breaks = merge_tier_breakpoints(hbm_breaks,        │
-  │                                      cpu_breaks)         │
-  │  # per (instance, dp_rank): keep farther end_pos;        │
-  │  # prefer CPU on tie -> resume from max(HBM, CPU)        │
-  │                                                          │
-  │  lower_tier_lookup(hashes, disk_breaks, disk_tiers)      │
-  │  -> overlap.disk_blocks[worker] = winning length         │
+  ┌─ Phase 3: Disk membership ───────────────────────────────┐
+  │  disk_tiers.query_membership(hashes)                     │
+  │  same index-set recording on disk                        │
   └──────────────────────────────────────────────────────────┘
                            │
                            ▼
   ┌─ Phase 4: Aggregate ─────────────────────────────────────┐
   │  build_response:                                         │
   │    per (instance, dp_rank):                              │
-  │      collect npu_end / cpu_end / disk_end                │
-  │      exclusive *_blocks (NPU > CPU > Disk)               │
+  │      exclusive *_blocks (NPU prefix vs CPU/Disk sets)    │
   │      matched_tokens = (npu + cpu + disk) × block_size    │
   │    longest_matched = max(matched_tokens) across          │
   │      DP ranks                                            │
+  │    _pool: max(npu) + union(cpu/disk indices), then       │
+  │      the same exclusive split                            │
   │  (tier weights applied later by Coordinator affinity)    │
   └──────────────────────────────────────────────────────────┘
 ```
 
-### 为什么用 "断点续查" 而不是每层独立从 root 走？
+### 为什么 HBM 走前缀、CPU/Disk 走成员？
 
-| | HBM RadixTree | CPU/Disk Continuation |
+| | HBM RadixTree | CPU/Disk |
 |---|---|---|
-| 匹配方式 | root 出发，树遍历 | 边遍历：断点续接链 + root 链并列候选 |
-| 缺失处理 | 第一个缺失即停 | 第一个缺失边/缺失 Worker 即停 |
-| root 走查条件 | 总是 | **无条件**（拥有首边即走；与续接链取绝对终点最远者） |
-| 保证 | 匹配的块形成合法前缀链 | 与 HBM 衔接的续接链 + 本层更长副本均可如实报告 |
+| 匹配方式 | root 出发，树遍历 | `tokens_hash` 是否在该 worker 的成员表中 |
+| 缺失处理 | 第一个缺失即停 | 空洞仍计入；只跳过不存在的哈希 |
+| 保证 | 匹配的块形成合法前缀链 | 本节点 pool 持有的请求块全部报告；`_pool` 为租户并集 |
 
-断点续查保证三层命中块是**同一条连续前缀**，与 vLLM prefix cache 的查找语义
-（NPU → CPU → Disk 依次续接）一致。root 链无条件并行走查是为了发现下层更长根副本
-或仅下层命中；响应侧再按绝对终点做互斥切分，同前缀副本不会重复计入 `*_blocks` /
-加权 `matched_tokens`——这正是弃用旧 `skip_root` 规则的原因（旧规则只会制造低估）。
-
-### 为什么是连续匹配而不是平铺索引？
-
-如果不做连续匹配而只用平铺 HashMap（更早实现），会出现"block 0, 1, 3, 4 命中，
-block 2 缺失"的虚高计数。`LowerTierIndexer` 的边图和 HBM 树遍历共同保证了连续匹配。
+HBM 与引擎 device prefix cache 一致：从 root 连续命中。Pool 层 KV 可跨节点读取，
+查询按内容哈希做集合命中，再按 NPU > CPU > Disk 对下标互斥，避免同块重复计数。
 
 ---
 
@@ -470,7 +454,8 @@ pub struct OffloadPoolState {
 Phase 1 的 offload 事件是一条链（引擎一次 offload 多个连续块）。首个块的 parent 是
 事件携带的 `parent_block_hash`，其后每块的 parent 是链中前一个块的 `block_hash`。
 携带 parent_hash 后，Phase 2 的确认事件能把每个块**从正确的父块续接**，而不是统一从
-root 挂接——否则 continuation-edge 图会丢失链式关系，CPU/Disk 断点续查无法工作。
+root 挂接——否则 continuation-edge 图会丢失链式关系，按 `block_hash` 反查
+`(parent, tokens_hash)` 也无法对齐引擎 offload 链。
 
 **匹配后的应用**：命中条目**逐 block** 构造 `Stored` 事件（每个 block 自带
 `parent_hash`）应用，绝不批量合并成单个 `parent_hash: None` 的事件——批量会静默丢失

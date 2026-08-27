@@ -261,30 +261,33 @@ pub struct DpBlocks {
     /// `(npu_blocks + cpu_blocks + disk_blocks) × block_size`.
     ///
     /// Per-medium `*_blocks` are exclusive contributions after partitioning
-    /// absolute coverage ends with priority NPU > CPU > Disk (replicas of the
-    /// same prefix are attributed to the highest tier only). Coordinator
-    /// applies tier affinity weights when scoring.
+    /// with priority NPU > CPU > Disk. NPU is a contiguous prefix; CPU/Disk
+    /// are request-index sets (holes count). A replica of the same index is
+    /// attributed to the highest tier only. Coordinator applies tier
+    /// affinity weights when scoring.
     pub matched_tokens: u32,
     /// Exclusive HBM (NPU) matched block count.
     pub npu_blocks: u32,
-    /// Exclusive CPU matched block count (beyond NPU coverage).
+    /// Exclusive CPU matched block count (request indices present on CPU
+    /// and not covered by the HBM prefix).
     pub cpu_blocks: u32,
-    /// Exclusive Disk matched block count (beyond max(NPU, CPU) coverage).
+    /// Exclusive Disk matched block count (request indices present on Disk
+    /// and not covered by HBM prefix or CPU).
     pub disk_blocks: u32,
 }
 
 /// Per-instance match data returned in query response.
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct InstanceMatchData {
-    /// Longest continuous prefix match across all DP ranks, in tokens.
+    /// Longest unweighted coverage across all DP ranks, in tokens.
     pub longest_matched: u32,
     /// Per-DP-rank matched block counts across media.
     #[serde(rename = "DP")]
     pub dp: HashMap<String, DpBlocks>,
 }
 
-/// Tenant-wide pool hit: exclusive-partition of the max coverage end
-/// on each medium across every instance/DP (same NPU > CPU > Disk rule).
+/// Tenant-wide pool hit: union of per-DP CPU/Disk membership indices,
+/// exclusive-partitioned against `max(npu)` (NPU > CPU > Disk).
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct PoolMatchData {
     /// Unweighted tenant coverage, in tokens (same value as `matched_tokens`).
@@ -1127,7 +1130,7 @@ mod tests {
             "default".to_string(),
             TenantMatchData {
                 instances,
-                // Max ends: npu=3, cpu=4 (DP1 npu 1 + cpu 3) -> exclusive 3/1/0.
+                // Union exclusive of max HBM prefix npu=3: leftover cpu=1.
                 pool: PoolMatchData::from_exclusive(3, 1, 0, 128),
             },
         );

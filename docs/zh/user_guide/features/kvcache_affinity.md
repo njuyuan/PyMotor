@@ -297,7 +297,7 @@ hash_block_size = 512
 ### 整体流程
 
 1. **KV Cache 事件发布**：P 实例完成 prefill 计算后，通过 `kv-events-config` 中配置的 ZMQ 端点发布 KV Cache 事件（包含 block hashes、token IDs、parent hash 等）。
-2. **Conductor 索引**：kv-conductor 作为 ZMQ SUB **主动 connect 到各 P 节点绑定的事件端点**（连接方向 conductor → P，事件数据流 P → conductor），根据 token IDs 重算 XXH3 内容哈希，构建 HBM RadixTree + CPU/Disk continuation-edge 索引。
+2. **Conductor 索引**：kv-conductor 作为 ZMQ SUB **主动 connect 到各 P 节点绑定的事件端点**（连接方向 conductor → P，事件数据流 P → conductor），根据 token IDs 重算 XXH3 内容哈希，构建 HBM RadixTree + CPU/Disk 成员索引。
 3. **亲和性调度决策**：Coordinator（`scheduler_type: kv_cache_affinity`）将 token IDs 发给 kv-conductor，按各 endpoint 的互斥 `*_blocks` 与 `kv_affinity` 介质权重加权得到亲和匹配长度，再按评分策略选择最优 Worker。
 
 ### Conductor 查询结果
@@ -331,18 +331,18 @@ hash_block_size = 512
 
 | 字段 | 计算 |
 |------|------|
-| `npu_blocks` / `cpu_blocks` / `disk_blocks` | 互斥真实命中块数（优先级 NPU > CPU > Disk；同前缀副本只归最高层） |
+| `npu_blocks` / `cpu_blocks` / `disk_blocks` | 互斥真实命中块数（优先级 NPU > CPU > Disk；同一请求下标只归最高层） |
 | `matched_tokens` | `(npu + cpu + disk) × block_size`（未加权真实覆盖） |
 | `longest_matched` | 实例内各 DP `matched_tokens` 的最大值 |
-| `_pool` | 租户内所有实例/DP 的最大覆盖终点再按同一互斥规则切分（整体命中）；调度仍读各实例 `DP` |
+| `_pool` | 租户内 HBM 前缀 max + CPU/Disk 命中下标并集再按同一互斥规则切分（整体命中）；调度仍读各实例 `DP` |
 
 匹配方式：
 
 | 介质 | 匹配方式 |
 |------|----------|
 | HBM（NPU） | RadixTree 最长连续前缀（从 root 走到第一个缺失） |
-| CPU | continuation-edge 连续边匹配：从 HBM 断点续查；root 链（首块副本）无条件走，更长副本不被上游较短命中掩盖 |
-| Disk | continuation-edge：从 `max(HBM, CPU)` 断点续查；root 链同 CPU 层无条件走 |
+| CPU | 本节点 pool 上请求块 `tokens_hash` 集合命中（空洞计入），再与 HBM 前缀下标互斥 |
+| Disk | 同 CPU，再与 HBM 前缀及 CPU 下标互斥 |
 
 ### 调度评分模型
 
