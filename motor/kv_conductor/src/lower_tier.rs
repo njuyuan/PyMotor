@@ -28,8 +28,9 @@
 //! ``(parent_sequence_hash, local_hash) -> child_sequence_hash`` for
 //! two-phase offload/pool ingest and O(1) remove. A parallel
 //! ``tokens_hash → workers`` map serves the query path: pooled KV is
-//! readable from any node, so a query counts every request block whose
-//! content hash is present on a worker, including holes.
+//! readable from any node. The lookup answers whether a worker holds a
+//! given content hash; the query path then walks the request in order and
+//! stops at the first hash no worker in the tenant pool owns.
 
 use parking_lot::RwLock;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -192,7 +193,7 @@ pub struct LowerTierIndexer {
     edges: RwLock<FxHashMap<TransitionKey, EdgeOwnersEntry>>,
     /// Per-worker reverse lookup: ``block_hash ->TransitionKey`` for O(1) remove.
     worker_blocks: RwLock<FxHashMap<WorkerKey, FxHashMap<SequenceBlockHash, TransitionKey>>>,
-    /// ``tokens_hash → workers`` for membership queries (holes count).
+    /// ``tokens_hash → workers`` for membership lookup.
     by_hash: RwLock<FxHashMap<LocalBlockHash, WorkerSet>>,
 }
 
@@ -341,8 +342,9 @@ impl LowerTierIndexer {
 
     /// Per-worker query indices whose ``tokens_hash`` is present on that worker.
     ///
-    /// Holes in the request sequence still count; the caller exclusive-splits
-    /// against the HBM prefix (and CPU vs Disk) by index set difference.
+    /// The caller walks those indices in request order and stops at the first
+    /// hash no tenant pool worker owns; local hits are reported only inside
+    /// that contiguous prefix.
     pub fn query_membership(
         &self,
         local_hashes: &[LocalBlockHash],

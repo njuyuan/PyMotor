@@ -261,18 +261,19 @@ pub struct DpBlocks {
     /// `(npu_blocks + cpu_blocks + disk_blocks) × block_size`.
     ///
     /// Per-medium `*_blocks` are exclusive contributions after partitioning
-    /// with priority NPU > CPU > Disk. NPU is a contiguous prefix; CPU/Disk
-    /// are request-index sets (holes count). A replica of the same index is
-    /// attributed to the highest tier only. Coordinator applies tier
-    /// affinity weights when scoring.
+    /// with priority NPU > CPU > Disk. NPU is a contiguous prefix. CPU/Disk
+    /// are request indices inside the contiguous tenant-wide pool prefix
+    /// (walk stops at the first block no node holds). A replica of the same
+    /// index is attributed to the highest tier only. Coordinator applies
+    /// tier affinity weights when scoring.
     pub matched_tokens: u32,
     /// Exclusive HBM (NPU) matched block count.
     pub npu_blocks: u32,
-    /// Exclusive CPU matched block count (request indices present on CPU
-    /// and not covered by the HBM prefix).
+    /// Exclusive CPU matched block count (request indices in the contiguous
+    /// tenant pool prefix that this DP holds on CPU, not covered by HBM).
     pub cpu_blocks: u32,
-    /// Exclusive Disk matched block count (request indices present on Disk
-    /// and not covered by HBM prefix or CPU).
+    /// Exclusive Disk matched block count (same prefix window, not covered
+    /// by HBM or CPU).
     pub disk_blocks: u32,
 }
 
@@ -286,8 +287,8 @@ pub struct InstanceMatchData {
     pub dp: HashMap<String, DpBlocks>,
 }
 
-/// Tenant-wide pool hit: union of per-DP CPU/Disk membership indices,
-/// exclusive-partitioned against `max(npu)` (NPU > CPU > Disk).
+/// Tenant-wide pool hit: contiguous prefix of the union of per-DP CPU/Disk
+/// indices, exclusive-partitioned against `max(npu)` (NPU > CPU > Disk).
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct PoolMatchData {
     /// Unweighted tenant coverage, in tokens (same value as `matched_tokens`).

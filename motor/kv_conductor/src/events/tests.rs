@@ -843,8 +843,8 @@ fn test_pool_backend_remove_evicts_cache() {
         assert!(state.pending_pool.is_empty());
     }
 
-    // After removing 0xAAA, 0xBBB remains in the CPU tier. Membership query
-    // still hits the remaining request hash.
+    // After removing 0xAAA, 0xBBB remains in the CPU tier. The sequential
+    // pool walk stops at the missing first request block.
     let pool_worker = WorkerKey {
         instance_id: "test-pool".into(),
         backend_id: "test-pool".into(),
@@ -858,10 +858,9 @@ fn test_pool_backend_remove_evicts_cache() {
     );
     assert_eq!(entry.cpu_tiers.worker_block_count(&pool_worker), 1);
     let overlap = entry.find_matches(&token_ids, block_size);
-    assert_eq!(
-        overlap.blocks.get(&pool_worker).copied().unwrap_or(0),
-        1,
-        "remaining block still matches by tokens_hash after the hole"
+    assert!(
+        overlap.blocks.get(&pool_worker).copied().unwrap_or(0) == 0,
+        "global-pool walk stops at the missing first block; the tail is not counted"
     );
 }
 

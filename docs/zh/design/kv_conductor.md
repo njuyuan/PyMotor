@@ -49,16 +49,17 @@
 同一实例同一 DP 的 HBM / CPU / Disk 块是三个不同的 WorkerKey，查询时按 `(instance_id, dp_rank)`
 聚合跨介质命中。`backend_id` 是块的来源后端（引擎实例或 pool daemon），用于事件路由。
 
-**匹配语义**：HBM 按 RadixTree 最长连续前缀匹配。CPU/Disk 按请求块 `tokens_hash`
-是否存在于该 DP 的 pool worker 上计数（空洞也计入；vLLM 可从不同节点读取池化 KV）。
-再按优先级 NPU > CPU > Disk 对**下标集合**互斥切分为 `npu_blocks` / `cpu_blocks` /
-`disk_blocks`（同一请求下标的副本只归最高优先级介质）。
+**匹配语义**：HBM 按 RadixTree 最长连续前缀匹配。CPU/Disk 按请求顺序走：下一步先看
+租户全局池化（任意节点的 CPU/Disk）是否持有该块，有则继续、否则终止；全局有该块时
+再看本 DP 是否持有，有则计入本地命中。再按优先级 NPU > CPU > Disk 对**该连续窗口内
+的下标**互斥切分为 `npu_blocks` / `cpu_blocks` / `disk_blocks`（同一请求下标的副本
+只归最高优先级介质）。
 `matched_tokens = (npu + cpu + disk) × block_size`（未加权真实覆盖）。亲和性评分由
 Coordinator 调度器（`kv_cache_affinity`）按 `*_blocks` 与配置项
 `scheduler_config.kv_affinity.w_npu/w_cpu/w_disk`（默认 `1.0/1.0/0.0`）加权后完成。
 同一 tenant 的 `/query` 响应在实例条目之外带 `_pool`：`npu` 取各 DP 前缀的 max，
-CPU/Disk 对各 DP 命中下标取并集后再做同样的互斥切分（集群整体可用块；调度仍按各实例
-`DP` 选点）。
+CPU/Disk 为全局池化连续前缀（对各节点持有情况取并集，遇缺失即停）再做同样的互斥切分
+（调度仍按各实例 `DP` 选点）。
 
 ---
 
@@ -90,8 +91,9 @@ CPU/Disk 对各 DP 命中下标取并集后再做同样的互斥切分（集群�
 ```
 
 - HBM 是前缀树（从 root 走，第一个缺失即停）
-- CPU/Disk 存储 continuation-edge 图（两阶段 ingest / 按 seq 删除）；查询走
-  ``tokens_hash → workers`` 成员表，请求中出现且本节点 pool 持有的块都计入
+- CPU/Disk 存储 continuation-edge 图（两阶段 ingest / 按 seq 删除）；查询用
+  ``tokens_hash → workers`` 判断某节点是否持有该块。顺序走查：全局池化有该块则继续，
+  否则终止；全局有之后才把本节点持有的块计入本地命中
 - 同一 `(instance_id, dp_rank)` 的跨介质命中在响应中聚合到同一个 DP 条目
 
 ### HBM 索引：ConcurrentRadixTree
@@ -157,38 +159,47 @@ CPU/DISK 不使用完整 RadixTree。ingest 侧是轻量的 **continuation-edge 
 - CPU/Disk block 数量远大于 HBM（可能千万级），完整树内存开销过大
 - Continuation-edge 图只存 `(parent, local_hash) → child` 边，供两阶段
   offload/pool 按正确父块插入、以及按引擎 `block_hash` O(1) 删除
-- 查询不走边：pool 块可从任意节点读取，请求序列中的空洞只要内容哈希在该
-  worker 上存在即计入
+- 查询不走边：先用成员表判断租户内是否有该内容哈希；按请求顺序走，全局缺失即停。
+  本节点只报告这条连续前缀里本地持有的块（vLLM 可从其他节点读取中间块）
 
 **边所有权**：每条边有一个或多个 owner Worker（`Single` / `Multi` 双形态存储），
 同一 block 被多个 Worker 共享时边自动升级为 `Multi`。成员表与边图在
 `store_blocks` / `remove_blocks` / `clear_worker` 中同步更新。
 
-**查询语义**（HBM 前缀 + 本节点成员 + 租户并集）：
+**查询语义**（HBM 前缀 + 全局连续池化 + 本地子集）：
 
 ```text
   query: [A, B, C, D, E, F]
 
   Node1 HBM: A B                 -> npu_end = 2
-  Node1 CPU: A B C F             -> cpu indices {0,1,2,5}
-  Node2 CPU: D E                 -> cpu indices {3,4}
+  Node1 CPU: A B C F
+  Node2 CPU: D E
+  tenant pool union: A B C D E F (contiguous)
+
+  Per-index walk from DP1 npu_end=2:
+    C: global yes, local yes  -> count
+    D: global yes, local no   -> continue
+    E: global yes, local no   -> continue
+    F: global yes, local yes  -> count
 
   DP1 exclusive:
     npu_blocks = 2
-    cpu_blocks = |{2,5}| = 2     // C, F (drop HBM prefix 0,1)
+    cpu_blocks = 2               // C, F
     matched_tokens = 4 * block_size
 
-  _pool:
-    pool_npu = max(npu_end) = 2
-    pool_cpu = {0,1,2,5} ∪ {3,4} minus {0,1} = {2,3,4,5}   // CDEF
+  _pool: contiguous union after max npu=2 -> CDEF
     cpu_blocks = 4
     matched_tokens = 6 * block_size
 
-  Exclusive: npu_blocks = npu_end
-             cpu_blocks = |cpu_indices where i >= npu_end|
-             disk_blocks = |disk_indices where i >= npu_end and i not in cpu|
-  matched_tokens = (npu + cpu + disk) × block_size   // unweighted coverage
-  // Coordinator affinity: round((npu×w_npu + cpu×w_cpu + disk×w_disk) × block_size)
+  If D and E are missing from every node, walk stops at D:
+    DP1 cpu_blocks = 1           // C only; F not counted
+    _pool cpu_blocks = 1
+
+  Exclusive in window [npu_end, pool_end):
+    npu_blocks = npu_end
+    cpu_blocks = |cpu_indices in window|
+    disk_blocks = |disk_indices in window not in cpu|
+  matched_tokens = (npu + cpu + disk) x block_size
 ```
 
 ---
@@ -343,9 +354,7 @@ CPU/DISK 不使用完整 RadixTree。ingest 侧是轻量的 **continuation-edge 
                            ▼
   ┌─ Phase 2: CPU membership ────────────────────────────────┐
   │  cpu_tiers.query_membership(hashes)                      │
-  │  for each query index i: if tokens_hash in by_hash,      │
-  │    record i on that worker's (instance, dp) cpu set      │
-  │  holes count; no edge walk                               │
+  │  record indices per (instance, dp)                       │
   └──────────────────────────────────────────────────────────┘
                            │
                            ▼
@@ -355,29 +364,27 @@ CPU/DISK 不使用完整 RadixTree。ingest 侧是轻量的 **continuation-edge 
   └──────────────────────────────────────────────────────────┘
                            │
                            ▼
-  ┌─ Phase 4: Aggregate ─────────────────────────────────────┐
-  │  build_response:                                         │
-  │    per (instance, dp_rank):                              │
-  │      exclusive *_blocks (NPU prefix vs CPU/Disk sets)    │
-  │      matched_tokens = (npu + cpu + disk) × block_size    │
-  │    longest_matched = max(matched_tokens) across          │
-  │      DP ranks                                            │
-  │    _pool: max(npu) + union(cpu/disk indices), then       │
-  │      the same exclusive split                            │
-  │  (tier weights applied later by Coordinator affinity)    │
+  ┌─ Phase 4: Sequential pool gate + aggregate ──────────────┐
+  │  pool_union = union of all CPU/Disk indices              │
+  │  per DP: walk i = npu .. N-1                             │
+  │    if i not in pool_union: stop                          │
+  │    if local CPU/Disk has i: count local hit              │
+  │  _pool: same walk from max(npu) on the union             │
+  │  exclusive *_blocks (NPU > CPU > Disk) in that window    │
+  │  matched_tokens = (npu + cpu + disk) × block_size        │
   └──────────────────────────────────────────────────────────┘
 ```
 
-### 为什么 HBM 走前缀、CPU/Disk 走成员？
+### 为什么 HBM 走前缀、CPU/Disk 按全局连续池化走？
 
 | | HBM RadixTree | CPU/Disk |
 |---|---|---|
-| 匹配方式 | root 出发，树遍历 | `tokens_hash` 是否在该 worker 的成员表中 |
-| 缺失处理 | 第一个缺失即停 | 空洞仍计入；只跳过不存在的哈希 |
-| 保证 | 匹配的块形成合法前缀链 | 本节点 pool 持有的请求块全部报告；`_pool` 为租户并集 |
+| 匹配方式 | root 出发，树遍历 | 成员表判断持有；按请求顺序走 |
+| 缺失处理 | 第一个缺失即停 | 全局池化没有该块即停 |
+| 保证 | 匹配的块形成合法前缀链 | 全局命中是连续前缀；本地只返回该前缀里本节点有的块 |
 
 HBM 与引擎 device prefix cache 一致：从 root 连续命中。Pool 层 KV 可跨节点读取，
-查询按内容哈希做集合命中，再按 NPU > CPU > Disk 对下标互斥，避免同块重复计数。
+因此中间块不必在本节点；但全局池化必须能连续覆盖到该下标，后面的块才计入。
 
 ---
 

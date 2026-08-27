@@ -15,10 +15,11 @@
 //! - **HBM tree** (`hbm_tree`) — prefix-chain radix tree for NPU blocks.
 //! - **CPU / Disk indexes** (`cpu_tiers` / `disk_tiers`) —
 //!   continuation edges for two-phase ingest (see `lower_tier` and
-//!   `THIRD_PARTY_NOTICES.md`) plus a ``tokens_hash → workers`` map for
-//!   query. A query counts every request block present on that DP's
-//!   pool workers (holes included). vLLM can read pooled KV from any
-//!   node, so membership is the engine-aligned hit.
+//!   `THIRD_PARTY_NOTICES.md`) plus a ``tokens_hash → workers`` map.
+//!   A query walks the request in order: continue only while the block
+//!   exists in the tenant-wide pool (any node); then report it on this
+//!   DP if a local pool worker holds it. `_pool` is that same contiguous
+//!   prefix of the union.
 //! - **offload_pool_state** — bidirectional offload/pool event matching
 //!   (see [`OffloadPoolState`]). The `offload` side now also carries the
 //!   originating `parent_hash` so that lower-tier continuation edges are
@@ -81,27 +82,55 @@ struct DpCoverage {
     disk: FxHashSet<u32>,
 }
 
-impl DpCoverage {
-    /// Exclusive block counts with priority NPU > CPU > Disk.
-    ///
-    /// NPU is a prefix (`0 .. npu`). CPU/Disk are index sets: a hit at `i`
-    /// is attributed to the highest-priority medium that owns it.
-    fn exclusive_blocks(&self) -> (u32, u32, u32) {
-        exclusive_index_counts(self.npu, &self.cpu, &self.disk)
+/// First index at or after `start` missing from `present`, or `query_len`.
+fn pool_contiguous_end(start: u32, query_len: u32, present: &FxHashSet<u32>) -> u32 {
+    let mut i = start;
+    while i < query_len && present.contains(&i) {
+        i += 1;
     }
+    i
 }
 
-fn exclusive_index_counts(
+fn pool_union_indices(coverages: &FxHashMap<(String, DpRank), DpCoverage>) -> FxHashSet<u32> {
+    let mut present = FxHashSet::default();
+    for cov in coverages.values() {
+        present.extend(cov.cpu.iter().copied());
+        present.extend(cov.disk.iter().copied());
+    }
+    present
+}
+
+/// Exclusive block counts in `[npu, end)` with priority NPU > CPU > Disk.
+fn exclusive_in_window(
     npu: u32,
+    end: u32,
     cpu: &FxHashSet<u32>,
     disk: &FxHashSet<u32>,
 ) -> (u32, u32, u32) {
-    let cpu_n = cpu.iter().filter(|&&i| i >= npu).count() as u32;
+    let cpu_n = cpu.iter().filter(|&&i| i >= npu && i < end).count() as u32;
     let disk_n = disk
         .iter()
-        .filter(|&&i| i >= npu && !cpu.contains(&i))
+        .filter(|&&i| i >= npu && i < end && !cpu.contains(&i))
         .count() as u32;
     (npu, cpu_n, disk_n)
+}
+
+fn pool_exclusive(
+    coverages: &FxHashMap<(String, DpRank), DpCoverage>,
+    query_len: u32,
+) -> (u32, u32, u32) {
+    let pool_npu = coverages.values().map(|c| c.npu).max().unwrap_or(0);
+    let mut cpu = FxHashSet::default();
+    let mut disk = FxHashSet::default();
+    for cov in coverages.values() {
+        cpu.extend(cov.cpu.iter().copied());
+        disk.extend(cov.disk.iter().copied());
+    }
+    let mut present = FxHashSet::default();
+    present.extend(cpu.iter().copied());
+    present.extend(disk.iter().copied());
+    let end = pool_contiguous_end(pool_npu, query_len, &present);
+    exclusive_in_window(pool_npu, end, &cpu, &disk)
 }
 
 // ---------------------------------------------------------------------------
@@ -273,11 +302,13 @@ impl IndexerEntry {
         self.find_matches_with_coverage(block_hashes).0
     }
 
-    /// Query with per-DP HBM prefix length and CPU/Disk membership indices.
+    /// Query with per-DP HBM prefix and CPU/Disk hits inside the contiguous
+    /// tenant-wide pool prefix.
     ///
-    /// Matching still records per-worker hit counts in `OverlapBlocks`
-    /// (for diagnostics / unit tests). Response assembly exclusive-partitions
-    /// HBM prefix vs CPU/Disk index sets into `*_blocks`.
+    /// At each request index after this DP's HBM prefix: continue only if
+    /// any node holds the block in CPU/Disk; then count it locally if this
+    /// DP holds it. Matching still records per-worker hit counts in
+    /// `OverlapBlocks` (for diagnostics / unit tests).
     fn find_matches_with_coverage(
         &self,
         block_hashes: &[LocalBlockHash],
@@ -299,9 +330,23 @@ impl IndexerEntry {
             entry.npu = entry.npu.max(m.depth);
         }
 
-        // 2) CPU / Disk: set membership of request hashes on this DP's pool.
-        self.lower_tier_membership(block_hashes, &self.cpu_tiers, &mut overlap, &mut coverages);
-        self.lower_tier_membership(block_hashes, &self.disk_tiers, &mut overlap, &mut coverages);
+        // 2) CPU / Disk membership, then sequential gate on the tenant pool.
+        let cpu_hits = self.lower_tier_membership(block_hashes, &self.cpu_tiers, &mut coverages);
+        let disk_hits = self.lower_tier_membership(block_hashes, &self.disk_tiers, &mut coverages);
+
+        let query_len = block_hashes.len() as u32;
+        let pool_union = pool_union_indices(&coverages);
+        for (worker, indices) in cpu_hits.into_iter().chain(disk_hits) {
+            let npu = coverages
+                .get(&(worker.instance_id.clone(), worker.dp_rank))
+                .map(|c| c.npu)
+                .unwrap_or(0);
+            let end = pool_contiguous_end(npu, query_len, &pool_union);
+            let n = indices.iter().filter(|&&i| i >= npu && i < end).count();
+            if n > 0 {
+                overlap.add_blocks(worker, n as u32);
+            }
+        }
 
         (overlap, coverages)
     }
@@ -311,31 +356,30 @@ impl IndexerEntry {
         &self,
         block_hashes: &[LocalBlockHash],
         tiers: &LowerTierIndexer,
-        overlap: &mut OverlapBlocks,
         coverages: &mut FxHashMap<(String, DpRank), DpCoverage>,
-    ) {
+    ) -> FxHashMap<WorkerKey, FxHashSet<u32>> {
         if block_hashes.is_empty() {
-            return;
+            return FxHashMap::default();
         }
         let hits = tiers.query_membership(block_hashes);
-        for (worker, indices) in hits {
+        for (worker, indices) in &hits {
             if indices.is_empty() {
                 continue;
             }
-            overlap.add_blocks(worker.clone(), indices.len() as u32);
             let entry = coverages
                 .entry((worker.instance_id.clone(), worker.dp_rank))
                 .or_default();
             match worker.medium {
                 StorageMedium::Cpu => {
-                    entry.cpu.extend(indices);
+                    entry.cpu.extend(indices.iter().copied());
                 }
                 StorageMedium::Disk => {
-                    entry.disk.extend(indices);
+                    entry.disk.extend(indices.iter().copied());
                 }
                 StorageMedium::Npu | StorageMedium::Unknown => {}
             }
         }
+        hits
     }
 
     // -----------------------------------------------------------------------
@@ -881,18 +925,18 @@ impl Indexer {
         );
         let t_tree = t0.elapsed();
 
-        let resp = self.build_response(&overlap, &coverages, model_name, tenant_id, block_size);
+        let resp = self.build_response(
+            &overlap,
+            &coverages,
+            model_name,
+            tenant_id,
+            block_size,
+            block_hashes.len() as u32,
+        );
         let total = t0.elapsed();
 
-        let pool_npu = coverages.values().map(|c| c.npu).max().unwrap_or(0);
-        let mut pool_cpu = FxHashSet::default();
-        let mut pool_disk = FxHashSet::default();
-        for c in coverages.values() {
-            pool_cpu.extend(c.cpu.iter().copied());
-            pool_disk.extend(c.disk.iter().copied());
-        }
         let (npu_blocks, cpu_blocks, disk_blocks) =
-            exclusive_index_counts(pool_npu, &pool_cpu, &pool_disk);
+            pool_exclusive(&coverages, block_hashes.len() as u32);
 
         tracing::debug!(
             num_tokens = token_ids.len(),
@@ -925,15 +969,22 @@ impl Indexer {
         let (overlap, coverages) = entry.find_matches_with_coverage(block_hashes);
         // Default to 1 token per hash (no scaling) since we don't know the
         // original block_size from the hash alone.
-        self.build_response(&overlap, &coverages, model_name, tenant_id, 1)
+        self.build_response(
+            &overlap,
+            &coverages,
+            model_name,
+            tenant_id,
+            1,
+            block_hashes.len() as u32,
+        )
     }
 
     /// Build a `QueryResponse` from per-DP HBM prefix + CPU/Disk membership.
     ///
-    /// `*_blocks` are exclusive contributions (priority NPU > CPU > Disk)
-    /// by index-set difference, not by subtracting coverage ends.
-    /// `_pool` unions CPU/Disk indices across every instance/DP, then
-    /// exclusive-splits against `max(npu)` (the tenant HBM prefix).
+    /// Walk is sequential: after this DP's HBM prefix, continue only while
+    /// the tenant-wide pool (any node, CPU or Disk) holds the next block;
+    /// then count a local hit if this DP holds it. `_pool` uses the same
+    /// contiguous prefix of the union, exclusive-split against `max(npu)`.
     /// `matched_tokens = (npu + cpu + disk) × block_size` (unweighted coverage;
     /// Coordinator applies tier affinity weights).
     fn build_response(
@@ -943,6 +994,7 @@ impl Indexer {
         model_name: &str,
         tenant_id: &str,
         block_size: u32,
+        query_len: u32,
     ) -> Result<QueryResponse, KvConductorError> {
         if overlap.is_empty() {
             return Err(KvConductorError::NoWorkers {
@@ -952,16 +1004,11 @@ impl Indexer {
         }
 
         let mut instance_data: HashMap<String, InstanceMatchData> = HashMap::new();
-        let mut pool_npu = 0u32;
-        let mut pool_cpu = FxHashSet::default();
-        let mut pool_disk = FxHashSet::default();
+        let pool_union = pool_union_indices(coverages);
 
         for ((instance_id, dp_rank), cov) in coverages {
-            pool_npu = pool_npu.max(cov.npu);
-            pool_cpu.extend(cov.cpu.iter().copied());
-            pool_disk.extend(cov.disk.iter().copied());
-
-            let (npu, cpu, disk) = cov.exclusive_blocks();
+            let end = pool_contiguous_end(cov.npu, query_len, &pool_union);
+            let (npu, cpu, disk) = exclusive_in_window(cov.npu, end, &cov.cpu, &cov.disk);
             let covered = npu.saturating_add(cpu).saturating_add(disk);
 
             let dp_rank_str = dp_rank.to_string();
@@ -977,7 +1024,7 @@ impl Indexer {
             imd.longest_matched = imd.dp.values().map(|d| d.matched_tokens).max().unwrap_or(0);
         }
 
-        let (npu, cpu, disk) = exclusive_index_counts(pool_npu, &pool_cpu, &pool_disk);
+        let (npu, cpu, disk) = pool_exclusive(coverages, query_len);
         let pool = PoolMatchData::from_exclusive(npu, cpu, disk, block_size);
 
         let mut response = QueryResponse::default();

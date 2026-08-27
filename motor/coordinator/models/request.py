@@ -69,8 +69,8 @@ class RequestInfo(BaseModel):
         default=None,
         exclude=True,
         description="Tenant-wide conductor `_pool` aggregate from /query: exclusive "
-        "NPU/CPU/Disk coverage of membership hits anywhere in the tenant "
-        "(HBM prefix max, CPU/Disk index-set union). "
+        "NPU/CPU/Disk coverage of the contiguous tenant pool prefix "
+        "(HBM prefix max, then sequential union of CPU/Disk). "
         "Excluded from serialization.",
     )
     api: str = Field(..., description="API need to be forwarded")

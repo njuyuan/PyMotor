@@ -334,14 +334,14 @@ hash_block_size = 512
 | `npu_blocks` / `cpu_blocks` / `disk_blocks` | 互斥真实命中块数（优先级 NPU > CPU > Disk；同一请求下标只归最高层） |
 | `matched_tokens` | `(npu + cpu + disk) × block_size`（未加权真实覆盖） |
 | `longest_matched` | 实例内各 DP `matched_tokens` 的最大值 |
-| `_pool` | 租户内 HBM 前缀 max + CPU/Disk 命中下标并集再按同一互斥规则切分（整体命中）；调度仍读各实例 `DP` |
+| `_pool` | 租户内 HBM 前缀 max + 全局池化连续并集前缀再按同一互斥规则切分（整体命中）；调度仍读各实例 `DP` |
 
 匹配方式：
 
 | 介质 | 匹配方式 |
 |------|----------|
 | HBM（NPU） | RadixTree 最长连续前缀（从 root 走到第一个缺失） |
-| CPU | 本节点 pool 上请求块 `tokens_hash` 集合命中（空洞计入），再与 HBM 前缀下标互斥 |
+| CPU | 按请求顺序：全局池化有该块则继续，否则终止；全局有且本节点有则计入，再与 HBM 前缀互斥 |
 | Disk | 同 CPU，再与 HBM 前缀及 CPU 下标互斥 |
 
 ### 调度评分模型

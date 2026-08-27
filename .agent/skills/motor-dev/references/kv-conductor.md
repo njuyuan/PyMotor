@@ -181,9 +181,10 @@ Each `Block` node:
 
 ### CPU/Disk: FxHashMap (Flat)
 
-**Why flat membership for query:** Pool blocks are readable from any node.
-The query asks which request hashes this worker holds, including holes.
-Continuation edges remain for two-phase ingest and O(1) remove.
+**Why flat membership for lookup:** Pool blocks are readable from any node.
+The index maps `tokens_hash → workers`. The query walks the request in order
+and stops at the first hash no tenant pool worker owns; a DP then reports
+local hits inside that contiguous prefix.
 
 ```rust
 by_hash: RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>
@@ -194,19 +195,20 @@ the continuation-edge map.
 
 ### Scoring Model
 
-Per DP, Conductor exclusive-partitions HBM prefix length vs CPU/Disk
-membership indices (NPU > CPU > Disk):
+Per DP, Conductor walks after the HBM prefix and exclusive-partitions inside
+the contiguous tenant-wide pool window (NPU > CPU > Disk):
 
 ``` text
+pool_end    = first index >= npu_end missing from the tenant CPU/Disk union
 npu_blocks  = npu_end
-cpu_blocks  = |cpu_indices where i >= npu_end|
-disk_blocks = |disk_indices where i >= npu_end and i not in cpu|
+cpu_blocks  = |local cpu indices in [npu_end, pool_end)|
+disk_blocks = |local disk indices in [npu_end, pool_end) not in cpu|
 matched_tokens = (npu + cpu + disk) × block_size   # unweighted coverage
 longest_matched = max(matched_tokens over DP ranks)
 ```
 
 `_pool` (reserved tenant-map key, sibling of instance IDs) takes `max(npu_end)`
-and the union of CPU/Disk index sets across every instance/DP, then applies
+and the same contiguous walk on the union of CPU/Disk indices, then applies
 the same exclusive split. Scheduler ranking still reads per-instance
 `DP`; Coordinator stashes `_pool` on `req_info.kv_affinity_pool`.
 
@@ -429,12 +431,13 @@ Indexer.query(model, tenant, token_ids, block_size)
   │
   ├─ Disk membership lookup (same pattern)
   │
-  └─ Score aggregation (build_response):
-      per-DP exclusive *_blocks (NPU prefix vs CPU/Disk index sets)
+  └─ Sequential pool gate (build_response):
+      pool_union = union of all CPU/Disk indices
+      per-DP: walk from npu; stop at first index missing from pool_union;
+      count local hits inside that window; exclusive *_blocks
       matched_tokens = (npu + cpu + disk) × block_size
       (no server-side weighting — Coordinator applies kv_affinity)
-      Group by: tenant → instance → DP, plus tenant `_pool`
-      `_pool` = max(npu) + union of cpu/disk indices, then exclusive split
+      `_pool` = same walk from max(npu) on the union
 ```
 
 **Response shape:**
@@ -466,8 +469,8 @@ Example assumes exclusive `npu_blocks=3`, `block_size=128` → coverage `matched
 Coordinator affinity re-weights `*_blocks` via `scheduler_config.kv_affinity`.
 Each `DpBlocks` object carries `matched_tokens` (coverage length in
 tokens) and exclusive `npu_blocks` / `cpu_blocks` / `disk_blocks` raw counts.
-`_pool` is the same exclusive partition applied to `max(npu)` plus the union
-of CPU/Disk membership indices across the tenant.
+`_pool` is the contiguous prefix of the tenant CPU/Disk union after
+`max(npu)`, exclusive-partitioned the same way.
 
 ---
 

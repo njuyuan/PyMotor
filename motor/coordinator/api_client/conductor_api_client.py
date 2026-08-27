@@ -63,9 +63,10 @@ def conductor_instance_id(instance: Instance) -> str:
 def split_conductor_tenant(tenant: dict[str, Any] | None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split a /query tenant map into per-instance hits and the `_pool` aggregate.
 
-    Instance keys are unchanged. `_pool` is the tenant-wide union of
-    per-node CPU/Disk membership hits, exclusive of the max HBM prefix
-    (NPU > CPU > Disk), and is never used as an instance id.
+    Instance keys are unchanged. `_pool` is the contiguous prefix of the
+    tenant-wide CPU/Disk union (walk stops at the first missing block),
+    exclusive of the max HBM prefix (NPU > CPU > Disk), and is never used
+    as an instance id.
     """
     if not isinstance(tenant, dict):
         return {}, {}

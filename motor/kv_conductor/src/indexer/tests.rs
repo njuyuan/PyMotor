@@ -1117,8 +1117,8 @@ fn test_pool_aggregate_across_instances() {
     assert_eq!(tenant["inst-b"].dp["0"].npu_blocks, 2);
     assert_eq!(tenant["inst-b"].dp["0"].cpu_blocks, 0);
 
-    // Pool unions CPU indices {1,2} with B's empty set, exclusive of max
-    // HBM prefix npu=2 → remaining {2} → cpu_blocks=1.
+    // Pool contiguous prefix of the union: hashes[1] and hashes[2] are
+    // present, exclusive of max HBM prefix npu=2 → remaining {2} → cpu_blocks=1.
     assert_eq!(tenant.pool.npu_blocks, 2);
     assert_eq!(tenant.pool.cpu_blocks, 1);
     assert_eq!(tenant.pool.disk_blocks, 0);
@@ -1135,8 +1135,9 @@ fn test_pool_aggregate_across_instances() {
 fn test_pool_membership_scattered_blocks_across_nodes() {
     // Request ABCDEF. Node1 pool holds A,B,C,F (F is stored after C, not D).
     // Node2 pool holds D,E. DP1 HBM holds A,B.
-    // Per-node membership: DP1 CPU exclusive hits are C and F.
-    // Tenant `_pool` unions C,D,E,F (exclusive of HBM prefix AB).
+    // Sequential walk: D and E exist in the tenant pool so the prefix
+    // continues through F. DP1 local hits inside that prefix are C and F.
+    // `_pool` is the contiguous union prefix CDEF (exclusive of HBM AB).
     let indexer = Indexer::new();
     let entry = indexer.get_or_create("model-abcdef", "default");
 
@@ -1252,4 +1253,91 @@ fn test_pool_membership_scattered_blocks_across_nodes() {
     assert_eq!(tenant.pool.disk_blocks, 0);
     assert_eq!(tenant.pool.matched_tokens, 24);
     assert_eq!(tenant.pool.longest_matched, 24);
+}
+
+#[test]
+fn test_pool_global_hole_stops_before_scattered_tail() {
+    // Same ABCDEF layout as above, but D and E are absent from every node.
+    // Sequential walk stops at D; F on node1 is not counted.
+    let indexer = Indexer::new();
+    let entry = indexer.get_or_create("model-abcdef-hole", "default");
+
+    let tokens: Vec<i64> = (0..24).collect();
+    let hashes = compute_block_hash_for_seq(&tokens, 4);
+    assert_eq!(hashes.len(), 6);
+
+    let wk_npu = WorkerKey {
+        instance_id: "node1".into(),
+        backend_id: "node1".into(),
+        dp_rank: 0,
+        medium: StorageMedium::Npu,
+    };
+    entry
+        .apply_event(
+            &wk_npu,
+            &KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: None,
+                start_position: None,
+                blocks: vec![
+                    KvCacheStoredBlockData {
+                        block_hash: 100,
+                        tokens_hash: hashes[0].0,
+                    },
+                    KvCacheStoredBlockData {
+                        block_hash: 101,
+                        tokens_hash: hashes[1].0,
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+
+    let wk_cpu_n1 = WorkerKey {
+        instance_id: "node1".into(),
+        backend_id: "pool-n1".into(),
+        dp_rank: 0,
+        medium: StorageMedium::Cpu,
+    };
+    entry
+        .apply_event(
+            &wk_cpu_n1,
+            &KvCacheEventData::Stored(KvCacheStoreData {
+                parent_hash: None,
+                start_position: None,
+                blocks: vec![
+                    KvCacheStoredBlockData {
+                        block_hash: 200,
+                        tokens_hash: hashes[0].0,
+                    },
+                    KvCacheStoredBlockData {
+                        block_hash: 201,
+                        tokens_hash: hashes[1].0,
+                    },
+                    KvCacheStoredBlockData {
+                        block_hash: 202,
+                        tokens_hash: hashes[2].0,
+                    },
+                    KvCacheStoredBlockData {
+                        block_hash: 203,
+                        tokens_hash: hashes[5].0,
+                    },
+                ],
+            }),
+        )
+        .unwrap();
+
+    let resp = indexer
+        .query("model-abcdef-hole", "default", &tokens, 4)
+        .unwrap();
+    let tenant = &resp.tenants["default"];
+    let dp1 = &tenant["node1"].dp["0"];
+    assert_eq!(dp1.npu_blocks, 2);
+    assert_eq!(dp1.cpu_blocks, 1);
+    assert_eq!(dp1.disk_blocks, 0);
+    assert_eq!(dp1.matched_tokens, 12);
+
+    assert_eq!(tenant.pool.npu_blocks, 2);
+    assert_eq!(tenant.pool.cpu_blocks, 1);
+    assert_eq!(tenant.pool.disk_blocks, 0);
+    assert_eq!(tenant.pool.matched_tokens, 12);
 }
