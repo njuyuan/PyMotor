@@ -97,6 +97,11 @@ pub struct EndpointInfo {
     pub engine_type: String,
     pub dp_rank: DpRank,
     pub replay_endpoint: Option<String>,
+    /// `true` for a pool publisher (e.g. a Mooncake master registered via the
+    /// legacy `endpoint` field). Such an entry describes an event source, not
+    /// an engine DP that can serve requests, so it is never a query candidate.
+    #[serde(skip)]
+    pub is_pool_publisher: bool,
 }
 
 /// A registered worker entry.
@@ -132,46 +137,34 @@ pub struct WorkerRegistry {
     /// Built from HBM endpoint registrations; consumed by the pool subscriber
     /// to map `backend_id` in events to the correct DP(s).
     hbm_ip_index: HbmIpIndex,
-    /// Pod IP → DPs for every backend. This registration-only index is the
-    /// authoritative source of query candidates and is never used to fan out
-    /// backend events.
-    pod_dp_index: HbmIpIndex,
 }
 
 impl WorkerRegistry {
-    /// Snapshot every DP in the registration-derived Pod → DPs index.
+    /// Engine DPs registered for `model_name` / `tenant_id`: the candidate set
+    /// for lower-tier (pooled) walks.
     ///
-    /// A set removes duplicates caused by multiple Pod endpoints or repeated
-    /// registration. Unlike cache ownership, this includes DPs that have not
-    /// emitted any KV event yet.
-    fn global_dps(&self) -> FxHashSet<(InstanceId, DpRank)> {
-        self.pod_dp_index
-            .read()
-            .values()
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
-    /// Restrict the global DP snapshot to the model/tenant being queried.
-    ///
-    /// The Pod index is cluster-wide; without this guard, a pooled prefix for
-    /// one model could be reported against a DP serving another model.
+    /// Sourced from the registration table rather than from cache ownership, so
+    /// a DP that has not emitted any KV event yet still participates — it can
+    /// fetch pooled blocks like everyone else, and reporting 0 for it would
+    /// overstate its prefill cost. Every registration counts, whatever its
+    /// transport (`tcp://`, `ipc://`, legacy `endpoint`, or HTTP-events-only
+    /// with no endpoint at all). Pool publishers are excluded: they describe an
+    /// event source, not a DP the scheduler can route to.
     async fn query_dps(
         &self,
         model_name: &str,
         tenant_id: &str,
     ) -> FxHashSet<(InstanceId, DpRank)> {
-        let global_dps = self.global_dps();
         let instances = self.instances.read().await;
-        global_dps
-            .into_iter()
-            .filter(|(instance_id, dp_rank)| {
-                instances.get(instance_id).is_some_and(|entry| {
-                    entry.model_name == model_name
-                        && entry.tenant_id == tenant_id
-                        && entry.endpoints.contains_key(dp_rank)
-                })
+        instances
+            .values()
+            .filter(|entry| entry.model_name == model_name && entry.tenant_id == tenant_id)
+            .flat_map(|entry| {
+                entry
+                    .endpoints
+                    .values()
+                    .filter(|info| !info.is_pool_publisher)
+                    .map(|info| (entry.instance_id.clone(), info.dp_rank))
             })
             .collect()
     }
@@ -227,7 +220,6 @@ impl WorkerRegistry {
             indexer: Arc::new(Indexer::with_config(config)),
             zmq_subscribers: tokio::sync::RwLock::new(HashMap::new()),
             hbm_ip_index: Arc::new(ParkingRwLock::new(HashMap::new())),
-            pod_dp_index: Arc::new(ParkingRwLock::new(HashMap::new())),
         }
     }
 
@@ -293,16 +285,6 @@ impl WorkerRegistry {
                 }
                 drop(subs);
 
-                // Query candidates follow registrations rather than cache
-                // ownership. Remove the old Pod mapping even when the backend
-                // is unchanged, because the endpoint may have moved.
-                remove_hbm_ip_index_entries(
-                    &self.pod_dp_index,
-                    &old_medium_endpoints,
-                    &req.instance_id,
-                    req.dp_rank,
-                );
-
                 // Drop radix tree data if backend changed.
                 if backend_changed {
                     let ie = self.indexer.get(&req.modelname, &req.tenant_id);
@@ -317,17 +299,6 @@ impl WorkerRegistry {
                     );
                 }
             }
-        }
-
-        // Every engine registration contributes to the authoritative global
-        // DP set, regardless of whether its backend uses IP-based auto-attach.
-        if !is_pool {
-            add_hbm_ip_index_entries(
-                &self.pod_dp_index,
-                &req.medium_endpoints,
-                &req.instance_id,
-                req.dp_rank,
-            );
         }
 
         // Index HBM endpoint IPs for pool backends.
@@ -402,6 +373,7 @@ impl WorkerRegistry {
                 engine_type: req.engine_type.clone(),
                 dp_rank: req.dp_rank,
                 replay_endpoint: req.replay_endpoint.clone(),
+                is_pool_publisher: is_pool,
             },
         );
 
@@ -464,12 +436,6 @@ impl WorkerRegistry {
                 if let Some(info) = entry.endpoints.get(&req.dp_rank) {
                     remove_hbm_ip_index_entries(
                         &self.hbm_ip_index,
-                        &info.medium_endpoints,
-                        &req.instance_id,
-                        req.dp_rank,
-                    );
-                    remove_hbm_ip_index_entries(
-                        &self.pod_dp_index,
                         &info.medium_endpoints,
                         &req.instance_id,
                         req.dp_rank,
@@ -737,23 +703,185 @@ mod tests {
         assert_eq!(extract_ip_from_endpoint("tcp://[:5557"), None);
     }
 
-    // ── Pod registration index ────────────────────────────────────────
+    // ── Query candidate DPs ────────────────────────────────────────────
 
-    fn npu_endpoints(url: &str) -> HashMap<String, String> {
-        HashMap::from([("npu".to_string(), url.to_string())])
+    fn register_req(instance_id: &str, dp_rank: u32, model: &str) -> RegisterRequest {
+        RegisterRequest {
+            instance_id: instance_id.to_string(),
+            medium_endpoints: HashMap::new(),
+            endpoint: None,
+            engine_type: "vLLM".to_string(),
+            modelname: model.to_string(),
+            block_size: 128,
+            dp_rank,
+            store_backend: "Mooncake".to_string(),
+            replay_endpoint: None,
+            tenant_id: "default".to_string(),
+        }
     }
 
-    #[test]
-    fn test_global_dps_are_deduplicated_from_pod_index() {
+    fn dps(pairs: &[(&str, u32)]) -> FxHashSet<(InstanceId, DpRank)> {
+        pairs.iter().map(|(i, d)| (i.to_string(), *d)).collect()
+    }
+
+    #[tokio::test]
+    async fn test_query_dps_follows_registration_regardless_of_transport() {
         let registry = WorkerRegistry::new();
-        let endpoints = npu_endpoints("tcp://10.244.0.5:50090");
-        add_hbm_ip_index_entries(&registry.pod_dp_index, &endpoints, "prefill-1", 0);
-        add_hbm_ip_index_entries(&registry.pod_dp_index, &endpoints, "prefill-1", 0);
-        add_hbm_ip_index_entries(&registry.pod_dp_index, &endpoints, "prefill-1", 1);
+
+        // tcp:// NPU endpoint — the only shape the HBM IP index understands.
+        let mut tcp = register_req("prefill-1", 0, "m");
+        tcp.medium_endpoints
+            .insert("npu".into(), "tcp://10.244.0.5:50090".into());
+        registry.register(&tcp).await.unwrap();
+
+        // ipc:// endpoint: no IP to index, still a registered DP.
+        let mut ipc = register_req("prefill-1", 1, "m");
+        ipc.medium_endpoints
+            .insert("npu".into(), "ipc:///tmp/kv-events-1".into());
+        registry.register(&ipc).await.unwrap();
+
+        // Engine on a non-pool backend using the legacy single `endpoint`.
+        let mut legacy = register_req("decode-1", 0, "m");
+        legacy.store_backend = "YuanRong".into();
+        legacy.endpoint = Some("tcp://10.244.0.6:50090".into());
+        registry.register(&legacy).await.unwrap();
+
+        // HTTP-events-only publisher: no endpoint at all.
+        registry
+            .register(&register_req("decode-2", 3, "m"))
+            .await
+            .unwrap();
+
+        // Same model, different tenant / different model: excluded.
+        let mut other_tenant = register_req("prefill-9", 0, "m");
+        other_tenant.tenant_id = "tenant-b".into();
+        registry.register(&other_tenant).await.unwrap();
+        registry
+            .register(&register_req("prefill-8", 0, "other-model"))
+            .await
+            .unwrap();
 
         assert_eq!(
-            registry.global_dps(),
-            FxHashSet::from_iter([("prefill-1".to_string(), 0), ("prefill-1".to_string(), 1),])
+            registry.query_dps("m", "default").await,
+            dps(&[
+                ("prefill-1", 0),
+                ("prefill-1", 1),
+                ("decode-1", 0),
+                ("decode-2", 3)
+            ])
+        );
+        assert_eq!(
+            registry.query_dps("m", "tenant-b").await,
+            dps(&[("prefill-9", 0)])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_dps_excludes_pool_publisher_and_unregistered() {
+        let registry = WorkerRegistry::new();
+
+        // Mooncake master: pool backend + legacy endpoint => pool publisher.
+        let mut master = register_req("mooncake-master", 0, "m");
+        master.endpoint = Some("tcp://10.244.0.100:5557".into());
+        registry.register(&master).await.unwrap();
+
+        let mut engine = register_req("prefill-1", 0, "m");
+        engine
+            .medium_endpoints
+            .insert("npu".into(), "tcp://10.244.0.5:50090".into());
+        registry.register(&engine).await.unwrap();
+        let mut engine_dp1 = register_req("prefill-1", 1, "m");
+        engine_dp1
+            .medium_endpoints
+            .insert("npu".into(), "tcp://10.244.0.5:50091".into());
+        registry.register(&engine_dp1).await.unwrap();
+
+        assert_eq!(
+            registry.query_dps("m", "default").await,
+            dps(&[("prefill-1", 0), ("prefill-1", 1)])
+        );
+
+        registry
+            .unregister(&UnregisterRequest {
+                instance_id: "prefill-1".into(),
+                engine_type: "vLLM".into(),
+                modelname: "m".into(),
+                block_size: 128,
+                dp_rank: 1,
+                tenant_id: "default".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            registry.query_dps("m", "default").await,
+            dps(&[("prefill-1", 0)])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_reports_pooled_reach_for_endpoint_less_registration() {
+        // Both DPs are HTTP-events-only (no ZMQ endpoint, so nothing an IP
+        // index could see). Only inst-a has reported the pooled chain; inst-c
+        // can still fetch it and must show up with the same CPU reach.
+        let registry = WorkerRegistry::new();
+        registry
+            .register(&register_req("inst-a", 0, "m"))
+            .await
+            .unwrap();
+        registry
+            .register(&register_req("inst-c", 0, "m"))
+            .await
+            .unwrap();
+
+        let tokens: Vec<i64> = (0..8).collect();
+        let hashes = crate::hashing::compute_block_hash_for_seq(&tokens, 4);
+        let entry = registry.indexer().get("m", "default").unwrap();
+        let owner = WorkerKey {
+            instance_id: "inst-a".into(),
+            backend_id: "inst-a".into(),
+            dp_rank: 0,
+            medium: StorageMedium::Cpu,
+        };
+        entry
+            .apply_event(
+                &owner,
+                &KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: hashes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| KvCacheStoredBlockData {
+                            block_hash: 100 + i as u64,
+                            tokens_hash: h.0,
+                        })
+                        .collect(),
+                }),
+            )
+            .unwrap();
+
+        let resp = registry
+            .query(&QueryRequest {
+                model: "m".into(),
+                block_size: 4,
+                token_ids: tokens,
+                tenant_id: "default".into(),
+            })
+            .await
+            .unwrap();
+        let tenant = &resp.tenants["default"];
+
+        let dp_a = &tenant["inst-a"].dp["0"];
+        assert_eq!((dp_a.cpu_blocks, dp_a.cpu_local_blocks), (2, 2));
+        let dp_c = &tenant["inst-c"].dp["0"];
+        assert_eq!(
+            (
+                dp_c.cpu_blocks,
+                dp_c.cpu_local_blocks,
+                dp_c.cpu_remote_blocks
+            ),
+            (2, 0, 2)
         );
     }
 }
