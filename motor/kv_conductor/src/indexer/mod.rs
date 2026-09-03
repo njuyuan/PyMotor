@@ -86,6 +86,22 @@ struct MediumEnds {
     cpu_local: u32,
 }
 
+/// The pooled media a lower-tier walk can run on, in lookup order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LowerTier {
+    Cpu,
+    Disk,
+}
+
+impl LowerTier {
+    fn medium(self) -> StorageMedium {
+        match self {
+            Self::Cpu => StorageMedium::Cpu,
+            Self::Disk => StorageMedium::Disk,
+        }
+    }
+}
+
 /// The two accumulators a matching pass writes into.
 struct MatchSink<'a> {
     /// Per-worker block counts — diagnostics, plus the "any hit at all" gate.
@@ -297,13 +313,12 @@ impl IndexerEntry {
                 continue;
             }
             overlap.add_blocks(worker.clone(), m.depth);
-            Self::note_medium_end(
-                &mut medium_ends,
-                &worker.instance_id,
-                worker.dp_rank,
-                StorageMedium::Npu,
-                m.depth,
-            );
+            // `Npu` and `Unknown` workers both live in the HBM tree; the
+            // per-DP end is the farthest of them.
+            let ends = medium_ends
+                .entry((worker.instance_id.clone(), worker.dp_rank))
+                .or_default();
+            ends.npu = ends.npu.max(m.depth);
         }
 
         // Breakpoints need last_seq_hash for continuation.
@@ -330,8 +345,7 @@ impl IndexerEntry {
         let cpu_breaks = self.lower_tier_lookup(
             block_hashes,
             &hbm_breaks,
-            &self.cpu_tiers,
-            StorageMedium::Cpu,
+            LowerTier::Cpu,
             known_dps,
             &mut sink,
         );
@@ -342,8 +356,7 @@ impl IndexerEntry {
         self.lower_tier_lookup(
             block_hashes,
             &disk_breaks,
-            &self.disk_tiers,
-            StorageMedium::Disk,
+            LowerTier::Disk,
             known_dps,
             &mut sink,
         );
@@ -368,51 +381,6 @@ impl IndexerEntry {
             dps.insert((wk.instance_id, wk.dp_rank));
         }
         dps
-    }
-
-    #[inline]
-    fn note_medium_end(
-        medium_ends: &mut FxHashMap<(String, DpRank), MediumEnds>,
-        instance_id: &str,
-        dp_rank: DpRank,
-        medium: StorageMedium,
-        end: u32,
-    ) {
-        let entry = medium_ends
-            .entry((instance_id.to_string(), dp_rank))
-            .or_default();
-        match medium {
-            StorageMedium::Npu | StorageMedium::Unknown => {
-                entry.npu = entry.npu.max(end);
-            }
-            StorageMedium::Cpu => {
-                entry.cpu = entry.cpu.max(end);
-            }
-            StorageMedium::Disk => {
-                entry.disk = entry.disk.max(end);
-            }
-        }
-    }
-
-    /// Record how many of this tier's exclusive blocks the DP can read locally.
-    ///
-    /// Only CPU is reported today: Disk pooling computes the same value in the
-    /// walk, so surfacing it is a one-line change once the scheduler needs it.
-    #[inline]
-    fn note_local_hits(
-        medium_ends: &mut FxHashMap<(String, DpRank), MediumEnds>,
-        instance_id: &str,
-        dp_rank: DpRank,
-        medium: StorageMedium,
-        local: u32,
-    ) {
-        if medium != StorageMedium::Cpu {
-            return;
-        }
-        medium_ends
-            .entry((instance_id.to_string(), dp_rank))
-            .or_default()
-            .cpu_local = local;
     }
 
     /// Per `(instance_id, dp_rank)`, keep the farther breakpoint.
@@ -463,19 +431,23 @@ impl IndexerEntry {
     ///    knob for "prefer the node that already has it locally".
     ///
     /// The root walk is ownership-blind and therefore identical for every DP, so
-    /// it is computed once and reused.
+    /// it is computed once and reused. `sink.medium_ends` must already hold the
+    /// higher-priority ends (NPU for CPU; NPU and CPU for Disk) for every DP.
     fn lower_tier_lookup(
         &self,
         block_hashes: &[LocalBlockHash],
         upstream_breaks: &[TierBreakpoint],
-        tiers: &LowerTierIndexer,
-        medium: StorageMedium,
+        tier: LowerTier,
         known_dps: &FxHashSet<(String, DpRank)>,
         sink: &mut MatchSink<'_>,
     ) -> Vec<TierBreakpoint> {
         if block_hashes.is_empty() || known_dps.is_empty() {
             return Vec::new();
         }
+        let tiers: &LowerTierIndexer = match tier {
+            LowerTier::Cpu => &self.cpu_tiers,
+            LowerTier::Disk => &self.disk_tiers,
+        };
 
         // Same for everyone — one walk, reused for every DP below. The chain of
         // block identities comes along so each DP can ask which of them it owns.
@@ -520,40 +492,39 @@ impl IndexerEntry {
                 }
             }
 
+            // `reachable_chain` never returns a zero-length walk.
             let Some(reached) = best else {
                 continue;
             };
-            if reached.hit.count == 0 {
-                continue;
-            }
+            let end = reached.hit.end_pos() as u32;
 
+            // Pool-event fanout keys lower-tier ownership by
+            // `backend_id == instance_id` (see `MatchMode::resolve_workers`),
+            // so this is the key `count_owned` has to be asked with.
             let worker = WorkerKey {
                 instance_id: instance_id.clone(),
                 backend_id: instance_id.clone(),
                 dp_rank: *dp_rank,
-                medium,
+                medium: tier.medium(),
             };
 
-            // Blocks before this position are already covered by a
-            // higher-priority medium and need no fetch, so they are excluded
-            // from the local count — which is what makes it comparable with this
-            // tier's exclusive block count.
-            let ends = sink.medium_ends.get(dp).copied().unwrap_or_default();
-            let exclusive_from = match medium {
-                StorageMedium::Disk => ends.npu.max(ends.cpu),
-                _ => ends.npu,
-            } as usize;
-            let local = tiers.count_owned(&worker, reached.blocks_from(exclusive_from));
+            let ends = sink.medium_ends.entry(dp.clone()).or_default();
+            match tier {
+                LowerTier::Cpu => {
+                    // Blocks before `npu` are already in this DP's HBM and need
+                    // no fetch, so they are excluded from the local count — which
+                    // is what keeps it comparable with the exclusive `cpu` count.
+                    let fetched = reached.blocks_from(ends.npu as usize);
+                    ends.cpu_local = tiers.count_owned(&worker, fetched);
+                    ends.cpu = ends.cpu.max(end);
+                }
+                // Disk local/remote is not surfaced yet; the same
+                // `count_owned` call over `blocks_from(max(npu, cpu))` would
+                // provide it once the scheduler needs it.
+                LowerTier::Disk => ends.disk = ends.disk.max(end),
+            }
 
             sink.overlap.add_blocks(worker, reached.hit.count as u32);
-            Self::note_medium_end(
-                sink.medium_ends,
-                instance_id,
-                *dp_rank,
-                medium,
-                reached.hit.end_pos() as u32,
-            );
-            Self::note_local_hits(sink.medium_ends, instance_id, *dp_rank, medium, local);
             if let Some(last_seq) = reached.hit.last_matched_hash {
                 breaks.push(TierBreakpoint {
                     instance_id: instance_id.clone(),
