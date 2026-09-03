@@ -193,7 +193,7 @@ CPU/DISK 不使用完整 RadixTree，而是轻量的 **continuation-edge 图**�
 | 介质 | 跨节点可取? | 走查语义 |
 |------|------------|---------|
 | HBM | ❌ 设备显存，取不到别人的 | `find_matches_detailed` 逐层求交，**严格按 owner** |
-| CPU / Disk | ✅ 池化，任意节点可取 | `reachable_from` **忽略 owner** |
+| CPU / Disk | ✅ 池化，任意节点可取 | `reachable_chain` **忽略 owner** |
 
 那各 DP 的结果凭什么还不同?两处，都是 per-DP 的：
 
@@ -206,7 +206,7 @@ CPU/DISK 不使用完整 RadixTree，而是轻量的 **continuation-edge 图**�
   池链: [0,2) 存在，位置 2 缺失，[3,5) 锚在位置 2 的 block_hash 之后
   inst-a HBM: [0,3)     inst-b DRAM: [0,2) 与 [3,5)
 
-  inst-a: 自己断点 pos=3 -> reachable_from(3, seq102) -> 取到 inst-b 的 [3,5) -> 终点 5
+  inst-a: 自己断点 pos=3 -> reachable_chain(3, seq102) -> 取到 inst-b 的 [3,5) -> 终点 5
           npu_blocks=3（本地）+ cpu_blocks=2（搬运）= 5 块
   inst-b: 无 HBM 命中 -> root 走查 -> [0,2) 后位置 2 缺失 -> 终点 2
           npu_blocks=0 + cpu_blocks=2 = 2 块
@@ -214,8 +214,9 @@ CPU/DISK 不使用完整 RadixTree，而是轻量的 **continuation-edge 图**�
   => inst-a 靠自己的 HBM 桥接缺口而走得更远；亲和信号未被抹平
 ```
 
-**断点仍只归产生它的 DP**：`edge_owners` 返回该边的全部 owner，若允许借用别的 DP 的断点，
-只持有中间段的 worker 会跨过自己**取不到**的空洞谎报前缀——因为空洞那一段在别人的 HBM 里：
+**断点仍只归产生它的 DP**：走查不看 owner，但**起点**必须是本 DP 自己的 HBM 断点。若允许借用
+别的 DP 的断点，只持有中间段的 worker 会跨过自己**取不到**的空洞谎报前缀——因为空洞那一段在
+别人的 HBM 里：
 
 ```text
   inst-a HBM: [0,2)            -> breakpoint (end_pos=2, last_seq=seq200)
@@ -228,10 +229,12 @@ CPU/DISK 不使用完整 RadixTree，而是轻量的 **continuation-edge 图**�
 ```
 
 root 走查不依赖任何上层覆盖，所以「HBM 全被驱逐、池中保有完整根链」这一池化核心场景仍能
-如实报告。**所有已注册 DP 都参与下层走查**：查询从注册时维护的 Pod IP → DPs 索引汇总全局
-DP 集合，再按当前 model/tenant 过滤后传给 Indexer；不再从缓存 owner 反推 DP。本地尚未产生
-任何缓存事件的 DP 也能从池子取，报 0 会高估它的 prefill 代价。root 走查忽略 owner，因此对
-所有 DP 结果相同，只计算一次后复用。
+如实报告。**所有已注册引擎 DP 都参与下层走查**：`WorkerRegistry::query_dps` 直接从注册表
+（`instances`）取出当前 model/tenant 下的全部 `(instance_id, dp_rank)` 传给 Indexer，不再从缓存
+owner 反推 DP，也不依赖端点 URL 的形态——`tcp://`、`ipc://`、legacy `endpoint`、乃至仅走 HTTP
+`/events` 而没有任何端点的注册一视同仁；池发布者（如 Mooncake master 的 legacy 注册）不是可调度
+的 DP，予以排除。本地尚未产生任何缓存事件的 DP 也能从池子取，报 0 会高估它的 prefill 代价。
+root 走查忽略 owner，因此对所有 DP 结果相同，只计算一次后复用。
 
 ---
 
@@ -416,21 +419,19 @@ DP 集合，再按当前 model/tenant 过滤后传给 Indexer；不再从缓存 
                            │
                            ▼
   ┌─ Phase 2: CPU Continuation ──────────────────────────────┐
-  │  lower_tier_lookup(hashes, hbm_breaks, cpu_tiers)        │
+  │  lower_tier_lookup(hashes, hbm_breaks, Cpu, known_dps)   │
+  │  # known_dps = 已注册的引擎 DP（按 model/tenant 过滤）    │
   │                                                          │
-  │  Continuation sources:                                   │
-  │    a) breakpoint resume: edge(seq300, H3) -> ...         │
-  │       (only when end_pos < N)                            │
-  │    b) root walk: always (report first-block              │
-  │       replicas; longer replicas not masked by            │
-  │       shorter upstream hits)                             │
-  │                                                          │
-  │  query_contiguous_hits: per worker, walk each            │
-  │    candidate chain (root + breakpoints); stop at         │
-  │    first missing edge; keep farthest absolute end        │
-  │  -> overlap.cpu_blocks[worker] = winning length          │
-  │    (root win = full span, may overlap NPU; not           │
-  │     "tail continuation only")                            │
+  │  root_chain = reachable_chain(hashes, 0, None)           │
+  │    # 忽略 owner，对所有 DP 相同，只算一次                 │
+  │  for dp in known_dps:                                    │
+  │    resumed = reachable_chain(hashes, own_break.end_pos,  │
+  │                              own_break.last_seq)         │
+  │      # 只用本 DP 自己的 HBM 断点                          │
+  │    best = 终点更远者（root_chain vs resumed）             │
+  │    cpu_end   = best.end_pos                              │
+  │    cpu_local = count_owned(dp, best.blocks_from(npu_end))│
+  │      # 只数 npu_end 之后、且 owner 含本 DP 的块           │
   └──────────────────────────────────────────────────────────┘
                            │
                            ▼
@@ -440,16 +441,18 @@ DP 集合，再按当前 model/tenant 过滤后传给 Indexer；不再从缓存 
   │  # per (instance, dp_rank): keep farther end_pos;        │
   │  # prefer CPU on tie -> resume from max(HBM, CPU)        │
   │                                                          │
-  │  lower_tier_lookup(hashes, disk_breaks, disk_tiers)      │
-  │  -> overlap.disk_blocks[worker] = winning length         │
+  │  lower_tier_lookup(hashes, disk_breaks, Disk, known_dps) │
+  │  # 同 Phase 2；disk_end = best.end_pos                   │
   └──────────────────────────────────────────────────────────┘
                            │
                            ▼
   ┌─ Phase 4: Aggregate ─────────────────────────────────────┐
   │  build_response:                                         │
   │    per (instance, dp_rank):                              │
-  │      collect npu_end / cpu_end / disk_end                │
+  │      collect npu_end / cpu_end / disk_end / cpu_local    │
   │      exclusive *_blocks (NPU > CPU > Disk)               │
+  │      cpu_local_blocks  = min(cpu_local, cpu_blocks)      │
+  │      cpu_remote_blocks = cpu_blocks - cpu_local_blocks   │
   │      matched_tokens = (npu + cpu + disk) × block_size    │
   │    longest_matched = max(matched_tokens) across          │
   │      DP ranks                                            │
