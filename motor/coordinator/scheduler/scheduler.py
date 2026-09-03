@@ -11,24 +11,24 @@
 import asyncio
 import uuid
 
+from motor.common.logger import get_logger
+from motor.common.resources.endpoint import Workload, WorkloadAction
 from motor.common.resources.instance import Instance, PDRole
-from motor.common.resources.endpoint import WorkloadAction, Workload
+from motor.config.coordinator import CoordinatorConfig, SchedulerType
 from motor.coordinator.domain import (
+    InstanceProvider,
     InstanceReadiness,
     UpdateWorkloadParams,
     readiness_from_instances,
 )
-from motor.common.logger import get_logger
-from motor.coordinator.scheduler.policy.base import BaseSchedulingPolicy
-from motor.coordinator.scheduler.policy.factory import SchedulingPolicyFactory
 from motor.coordinator.domain.scheduling_pin import (
     resolve_pinned_instance,
     select_endpoint_for_instance,
 )
 from motor.coordinator.domain.workload_calculator import calculate_demand_workload, smetric_prefill_cost
-from motor.config.coordinator import CoordinatorConfig, SchedulerType
-from motor.coordinator.domain import InstanceProvider
 from motor.coordinator.models.request import RequestInfo
+from motor.coordinator.scheduler.policy.base import BaseSchedulingPolicy
+from motor.coordinator.scheduler.policy.factory import SchedulingPolicyFactory
 
 logger = get_logger(__name__)
 
@@ -67,15 +67,18 @@ class Scheduler:
 
         self._instance_provider = instance_provider
         self._scheduling_policy = SchedulingPolicyFactory.create(self._policy_type, self._instance_provider)
-        self._fallback_policy = (
+        # SMetric only ranks P/U roles with conductor data; every other case is answered by
+        # load_balance here, so the policy itself never needs to know about its fallback.
+        self._fallback_policy: BaseSchedulingPolicy | None = (
             SchedulingPolicyFactory.create(SchedulerType.LOAD_BALANCE, self._instance_provider)
             if self._policy_type == SchedulerType.SMETRIC
             else None
         )
-        if self._config and hasattr(self._scheduling_policy, "set_endpoint_instance_score_weight"):
-            self._scheduling_policy.set_endpoint_instance_score_weight(
-                self._config.scheduler_config.endpoint_instance_score_weight
-            )
+        if self._config:
+            weight = self._config.scheduler_config.endpoint_instance_score_weight
+            for policy in (self._scheduling_policy, self._fallback_policy):
+                if hasattr(policy, "set_endpoint_instance_score_weight"):
+                    policy.set_endpoint_instance_score_weight(weight)
         # Global per-PD-group precision state (shared across inference workers).
         self._sample_exit_last_time: dict[tuple[int | None, int], float] = {}
         self._precision_streak_counts: dict[tuple[int | None, int], int] = {}
@@ -109,12 +112,22 @@ class Scheduler:
         Returns:
             (Instance, Endpoint) tuple or None if no instance available
         """
-        r = self._scheduling_policy.select_instance_and_endpoint(role)
-        result = (await r) if asyncio.iscoroutine(r) else r
-        if result is None and self._fallback_policy is not None:
-            fallback = self._fallback_policy.select_instance_and_endpoint(role)
-            result = (await fallback) if asyncio.iscoroutine(fallback) else fallback
-        return result
+        return await self._select_with_fallback(lambda policy: policy.select_instance_and_endpoint(role))
+
+    async def _select_with_fallback(self, select):
+        """
+        Run ``select(policy)`` on the primary policy, then on the fallback when the primary
+        declined (returned ``None``). Policies may be sync or async.
+        """
+        for policy in (self._scheduling_policy, self._fallback_policy):
+            if policy is None:
+                continue
+            result = select(policy)
+            if asyncio.iscoroutine(result):
+                result = await result
+            if result is not None:
+                return result
+        return None
 
     async def select_and_allocate(
         self,
@@ -161,19 +174,10 @@ class Scheduler:
                 )
                 return None
         else:
-            r = self._scheduling_policy.select_instance_and_endpoint_from_list(
-                list(pool.values()),
-                role,
-                req_info,
+            candidates = list(pool.values())
+            result = await self._select_with_fallback(
+                lambda policy: policy.select_instance_and_endpoint_from_list(candidates, role, req_info)
             )
-            result = (await r) if asyncio.iscoroutine(r) else r
-            if result is None and self._fallback_policy is not None:
-                fallback = self._fallback_policy.select_instance_and_endpoint_from_list(
-                    list(pool.values()),
-                    role,
-                    req_info,
-                )
-                result = (await fallback) if asyncio.iscoroutine(fallback) else fallback
             if result is None:
                 return None
             instance, endpoint = result
