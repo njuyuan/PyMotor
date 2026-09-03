@@ -179,16 +179,33 @@ Each `Block` node:
 
 **Memory reclamation:** When the last worker is removed from a block, `drop_worker()` clears `self.children` so the subtree is dropped. Orphan nodes (from worker disconnection) are cleaned up by `sweep_stale_nodes()` triggered every 1000 HBM removals.
 
-### CPU/Disk: FxHashMap (Flat)
+### CPU/Disk: Continuation-Edge Index (`src/lower_tier.rs`)
 
-**Why flat:** Pool blocks (CPU/Disk) are isolated single blocks — there is no chain relationship between consecutive blocks. The only question is "does any worker have this block cached?" A flat `tokens_hash → {workers}` map suffices and avoids tree overhead.
+**Why edges, not a tree:** pooled blocks arrive as `(parent_hash, tokens_hash) → block_hash`
+chains that may start mid-sequence (after an HBM breakpoint), so the index stores
+continuation edges `(parent_seq_hash, local_hash) → child_seq_hash` with per-worker
+ownership, plus a per-worker reverse map for O(1) removal.
 
 ```rust
-cpu_blocks:  Arc<RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>>
-disk_blocks: Arc<RwLock<FxHashMap<LocalBlockHash, FxHashSet<WorkerKey>>>>
+edges:         RwLock<FxHashMap<TransitionKey, EdgeOwnersEntry>>
+worker_blocks: RwLock<FxHashMap<WorkerKey, FxHashMap<SequenceBlockHash, TransitionKey>>>
 ```
 
-**Parallel optimization:** When query hashes exceed `FLAT_PAR_THRESHOLD` (4096), CPU and Disk lookups run in parallel via `rayon::join`.
+**Query semantics** (`IndexerEntry::lower_tier_lookup`, one pass per `LowerTier::{Cpu, Disk}`):
+
+- The walk is **ownership-blind** (`reachable_chain`): pooled blocks are fetchable from any
+  node, so it stops only at a missing edge. Per DP it reports "how long a prefix can I serve
+  without recompute", not "what do I hold locally".
+- The **start** is per-DP: a DP resumes from its *own* upstream breakpoint (HBM → CPU;
+  `max(HBM, CPU)` → Disk) or from root when it has none. Breakpoints are never borrowed
+  across DPs (HBM is not fetchable). The root walk is identical for every DP and computed once.
+- **Candidate DPs** come from the registration table (`WorkerRegistry::query_dps`, filtered by
+  model/tenant, pool publishers excluded), not from cache ownership — a registered DP with no
+  events yet still gets the pooled reach.
+- **Local/remote split** (CPU only): `count_owned(dp, chain.blocks_from(npu_end))` counts the
+  fetched blocks whose owners include this DP (pool events fan out to every DP in the reporting
+  Pod, so "owned" == "in my Pod's DRAM"). Conservative lower bound: same-machine/other-Pod
+  blocks count as remote.
 
 ### Scoring Model
 
@@ -198,6 +215,8 @@ Per DP, Conductor exclusive-partitions absolute coverage ends (NPU > CPU > Disk)
 npu_blocks  = npu_end
 cpu_blocks  = max(0, cpu_end - npu_end)
 disk_blocks = max(0, disk_end - max(npu_end, cpu_end))
+cpu_local_blocks  = min(cpu_local, cpu_blocks)      # in this DP's own Pod
+cpu_remote_blocks = cpu_blocks - cpu_local_blocks   # needs a transfer
 matched_tokens = (npu + cpu + disk) × block_size   # unweighted coverage
 longest_matched = max(matched_tokens over DP ranks)
 ```

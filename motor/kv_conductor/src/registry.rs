@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::RwLock as ParkingRwLock;
+use rustc_hash::FxHashSet;
 
 use crate::backend::{MatchMode, StoreBackend};
 use crate::error::KvConductorError;
@@ -96,6 +97,11 @@ pub struct EndpointInfo {
     pub engine_type: String,
     pub dp_rank: DpRank,
     pub replay_endpoint: Option<String>,
+    /// `true` for a pool publisher (e.g. a Mooncake master registered via the
+    /// legacy `endpoint` field). Such an entry describes an event source, not
+    /// an engine DP that can serve requests, so it is never a query candidate.
+    #[serde(skip)]
+    pub is_pool_publisher: bool,
 }
 
 /// A registered worker entry.
@@ -134,6 +140,35 @@ pub struct WorkerRegistry {
 }
 
 impl WorkerRegistry {
+    /// Engine DPs registered for `model_name` / `tenant_id`: the candidate set
+    /// for lower-tier (pooled) walks.
+    ///
+    /// Sourced from the registration table rather than from cache ownership, so
+    /// a DP that has not emitted any KV event yet still participates — it can
+    /// fetch pooled blocks like everyone else, and reporting 0 for it would
+    /// overstate its prefill cost. Every registration counts, whatever its
+    /// transport (`tcp://`, `ipc://`, legacy `endpoint`, or HTTP-events-only
+    /// with no endpoint at all). Pool publishers are excluded: they describe an
+    /// event source, not a DP the scheduler can route to.
+    async fn query_dps(
+        &self,
+        model_name: &str,
+        tenant_id: &str,
+    ) -> FxHashSet<(InstanceId, DpRank)> {
+        let instances = self.instances.read().await;
+        instances
+            .values()
+            .filter(|entry| entry.model_name == model_name && entry.tenant_id == tenant_id)
+            .flat_map(|entry| {
+                entry
+                    .endpoints
+                    .values()
+                    .filter(|info| !info.is_pool_publisher)
+                    .map(|info| (entry.instance_id.clone(), info.dp_rank))
+            })
+            .collect()
+    }
+
     /// Resolve endpoint→media mapping from either the new `medium_endpoints`
     /// protocol or the legacy `endpoint` field (Mooncake Master compat).
     ///
@@ -338,6 +373,7 @@ impl WorkerRegistry {
                 engine_type: req.engine_type.clone(),
                 dp_rank: req.dp_rank,
                 replay_endpoint: req.replay_endpoint.clone(),
+                is_pool_publisher: is_pool,
             },
         );
 
@@ -470,8 +506,14 @@ impl WorkerRegistry {
 
     /// Query KV cache overlap for a token sequence.
     pub async fn query(&self, req: &QueryRequest) -> Result<QueryResponse, KvConductorError> {
-        self.indexer
-            .query(&req.model, &req.tenant_id, &req.token_ids, req.block_size)
+        let dps = self.query_dps(&req.model, &req.tenant_id).await;
+        self.indexer.query_for_dps(
+            &req.model,
+            &req.tenant_id,
+            &req.token_ids,
+            req.block_size,
+            &dps,
+        )
     }
 
     /// Query KV cache overlap using pre-computed block hashes.
@@ -484,8 +526,9 @@ impl WorkerRegistry {
             .iter()
             .map(|&h| LocalBlockHash(h))
             .collect();
+        let dps = self.query_dps(&req.model, &req.tenant_id).await;
         self.indexer
-            .query_by_hash(&req.model, &req.tenant_id, &hashes)
+            .query_by_hash_for_dps(&req.model, &req.tenant_id, &hashes, &dps)
     }
 
     /// Apply a batch of KV cache events (engine-style, HTTP POST /events).
@@ -658,5 +701,187 @@ mod tests {
         assert_eq!(extract_ip_from_endpoint("invalid"), None);
         assert_eq!(extract_ip_from_endpoint("tcp://"), None);
         assert_eq!(extract_ip_from_endpoint("tcp://[:5557"), None);
+    }
+
+    // ── Query candidate DPs ────────────────────────────────────────────
+
+    fn register_req(instance_id: &str, dp_rank: u32, model: &str) -> RegisterRequest {
+        RegisterRequest {
+            instance_id: instance_id.to_string(),
+            medium_endpoints: HashMap::new(),
+            endpoint: None,
+            engine_type: "vLLM".to_string(),
+            modelname: model.to_string(),
+            block_size: 128,
+            dp_rank,
+            store_backend: "Mooncake".to_string(),
+            replay_endpoint: None,
+            tenant_id: "default".to_string(),
+        }
+    }
+
+    fn dps(pairs: &[(&str, u32)]) -> FxHashSet<(InstanceId, DpRank)> {
+        pairs.iter().map(|(i, d)| (i.to_string(), *d)).collect()
+    }
+
+    #[tokio::test]
+    async fn test_query_dps_follows_registration_regardless_of_transport() {
+        let registry = WorkerRegistry::new();
+
+        // tcp:// NPU endpoint — the only shape the HBM IP index understands.
+        let mut tcp = register_req("prefill-1", 0, "m");
+        tcp.medium_endpoints
+            .insert("npu".into(), "tcp://10.244.0.5:50090".into());
+        registry.register(&tcp).await.unwrap();
+
+        // ipc:// endpoint: no IP to index, still a registered DP.
+        let mut ipc = register_req("prefill-1", 1, "m");
+        ipc.medium_endpoints
+            .insert("npu".into(), "ipc:///tmp/kv-events-1".into());
+        registry.register(&ipc).await.unwrap();
+
+        // Engine on a non-pool backend using the legacy single `endpoint`.
+        let mut legacy = register_req("decode-1", 0, "m");
+        legacy.store_backend = "YuanRong".into();
+        legacy.endpoint = Some("tcp://10.244.0.6:50090".into());
+        registry.register(&legacy).await.unwrap();
+
+        // HTTP-events-only publisher: no endpoint at all.
+        registry
+            .register(&register_req("decode-2", 3, "m"))
+            .await
+            .unwrap();
+
+        // Same model, different tenant / different model: excluded.
+        let mut other_tenant = register_req("prefill-9", 0, "m");
+        other_tenant.tenant_id = "tenant-b".into();
+        registry.register(&other_tenant).await.unwrap();
+        registry
+            .register(&register_req("prefill-8", 0, "other-model"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            registry.query_dps("m", "default").await,
+            dps(&[
+                ("prefill-1", 0),
+                ("prefill-1", 1),
+                ("decode-1", 0),
+                ("decode-2", 3)
+            ])
+        );
+        assert_eq!(
+            registry.query_dps("m", "tenant-b").await,
+            dps(&[("prefill-9", 0)])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_dps_excludes_pool_publisher_and_unregistered() {
+        let registry = WorkerRegistry::new();
+
+        // Mooncake master: pool backend + legacy endpoint => pool publisher.
+        let mut master = register_req("mooncake-master", 0, "m");
+        master.endpoint = Some("tcp://10.244.0.100:5557".into());
+        registry.register(&master).await.unwrap();
+
+        let mut engine = register_req("prefill-1", 0, "m");
+        engine
+            .medium_endpoints
+            .insert("npu".into(), "tcp://10.244.0.5:50090".into());
+        registry.register(&engine).await.unwrap();
+        let mut engine_dp1 = register_req("prefill-1", 1, "m");
+        engine_dp1
+            .medium_endpoints
+            .insert("npu".into(), "tcp://10.244.0.5:50091".into());
+        registry.register(&engine_dp1).await.unwrap();
+
+        assert_eq!(
+            registry.query_dps("m", "default").await,
+            dps(&[("prefill-1", 0), ("prefill-1", 1)])
+        );
+
+        registry
+            .unregister(&UnregisterRequest {
+                instance_id: "prefill-1".into(),
+                engine_type: "vLLM".into(),
+                modelname: "m".into(),
+                block_size: 128,
+                dp_rank: 1,
+                tenant_id: "default".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            registry.query_dps("m", "default").await,
+            dps(&[("prefill-1", 0)])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_query_reports_pooled_reach_for_endpoint_less_registration() {
+        // Both DPs are HTTP-events-only (no ZMQ endpoint, so nothing an IP
+        // index could see). Only inst-a has reported the pooled chain; inst-c
+        // can still fetch it and must show up with the same CPU reach.
+        let registry = WorkerRegistry::new();
+        registry
+            .register(&register_req("inst-a", 0, "m"))
+            .await
+            .unwrap();
+        registry
+            .register(&register_req("inst-c", 0, "m"))
+            .await
+            .unwrap();
+
+        let tokens: Vec<i64> = (0..8).collect();
+        let hashes = crate::hashing::compute_block_hash_for_seq(&tokens, 4);
+        let entry = registry.indexer().get("m", "default").unwrap();
+        let owner = WorkerKey {
+            instance_id: "inst-a".into(),
+            backend_id: "inst-a".into(),
+            dp_rank: 0,
+            medium: StorageMedium::Cpu,
+        };
+        entry
+            .apply_event(
+                &owner,
+                &KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: hashes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| KvCacheStoredBlockData {
+                            block_hash: 100 + i as u64,
+                            tokens_hash: h.0,
+                        })
+                        .collect(),
+                }),
+            )
+            .unwrap();
+
+        let resp = registry
+            .query(&QueryRequest {
+                model: "m".into(),
+                block_size: 4,
+                token_ids: tokens,
+                tenant_id: "default".into(),
+            })
+            .await
+            .unwrap();
+        let tenant = &resp.tenants["default"];
+
+        let dp_a = &tenant["inst-a"].dp["0"];
+        assert_eq!((dp_a.cpu_blocks, dp_a.cpu_local_blocks), (2, 2));
+        let dp_c = &tenant["inst-c"].dp["0"];
+        assert_eq!(
+            (
+                dp_c.cpu_blocks,
+                dp_c.cpu_local_blocks,
+                dp_c.cpu_remote_blocks
+            ),
+            (2, 0, 2)
+        );
     }
 }
