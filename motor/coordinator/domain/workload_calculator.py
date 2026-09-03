@@ -12,14 +12,38 @@
 
 from __future__ import annotations
 
+from motor.common.logger import get_logger
 from motor.common.resources.endpoint import Workload
 from motor.common.resources.instance import PDRole
-from motor.common.logger import get_logger
-from motor.coordinator.models.request import RequestInfo
 from motor.common.utils.image_utils import get_mul_token
-
+from motor.coordinator.models.request import RequestInfo
 
 logger = get_logger(__name__)
+
+
+def smetric_prefill_cost(
+    req_info: RequestInfo | None,
+    instance_id: int | None = None,
+    endpoint_id: int | None = None,
+) -> float:
+    """
+    SMetric prefill cost stamped onto the committed endpoint's workload.
+
+    Other policies do not populate ``smetric_debug`` and therefore remain at 0.
+    Missing or invalid entries also yield 0.
+    """
+    if req_info is None or instance_id is None or endpoint_id is None:
+        return 0.0
+    smetric = getattr(req_info, "smetric_debug", None)
+    if isinstance(smetric, dict):
+        rec = smetric.get((instance_id, endpoint_id))
+        if rec is None:
+            return 0.0
+        try:
+            return max(0.0, float(rec))
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
 
 
 def calculate_demand_workload(role: PDRole, req_info: RequestInfo) -> Workload:
