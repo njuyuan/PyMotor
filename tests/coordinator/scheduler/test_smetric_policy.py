@@ -21,7 +21,7 @@ import pytest
 
 import motor.coordinator.scheduler.policy.smetric as smetric_module
 from motor.common.resources.instance import PDRole
-from motor.config.coordinator import SchedulerType
+from motor.config.coordinator import CoordinatorConfig, SchedulerType
 from motor.coordinator.api_client.conductor_api_client import (
     TENANT_ID,
     conductor_instance_id,
@@ -102,10 +102,20 @@ class TestPrefillCostFormula:
     @patch("motor.coordinator.scheduler.policy.smetric.TokenizerManager")
     def test_empty_cached_tokens_are_retokenized(self, mock_tokenizer_manager):
         req_info = SimpleNamespace(token_ids=[], req_data={"prompt": "hello"})
-        mock_tokenizer_manager.return_value.encode.return_value = [1, 2, 3]
+        mock_tokenizer_manager.return_value.encode_prompt.return_value = [1, 2, 3]
 
         assert _prompt_token_ids(req_info) == [1, 2, 3]
         assert req_info.token_ids == [1, 2, 3]
+        mock_tokenizer_manager.return_value.encode_prompt.assert_called_once_with("hello")
+
+    @patch("motor.coordinator.scheduler.policy.smetric.TokenizerManager")
+    def test_token_id_prompt_is_forwarded_to_encode_prompt(self, mock_tokenizer_manager):
+        """Completions may send a token-id list; it must not go through text tokenization."""
+        req_info = SimpleNamespace(token_ids=None, req_data={"prompt": [7, 8, 9]})
+        mock_tokenizer_manager.return_value.encode_prompt.side_effect = list
+
+        assert _prompt_token_ids(req_info) == [7, 8, 9]
+        mock_tokenizer_manager.return_value.encode.assert_not_called()
 
 
 class TestSMetricPrefillCostTracker:
@@ -301,15 +311,38 @@ class TestSMetricFactoryAndPin:
         provider = MockInstanceProvider({PDRole.ROLE_D: {instance.id: instance}})
         scheduler = Scheduler(provider, SchedulerType.SMETRIC)
         scheduler._scheduling_policy.select_instance_and_endpoint_from_list = Mock(return_value=None)
-        scheduler._fallback_policy.select_instance_and_endpoint_from_list = Mock(
-            return_value=(instance, endpoint)
-        )
+        scheduler._fallback_policy.select_instance_and_endpoint_from_list = Mock(return_value=(instance, endpoint))
         scheduler._allocate_selected = AsyncMock(return_value=(instance, endpoint, Mock()))
 
         result = await scheduler.select_and_allocate(PDRole.ROLE_D, SimpleNamespace(req_id="fallback"))
 
         assert result[:2] == (instance, endpoint)
         scheduler._fallback_policy.select_instance_and_endpoint_from_list.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_scheduler_fallback_also_covers_role_only_selection(self):
+        instance = _instance(1, (10,), role=PDRole.ROLE_D)
+        endpoint = instance.get_all_endpoints()[0]
+        scheduler = Scheduler(MockInstanceProvider(), SchedulerType.SMETRIC)
+        scheduler._fallback_policy.select_instance_and_endpoint = Mock(return_value=(instance, endpoint))
+
+        # SMetric has no role-only selection, so the fallback must answer.
+        assert await scheduler.select_instance_and_endpoint(PDRole.ROLE_D) == (instance, endpoint)
+        scheduler._fallback_policy.select_instance_and_endpoint.assert_called_once_with(PDRole.ROLE_D)
+
+    def test_fallback_policy_receives_configured_score_weight(self):
+        config = CoordinatorConfig()
+        config.scheduler_config.scheduler_type = SchedulerType.SMETRIC
+        config.scheduler_config.endpoint_instance_score_weight = 0.25
+
+        scheduler = Scheduler(MockInstanceProvider(), config)
+
+        assert scheduler._fallback_policy is not None
+        assert scheduler._fallback_policy._endpoint_instance_score_weight == 0.25
+
+    def test_non_smetric_scheduler_has_no_fallback(self):
+        scheduler = Scheduler(MockInstanceProvider(), SchedulerType.LOAD_BALANCE)
+        assert scheduler._fallback_policy is None
 
 
 def _build_smetric_client() -> AsyncSchedulerClient:

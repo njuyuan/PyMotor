@@ -40,18 +40,10 @@ class TokenizerManager(ThreadSafeSingleton):
         self.tokenizer = None
         self._is_dsv4 = False
         scheduler_config = getattr(config, "scheduler_config", None)
-        kv_config = (
-            getattr(scheduler_config, "kv_conductor_config", None)
-            if scheduler_config
-            else None
-        )
+        kv_config = getattr(scheduler_config, "kv_conductor_config", None) if scheduler_config else None
         if kv_config is None:
             kv_config = getattr(config, "prefill_kv_event_config", None)
-        scheduler_type = (
-            getattr(scheduler_config, "scheduler_type", None)
-            if scheduler_config
-            else None
-        )
+        scheduler_type = getattr(scheduler_config, "scheduler_type", None) if scheduler_config else None
         scheduler_value = getattr(scheduler_type, "value", scheduler_type)
         needs_tokenizer = bool(
             (kv_config and getattr(kv_config, "conductor_service", ""))
@@ -59,30 +51,22 @@ class TokenizerManager(ThreadSafeSingleton):
             or config.context_budget_mode == CONTEXT_BUDGET_ON
         )
         if not needs_tokenizer:
-            logger.info(
-                "Token-based scheduling and context budget are disabled; tokenizer disabled"
-            )
+            logger.info("Token-based scheduling and context budget are disabled; tokenizer disabled")
             return
 
         model_path = getattr(kv_config, "model_path", "") if kv_config else ""
         if model_path:
             os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
-            engine_type = (
-                str(getattr(kv_config, "engine_type", "vllm") or "vllm").strip().lower()
-            )
+            engine_type = str(getattr(kv_config, "engine_type", "vllm") or "vllm").strip().lower()
             if engine_type == "vllm" and self._is_deepseek_v4_model(model_path):
                 from vllm.tokenizers.deepseek_v4 import DeepseekV4Tokenizer
 
-                self.tokenizer = DeepseekV4Tokenizer.from_pretrained(
-                    model_path, trust_remote_code=True
-                )
+                self.tokenizer = DeepseekV4Tokenizer.from_pretrained(model_path, trust_remote_code=True)
                 self._is_dsv4 = True
             else:
                 from transformers import AutoTokenizer
 
-                self.tokenizer = AutoTokenizer.from_pretrained(
-                    model_path, trust_remote_code=True
-                )
+                self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         self.openai_standard = os.environ.get("OPENAI_STANDARD", "STANDARD")
         logger.info(
             "TokenizerManager init.(model_path:%s, is_dsv4:%s)",
@@ -90,18 +74,14 @@ class TokenizerManager(ThreadSafeSingleton):
             self._is_dsv4,
         )
 
-    def apply_chat_template(
-        self, messages: list, tools: list | None = None, req_data: dict | None = None
-    ) -> list[int]:
+    def apply_chat_template(self, messages: list, tools: list | None = None, req_data: dict | None = None) -> list[int]:
         if self.tokenizer is None:
             return []
         try:
             if self._is_dsv4:
                 return self._apply_chat_template_dsv4(messages, tools, req_data)
             if self.openai_standard != "STANDARD":
-                return self._apply_chat_template_with_preprocess(
-                    messages, tools, req_data
-                )
+                return self._apply_chat_template_with_preprocess(messages, tools, req_data)
             return self._apply_chat_template_standard(messages, tools, req_data)
         except Exception as exc:  # noqa: BLE001 - tokenizer backends raise heterogeneous errors
             if self._is_dsv4:
@@ -112,6 +92,21 @@ class TokenizerManager(ThreadSafeSingleton):
 
     def encode(self, prompt: str) -> list[int]:
         return [] if self.tokenizer is None else self.tokenizer.encode(prompt)
+
+    def encode_prompt(self, prompt: object) -> list[int]:
+        """
+        Token ids for a completion ``prompt``.
+
+        Text is tokenized; a list of token ids (allowed by the completions API) is returned as a
+        copy without touching the tokenizer. Anything else yields ``[]``.
+        """
+        if isinstance(prompt, str):
+            return self.encode(prompt)
+        if isinstance(prompt, list) and all(
+            isinstance(token_id, int) and not isinstance(token_id, bool) for token_id in prompt
+        ):
+            return list(prompt)
+        return []
 
     @staticmethod
     def _read_model_config_dict(model_path: str) -> dict | None:
@@ -128,9 +123,7 @@ class TokenizerManager(ThreadSafeSingleton):
         config_dict = TokenizerManager._read_model_config_dict(model_path)
         if not config_dict:
             return False
-        return config_dict.get(
-            "model_type"
-        ) == "deepseek_v4" or "DeepseekV4ForCausalLM" in (
+        return config_dict.get("model_type") == "deepseek_v4" or "DeepseekV4ForCausalLM" in (
             config_dict.get("architectures") or []
         )
 
@@ -150,9 +143,7 @@ class TokenizerManager(ThreadSafeSingleton):
         return kwargs
 
     @staticmethod
-    def _build_standard_chat_template_kwargs(
-        req_data: dict | None, *, tokenize: bool
-    ) -> dict:
+    def _build_standard_chat_template_kwargs(req_data: dict | None, *, tokenize: bool) -> dict:
         kwargs: dict = {"add_generation_prompt": True, "tokenize": tokenize}
         if tokenize:
             kwargs["return_dict"] = False
@@ -175,13 +166,7 @@ class TokenizerManager(ThreadSafeSingleton):
                 "add_generation_prompt",
                 "continue_final_message",
             }
-            kwargs.update(
-                {
-                    key: value
-                    for key, value in template_kwargs.items()
-                    if key not in reserved
-                }
-            )
+            kwargs.update({key: value for key, value in template_kwargs.items() if key not in reserved})
         reasoning_effort = req_data.get("reasoning_effort")
         if reasoning_effort is not None:
             kwargs["reasoning_effort"] = reasoning_effort
@@ -194,22 +179,14 @@ class TokenizerManager(ThreadSafeSingleton):
                 kwargs["enable_thinking"] = False
         return kwargs
 
-    def _apply_chat_template_dsv4(
-        self, messages: list, tools: list | None, req_data: dict | None
-    ) -> list[int]:
+    def _apply_chat_template_dsv4(self, messages: list, tools: list | None, req_data: dict | None) -> list[int]:
         messages, tools = preprocess_messages_for_dsv4(messages, tools)
         result = self.tokenizer.apply_chat_template(
             messages, tools=tools, **self._build_dsv4_chat_template_kwargs(req_data)
         )
-        return (
-            result
-            if isinstance(result, list)
-            else self.tokenizer.encode(result, add_special_tokens=False)
-        )
+        return result if isinstance(result, list) else self.tokenizer.encode(result, add_special_tokens=False)
 
-    def _apply_chat_template_standard(
-        self, messages: list, tools: list | None, req_data: dict | None
-    ) -> list[int]:
+    def _apply_chat_template_standard(self, messages: list, tools: list | None, req_data: dict | None) -> list[int]:
         return self.tokenizer.apply_chat_template(
             conversation=preprocess_messages_for_standard(messages),
             tools=tools,
@@ -227,14 +204,10 @@ class TokenizerManager(ThreadSafeSingleton):
         )
         return self.tokenizer.encode(prompt)
 
-    def _safe_fallback_encode(
-        self, messages: list, tools: list | None, req_data: dict | None
-    ) -> list[int]:
+    def _safe_fallback_encode(self, messages: list, tools: list | None, req_data: dict | None) -> list[int]:
         try:
             if self.openai_standard == "STANDARD":
-                return self._apply_chat_template_with_preprocess(
-                    messages, tools, req_data
-                )
+                return self._apply_chat_template_with_preprocess(messages, tools, req_data)
             return self._apply_chat_template_standard(messages, tools, req_data)
         except Exception as exc:  # noqa: BLE001 - fallback must contain backend-specific failures
             logger.error(

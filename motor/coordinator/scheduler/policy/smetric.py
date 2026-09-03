@@ -56,7 +56,8 @@ def _prompt_token_ids(req_info: RequestInfo) -> list[int]:
     else:
         prompt = req_data.get(OpenAIField.PROMPT, None)
         if prompt is not None:
-            encoded_ids = TokenizerManager().encode(prompt)
+            # Completions may carry either text or a ready-made token-id list.
+            encoded_ids = TokenizerManager().encode_prompt(prompt)
     req_info.token_ids = encoded_ids
     return encoded_ids
 
@@ -247,9 +248,7 @@ class SMetricPolicy(WorkloadLedgerMixin, BaseSchedulingPolicy):
         """Cache per-endpoint prefill_cost on ``req_info.smetric_debug``. Never fail selection."""
         if req_info is None:
             return
-        req_info.smetric_debug = {
-            (instance.id, ep.id): cost for (cost, _iid, _eid, instance, ep) in scored
-        }
+        req_info.smetric_debug = {(instance.id, ep.id): cost for (cost, _iid, _eid, instance, ep) in scored}
 
     def _select_instance(self, _: PDRole = None) -> Instance | None:
         return None
