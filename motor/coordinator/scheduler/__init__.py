@@ -6,9 +6,16 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Scheduling: policies and runtime (ZMQ process)."""
+"""Scheduling: policies and runtime (ZMQ process).
 
-from importlib import import_module
+Public symbols are loaded lazily (same convention as ``motor.coordinator.domain``) so that
+importing a single policy, e.g. ``policy.smetric``, does not load every other policy or the
+ZMQ runtime.
+"""
+
+from typing import TYPE_CHECKING
+
+from motor.common.utils.lazy_exports import lazy_getattr
 
 __all__ = [
     "BaseSchedulingPolicy",
@@ -26,29 +33,38 @@ __all__ = [
     "SchedulingPolicyFactory",
 ]
 
+if TYPE_CHECKING:
+    from motor.coordinator.scheduler.policy.base import BaseSchedulingPolicy
+    from motor.coordinator.scheduler.policy.factory import SchedulingPolicyFactory
+    from motor.coordinator.scheduler.policy.load_balance import LoadBalancePolicy
+    from motor.coordinator.scheduler.policy.round_robin import RoundRobinPolicy
+    from motor.coordinator.scheduler.runtime import (
+        SchedulerClient,
+        SchedulerClientConfig,
+        SchedulerConnectionManager,
+        SchedulerRequest,
+        SchedulerRequestType,
+        SchedulerResponse,
+        SchedulerResponseType,
+        SchedulerServer,
+    )
+    from motor.coordinator.scheduler.scheduler import Scheduler
+
+_RUNTIME = "motor.coordinator.scheduler.runtime"
 _EXPORTS = {
     "Scheduler": ("motor.coordinator.scheduler.scheduler", "Scheduler"),
     "BaseSchedulingPolicy": ("motor.coordinator.scheduler.policy.base", "BaseSchedulingPolicy"),
     "LoadBalancePolicy": ("motor.coordinator.scheduler.policy.load_balance", "LoadBalancePolicy"),
     "RoundRobinPolicy": ("motor.coordinator.scheduler.policy.round_robin", "RoundRobinPolicy"),
     "SchedulingPolicyFactory": ("motor.coordinator.scheduler.policy.factory", "SchedulingPolicyFactory"),
-    "SchedulerServer": ("motor.coordinator.scheduler.runtime", "SchedulerServer"),
-    "SchedulerClient": ("motor.coordinator.scheduler.runtime", "SchedulerClient"),
-    "SchedulerClientConfig": ("motor.coordinator.scheduler.runtime", "SchedulerClientConfig"),
-    "SchedulerConnectionManager": ("motor.coordinator.scheduler.runtime", "SchedulerConnectionManager"),
-    "SchedulerRequest": ("motor.coordinator.scheduler.runtime", "SchedulerRequest"),
-    "SchedulerResponse": ("motor.coordinator.scheduler.runtime", "SchedulerResponse"),
-    "SchedulerRequestType": ("motor.coordinator.scheduler.runtime", "SchedulerRequestType"),
-    "SchedulerResponseType": ("motor.coordinator.scheduler.runtime", "SchedulerResponseType"),
+    "SchedulerServer": (_RUNTIME, "SchedulerServer"),
+    "SchedulerClient": (_RUNTIME, "SchedulerClient"),
+    "SchedulerClientConfig": (_RUNTIME, "SchedulerClientConfig"),
+    "SchedulerConnectionManager": (_RUNTIME, "SchedulerConnectionManager"),
+    "SchedulerRequest": (_RUNTIME, "SchedulerRequest"),
+    "SchedulerResponse": (_RUNTIME, "SchedulerResponse"),
+    "SchedulerRequestType": (_RUNTIME, "SchedulerRequestType"),
+    "SchedulerResponseType": (_RUNTIME, "SchedulerResponseType"),
 }
 
-
-def __getattr__(name: str):
-    """Load public scheduler objects without eagerly importing every policy and runtime."""
-    try:
-        module_name, attribute = _EXPORTS[name]
-    except KeyError as exc:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
-    value = getattr(import_module(module_name), attribute)
-    globals()[name] = value
-    return value
+__getattr__ = lazy_getattr(__name__, _EXPORTS)
