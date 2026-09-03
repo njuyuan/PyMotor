@@ -128,7 +128,16 @@ Located in `scheduler/policy/`, each policy implements `BaseSchedulingPolicy`:
 | `SMetricPolicy` | Queries KV Conductor and ranks by remaining prefill cost; the central Scheduler gates request-cost ranking against its shared running average and the scored endpoints' ledgers | Prefill routing driven by uncached prompt cost |
 
 SMetric does not import or invoke another policy. Tokenization lives in the policy-neutral
-`scheduler/tokenizer.py`; load-balance fallback is owned by the scheduler/client orchestrators.
+`scheduler/tokenizer.py` (`TokenizerManager.encode_prompt` accepts text or a token-id list);
+load-balance fallback is owned by the orchestrators: `Scheduler._select_with_fallback` (the fallback
+`LoadBalancePolicy` receives the same `endpoint_instance_score_weight`) and
+`AsyncSchedulerClient._select_endpoint_candidates_from_list_with_policy`.
+
+`scheduler/__init__.py` and `scheduler/policy/__init__.py` export their public names lazily via
+`motor.common.utils.lazy_exports.lazy_getattr` (PEP 562, plus `TYPE_CHECKING` imports for static
+analysis — the same convention as `motor.coordinator.domain`), so importing one policy module does
+not load the others or the ZMQ runtime. New public names go into both `__all__`, the
+`TYPE_CHECKING` block and `_EXPORTS`.
 
 **Conductor `/query` wire encoding** (`ConductorApiClient.query_conductor`):
 `kv_conductor_config.query_encoding` (default `"msgpack"`) selects the wire
