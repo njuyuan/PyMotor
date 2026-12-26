@@ -502,6 +502,16 @@ motor_coordinator_config字段配置样例如下所示：
     "base_timeout_s": 30.0,
     "max_timeout_s": 300.0
   },
+  "shadow_sched_config": {
+    "enable": false,
+    "trace_path": "",
+    "block_size": 128,
+    "endpoint_count": 4,
+    "cache_blocks_per_endpoint": 4096,
+    "prefill_tokens_per_sec": 2040.0,
+    "fidelity_threshold": 0.08,
+    "window_seconds": 300.0
+  },
   "context_budget_mode": "off",
   "render_config": {
     "enable": false,
@@ -753,6 +763,15 @@ motor_coordinator_config字段配置样例如下所示：
 | failure_threshold | int | 连续失败达到该次数后触发熔断（期间任意成功会清零重新计数）。默认值：`3`。 |
 | base_timeout_s | float | 首次熔断时长（秒），也是熔断时长指数退避的基数；每次重新熔断/探活失败按 `2^(熔断次数-1)` 倍增长。默认值：`30.0`。 |
 | max_timeout_s | float | 熔断时长上限（秒）。默认值：`300.0`。 |
+| **shadow_sched_config字段** |-|-|
+| enable | bool | 是否记录 ShadowSched 匿名轨迹。默认值：`false`。开启后不改变在线路由，只在请求结束时追加 JSONL。 |
+| trace_path | string | 轨迹文件路径。`enable=true` 时不能为空。记录内容为 block hash、到达时间、TTFT 与选点结果，不含原始 prompt。 |
+| block_size | int | 轨迹切块大小，须与 KV 事件粒度一致。默认值：`128`。 |
+| endpoint_count | int | 离线仿真使用的 endpoint 数。默认值：`4`。 |
+| cache_blocks_per_endpoint | int | 仿真中每个 endpoint 的前缀缓存容量（块）。默认值：`4096`。 |
+| prefill_tokens_per_sec | float | 仿真 prefill 吞吐（token/s），用于估计未命中 prefill 时间。默认值：`2040.0`。 |
+| fidelity_threshold | float | 已部署策略的仿真 TTFT 与生产 TTFT 的窗口 MAPE 上限，取值 `(0, 1]`。默认值：`0.08`。 |
+| window_seconds | float | 保真度检查的时间窗口（秒）。默认值：`300.0`。 |
 | **scheduler_config字段** |-|-|
 | prefill_scheduler_type | string | Prefill / Encode / Union 实例的调度类型，默认值：load_balance。可选 `load_balance` / `round_robin` / `kv_cache_affinity` / `dynamic_bucket`。选择 `dynamic_bucket` 时，Prefill / Union 按输入 token 数分桶，Encode 回退为 `load_balance`。 |
 | decode_scheduler_type | string | Decode 实例的调度类型，默认值：load_balance。可选 `load_balance` / `round_robin` / `dynamic_bucket`，动态分桶详见[动态分桶调度](../features/inference_scheduling/dynamic_bucket.md)。枚举也接受 `kv_cache_affinity`，但 Decode 实例仍按 load_balance 选择并在启动时打印 warning。 |

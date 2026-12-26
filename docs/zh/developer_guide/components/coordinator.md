@@ -134,7 +134,7 @@ Trigger 回调使用每 Worker 独立的 metaserver 端口：默认 `12000 + wor
 
 `scheduler_config.prefill_scheduler_type` 用于 Prefill / Encode / Union，`decode_scheduler_type` 用于 Decode；默认均为`load_balance`。
 
-例如，调整负载均衡策略不会把 `PDHybridRouter` 强制改为 `UnifiedPDRouter`。旧 `scheduler_type` 为兼容字段，新配置应分别使用 P/D 字段；KV 亲和与 Decode 动态分桶的限制见[user_config.json配置文件全量参数说明](../../user_guide/configuration/config_reference.md)。
+例如，调整负载均衡策略不会把 `PDHybridRouter` 强制改为 `UnifiedPDRouter`。旧 `scheduler_type` 为兼容字段，新配置应分别使用 P/D 字段；KV 亲和与 Decode 动态分桶的限制见[user_config.json配置文件全量参数说明](../../user_guide/configuration/config_reference.md)。开启 `shadow_sched_config` 后，Coordinator 只追加匿名调度轨迹，离线搜索与保真度检查见 [ShadowSched 持续调度寻优](../../user_guide/features/inference_scheduling/shadow_sched.md)。
 
 排查“选错 Router”时，依次核对 `GET /instances` 返回的角色与健康状态、实例 capability、熔断状态和降级开关，再核对 P/D 各自的调度策略。不要通过旧 `deploy_mode` 字段尝试固定 Router。
 

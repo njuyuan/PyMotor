@@ -513,6 +513,24 @@ class KvAffinityConfig:
 
 
 @dataclass
+class ShadowSchedConfig:
+    """Optional ShadowSched trace recording and offline policy-search knobs.
+
+    Recording stays off unless ``enable`` is true. Live routing is unchanged;
+    traces are anonymized block hashes plus timing, never raw prompts.
+    """
+
+    enable: bool = False
+    trace_path: str = ""
+    block_size: int = 128
+    endpoint_count: int = 4
+    cache_blocks_per_endpoint: int = 4096
+    prefill_tokens_per_sec: float = 2040.0
+    fidelity_threshold: float = 0.08
+    window_seconds: float = 300.0
+
+
+@dataclass
 class PolicyPluginConfig:
     """External endpoint policy configuration shared by one configured role group."""
 
@@ -1181,6 +1199,7 @@ class CoordinatorConfig:
     prefill_kv_event_config: PrefillKvEventConfig = field(default_factory=PrefillKvEventConfig)
     precision_detection_config: PrecisionDetectionConfig = field(default_factory=PrecisionDetectionConfig)
     circuit_config: CircuitConfig = field(default_factory=CircuitConfig)
+    shadow_sched_config: ShadowSchedConfig = field(default_factory=ShadowSchedConfig)
     port_allocator_config: PortAllocatorConfig = field(default_factory=PortAllocatorConfig)
     epd_config: EpdConfig = field(default_factory=EpdConfig)
 
@@ -1397,6 +1416,7 @@ class CoordinatorConfig:
                 ("prefill_kv_event_config", config.prefill_kv_event_config, None),
                 ("precision_detection_config", config.precision_detection_config, None),
                 ("circuit_config", config.circuit_config, None),
+                ("shadow_sched_config", config.shadow_sched_config, None),
                 ("port_allocator_config", config.port_allocator_config, None),
                 ("epd_config", config.epd_config, None),
             ]
@@ -1721,6 +1741,7 @@ class CoordinatorConfig:
             "endpoint_instance_score_weight",
             allow_zero=True,
         )
+        self._validate_shadow_sched_config()
         affinity = self.scheduler_config.kv_affinity
         self._validate_positive_number(
             affinity.load_weight,
@@ -2229,6 +2250,39 @@ class CoordinatorConfig:
                     self._errors.append(f"scheduler_config.{name}[{index}] must be a number")
                 elif value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
                     self._errors.append(f"scheduler_config.{name}[{index}] must be finite and greater than 0")
+
+    def _validate_shadow_sched_config(self) -> None:
+        """Validate optional ShadowSched tracing and simulator knobs."""
+        cfg = self.shadow_sched_config
+        if not isinstance(cfg.enable, bool):
+            self._errors.append("shadow_sched_config.enable must be a boolean")
+        if not isinstance(cfg.trace_path, str):
+            self._errors.append("shadow_sched_config.trace_path must be a string")
+        elif cfg.enable and not cfg.trace_path.strip():
+            self._errors.append(
+                "shadow_sched_config.trace_path cannot be empty when shadow_sched_config.enable is true"
+            )
+        if isinstance(cfg.block_size, bool) or not isinstance(cfg.block_size, int) or cfg.block_size <= 0:
+            self._errors.append("shadow_sched_config.block_size must be a positive integer")
+        if isinstance(cfg.endpoint_count, bool) or not isinstance(cfg.endpoint_count, int) or cfg.endpoint_count <= 0:
+            self._errors.append("shadow_sched_config.endpoint_count must be a positive integer")
+        if (
+            isinstance(cfg.cache_blocks_per_endpoint, bool)
+            or not isinstance(cfg.cache_blocks_per_endpoint, int)
+            or cfg.cache_blocks_per_endpoint <= 0
+        ):
+            self._errors.append("shadow_sched_config.cache_blocks_per_endpoint must be a positive integer")
+        self._validate_positive_number(cfg.prefill_tokens_per_sec, "shadow_sched_config.prefill_tokens_per_sec")
+        self._validate_positive_number(cfg.window_seconds, "shadow_sched_config.window_seconds")
+        threshold = cfg.fidelity_threshold
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not math.isfinite(threshold)
+            or threshold <= 0
+            or threshold > 1
+        ):
+            self._errors.append("shadow_sched_config.fidelity_threshold must be in (0, 1]")
 
     def _validate_positive_number(self, value: float | int, field_name: str, allow_zero: bool = False) -> None:
         """Validate that a number is positive (optionally allow zero)"""

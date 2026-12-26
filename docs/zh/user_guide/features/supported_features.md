@@ -74,6 +74,14 @@
       <td>支持</td>
     </tr>
     <tr>
+      <td><a href="./inference_scheduling/shadow_sched.md">ShadowSched 持续调度寻优</a></td>
+      <td>可用</td>
+      <td>支持</td>
+      <td>支持</td>
+      <td>支持</td>
+      <td>支持</td>
+    </tr>
+    <tr>
       <td><a href="./inference_scheduling/render.md">Render分词能力部署</a></td>
       <td>可用</td>
       <td>支持</td>

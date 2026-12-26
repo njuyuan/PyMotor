@@ -198,6 +198,16 @@
       "base_timeout_s": 30.0,
       "max_timeout_s": 300.0
     },
+    "shadow_sched_config": {
+      "enable": false,
+      "trace_path": "",
+      "block_size": 128,
+      "endpoint_count": 4,
+      "cache_blocks_per_endpoint": 4096,
+      "prefill_tokens_per_sec": 2040.0,
+      "fidelity_threshold": 0.08,
+      "window_seconds": 300.0
+    },
     "scheduler_config": {
       "prefill_scheduler_type": "load_balance",
       "decode_scheduler_type": "load_balance",

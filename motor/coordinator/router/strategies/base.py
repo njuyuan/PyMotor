@@ -65,6 +65,7 @@ from motor.coordinator.metrics.request_lifecycle_metrics import (
     get_request_lifecycle_metrics,
 )
 from motor.coordinator.scheduler.runtime.scheduling_obs_metrics import classify_and_record_kv_attribution
+from motor.coordinator.shadow_sched.recorder import record_completed_request
 
 logger = get_logger(__name__)
 
@@ -154,6 +155,7 @@ class BaseRouter(ABC):
         )
         self._sampling_manager = sampling_manager
         self._forward_resource: ScheduledResource | None = None
+        self._last_scheduled_resource: ScheduledResource | None = None
         self._sched_to_p_logged = False
         # Metadata-only body for the prefill leg; None means no EPD rewrite happened.
         self._epd_prefill_body: dict[str, Any] | None = None
@@ -272,6 +274,12 @@ class BaseRouter(ABC):
                 self.logger.warning(
                     "KV attribution failed during request cleanup req_id=%s: %s", self.req_info.req_id, e
                 )
+            try:
+                record_completed_request(self)
+            except Exception as e:
+                self.logger.warning(
+                    "shadow_sched record failed during request cleanup req_id=%s: %s", self.req_info.req_id, e
+                )
             with CancelScope(shield=True):
                 await self._reclaim_residual_workloads()
                 await self._request_manager.del_req_info(self.req_info.req_id)
@@ -387,6 +395,10 @@ class BaseRouter(ABC):
         )
         previous = self._forward_resource
         self._forward_resource = resource
+        role = getattr(getattr(resource, "instance", None), "role", None)
+        role_value = getattr(role, "value", role)
+        if self._last_scheduled_resource is None or role_value in ("prefill", "union"):
+            self._last_scheduled_resource = resource
         try:
             yield client
         finally:
