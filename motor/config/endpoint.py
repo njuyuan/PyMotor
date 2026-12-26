@@ -9,6 +9,8 @@
 # See the Mulan PSL v2 for more details.
 
 import json
+import math
+from collections.abc import Mapping
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,7 +18,12 @@ from typing import Any
 
 from motor.common.logger import get_logger
 from motor.common.resources.dispatch import DISPATCH_PROFILE_KEY
-from motor.config.config_utils import _update_native_engine_tls_config
+from motor.common.resources.kv_connector import get_transport_connector, is_multi_connector
+from motor.config.config_utils import (
+    _update_native_engine_tls_config,
+    fast_recovery_budget,
+    resolve_render_enabled,
+)
 from motor.config.resolver import ConfigResolver, normalize_keys
 from motor.config.tls_config import TLSConfig
 from motor.common import engine_constants as constants
@@ -35,6 +42,33 @@ MOTOR_ENGINE_UNION_CONFIG_KEY = "motor_engine_union_config"
 ENCODE_PARALLEL_CONFIG_KEY = "encode_parallel_config"
 PREFILL_PARALLEL_CONFIG_KEY = "prefill_parallel_config"
 DECODE_PARALLEL_CONFIG_KEY = "decode_parallel_config"
+
+
+def with_fast_recovery_budget(value: object, budget: int) -> dict:
+    """Validate native FT options without silently dropping user recovery policy."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError) as error:
+            raise ValueError("engine fault_tolerance_config must contain valid JSON") from error
+    if value is None:
+        value = {}
+    if not isinstance(value, Mapping):
+        raise ValueError("engine fault_tolerance_config must be a JSON object")
+    result = dict(value)
+    timeout = result.get("engine_recovery_timeout_sec")
+    if timeout is None:
+        timeout = 0
+    if isinstance(timeout, bool):
+        raise ValueError("engine_recovery_timeout_sec must be a finite non-negative number")
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError) as error:
+        raise ValueError("engine_recovery_timeout_sec must be a finite non-negative number") from error
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError("engine_recovery_timeout_sec must be a finite non-negative number")
+    result["engine_recovery_timeout_sec"] = math.ceil(max(budget, timeout))
+    return result
 
 
 @dataclass
@@ -117,8 +151,14 @@ class HealthCheckConfig:
     # Motor virtual inference (vLLM DP0 only); SGLang uses native generative GET /health instead.
     enable_virtual_inference: bool = False
     max_failure_count: int = 6
-    # Per-request timeout for vLLM POST /v1/completions virtual inference probes.
+    # All native vLLM probes and periodic Motor virtual requests use this timeout.
     virtual_inference_timeout: float = 5.0
+    # Only the first Motor virtual request uses a separate warmup timeout.
+    virtual_inference_warmup_timeout: float = 300.0
+    # Opt in only on vLLM deployments that support GET /health_generate.
+    use_native_health_generate: bool = False
+    # Ignore native probe timeouts for this many seconds from the first timeout per rank.
+    health_generate_grace_seconds: float = 120.0
 
     @staticmethod
     def _as_positive_int(name: str, value: Any) -> int:
@@ -140,11 +180,19 @@ class HealthCheckConfig:
         return value
 
     def __post_init__(self):
+        if not isinstance(self.use_native_health_generate, bool):
+            raise ValueError("use_native_health_generate must be a boolean")
+        grace = self.health_generate_grace_seconds
+        if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 0 <= grace < float("inf"):
+            raise ValueError("health_generate_grace_seconds must be a finite non-negative number")
         self.health_collector_timeout = self._as_positive_int("health_collector_timeout", self.health_collector_timeout)
         self.health_collector_timeout_retry_attempts = self._as_positive_int(
             "health_collector_timeout_retry_attempts", self.health_collector_timeout_retry_attempts
         )
         self.startup_timeout = self._as_positive_int("startup_timeout", self.startup_timeout)
+        self.virtual_inference_warmup_timeout = self._as_positive_float(
+            "virtual_inference_warmup_timeout", self.virtual_inference_warmup_timeout
+        )
         self.virtual_inference_timeout = self._as_positive_float(
             "virtual_inference_timeout", self.virtual_inference_timeout
         )
@@ -166,6 +214,7 @@ class DeployConfig:
     dispatch_profile: str | None = None
     health_check_config: HealthCheckConfig = field(default_factory=HealthCheckConfig)
     enable_multi_endpoints: bool = True
+    render_enabled: bool = False
 
     @classmethod
     def load(cls, file_path: str | Path, role: str | None = None) -> "DeployConfig":
@@ -177,6 +226,7 @@ class DeployConfig:
         """
         with open(file_path, "r", encoding="utf-8") as f:
             raw_data = json.load(f)
+        render_enabled = resolve_render_enabled(raw_data) if isinstance(raw_data, dict) else False
         data = raw_data
         if isinstance(raw_data, dict) and (
             MOTOR_ENGINE_ENCODE_CONFIG_KEY in raw_data
@@ -192,6 +242,12 @@ class DeployConfig:
             }
             data = raw_data.get(key_map.get(role, ""), {})
             _update_native_engine_tls_config(data, raw_data)
+
+            budget = fast_recovery_budget(raw_data)
+            if budget and data.get("engine_type") == "vllm":
+                native = data.setdefault("engine_config", {})
+                ft_key = "fault-tolerance-config" if "fault-tolerance-config" in native else "fault_tolerance_config"
+                native[ft_key] = with_fast_recovery_budget(native.get(ft_key), budget)
 
             resolver = ConfigResolver(data)
 
@@ -250,6 +306,7 @@ class DeployConfig:
             dispatch_profile=data.get(DISPATCH_PROFILE_KEY),
             health_check_config=HealthCheckConfig.from_dict(data.get("health_check_config", {})),
             enable_multi_endpoints=bool(enable_multi_endpoints),
+            render_enabled=render_enabled,
         )
 
     def get_parallel_config(self, role: str = "union") -> ParallelConfig:
@@ -313,28 +370,10 @@ class EndpointConfig:
         self.deploy_config = DeployConfig.load(self.config_path, role=self.role)
         kv_config = self.deploy_config.engine_config.get(constants.KV_TRANSFER_CONFIG, {})
         if kv_config:
-            if kv_config[constants.KV_CONNECTOR] == constants.MULTI_CONNECTOR:
-                extra_config = kv_config.get(constants.KV_CONNECTOR_EXTRA_CONFIG)
-                connectors = extra_config.get(constants.CONNECTORS) if isinstance(extra_config, dict) else None
-                if not isinstance(connectors, list) or len(connectors) < 2:
-                    raise ValueError(
-                        f"{constants.KV_TRANSFER_CONFIG}.{constants.KV_CONNECTOR_EXTRA_CONFIG}"
-                        f".{constants.CONNECTORS} must be a list of at least 2 connectors "
-                        f"(transport first, store second) when {constants.KV_CONNECTOR} is "
-                        f"{constants.MULTI_CONNECTOR}"
-                    )
-                if not all(isinstance(connector, dict) for connector in connectors[:2]):
-                    raise ValueError(
-                        f"{constants.KV_TRANSFER_CONFIG}.{constants.KV_CONNECTOR_EXTRA_CONFIG}"
-                        f".{constants.CONNECTORS} entries must be objects (connector configs)"
-                    )
-                if self.kv_port is not None:
-                    connectors[0][constants.KV_PORT] = str(self.kv_port)
-                store = connectors[1]
-                # UCM store has no lookup_rpc_port; writing one would pollute its inline config.
-                # Skip only UCM; other stores keep the original direct write unchanged.
-                if store.get(constants.KV_CONNECTOR) != constants.UCM_CONNECTOR and self.lookup_rpc_port is not None:
-                    store[constants.KV_CONNECTOR_EXTRA_CONFIG][constants.LOOKUP_RPC_PORT] = str(self.lookup_rpc_port)
+            if is_multi_connector(kv_config):
+                transport = get_transport_connector(kv_config)
+                if self.kv_port is not None and transport is not None:
+                    transport[constants.KV_PORT] = str(self.kv_port)
             else:
                 if self.kv_port is not None:
                     kv_config[constants.KV_PORT] = str(self.kv_port)

@@ -1,3 +1,13 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All Rights Reserved.
+// MindIE-Motor is licensed under Mulan PSL v2.
+// You can use this software according to the terms and conditions of the Mulan PSL v2.
+// You may obtain a copy of Mulan PSL v2 at:
+//         http://license.coscl.org.cn/MulanPSL2
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+// EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+// MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+// See the Mulan PSL v2 for more details.
+
 use super::*;
 use rmp_serde::from_slice;
 
@@ -287,6 +297,97 @@ fn test_vllm_all_blocks_cleared_always_accepted() {
 }
 
 // -----------------------------------------------------------------------
+// Tagged-map (msgspec `tag=True` without `array_like`) wire format
+// -----------------------------------------------------------------------
+
+#[test]
+fn test_vllm_map_format_block_stored_accepted() {
+    // vLLM encodes KVCacheEvent as a tagged map when only `tag=True` is set
+    // (the concrete event struct does not declare `array_like`). The map uses
+    // the "type" key for the tag and named keys for each field.
+    let map = serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": [100, 200],
+        "parent_block_hash": 99,
+        "token_ids": [1, 2, 3, 4],
+        "block_size": 4,
+        "medium": "GPU",
+        "group_idx": 0,
+        "kv_cache_spec_kind": "MlaAttention",
+    });
+    let packed = rmp_serde::to_vec(&map).unwrap();
+    let parsed: VllmEventMap = from_slice(&packed).unwrap();
+    match parsed.normalize() {
+        VllmEvent::BlockStored {
+            block_hashes,
+            parent_block_hash,
+            token_ids,
+            block_size,
+            medium,
+            ..
+        } => {
+            assert_eq!(block_hashes, vec![100, 200]);
+            assert_eq!(parent_block_hash, Some(99));
+            assert_eq!(token_ids, vec![1, 2, 3, 4]);
+            assert_eq!(block_size, 4);
+            assert_eq!(medium.as_deref(), Some("GPU"));
+        }
+        _ => panic!("expected BlockStored from map format"),
+    }
+}
+
+#[test]
+fn test_vllm_map_format_block_removed_accepted() {
+    let map = serde_json::json!({
+        "type": "BlockRemoved",
+        "block_hashes": [300, 400],
+        "medium": "cpu",
+    });
+    let packed = rmp_serde::to_vec(&map).unwrap();
+    let parsed: VllmEventMap = from_slice(&packed).unwrap();
+    match parsed.normalize() {
+        VllmEvent::BlockRemoved {
+            block_hashes,
+            medium,
+            ..
+        } => {
+            assert_eq!(block_hashes, vec![300, 400]);
+            assert_eq!(medium.as_deref(), Some("cpu"));
+        }
+        _ => panic!("expected BlockRemoved from map format"),
+    }
+}
+
+#[test]
+fn test_vllm_map_format_all_blocks_cleared_accepted() {
+    let map = serde_json::json!({"type": "AllBlocksCleared"});
+    let packed = rmp_serde::to_vec(&map).unwrap();
+    let parsed: VllmEventMap = from_slice(&packed).unwrap();
+    assert!(matches!(parsed.normalize(), VllmEvent::AllBlocksCleared));
+}
+
+#[test]
+fn test_vllm_map_format_ignores_unknown_fields() {
+    // Future vLLM fields (e.g. locality/ownership) must not break decoding.
+    let map = serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": [500],
+        "token_ids": [1, 2],
+        "block_size": 2,
+        "locality": "REMOTE",
+        "ownership": "someone",
+    });
+    let packed = rmp_serde::to_vec(&map).unwrap();
+    let parsed: VllmEventMap = from_slice(&packed).unwrap();
+    match parsed.normalize() {
+        VllmEvent::BlockStored { block_hashes, .. } => {
+            assert_eq!(block_hashes, vec![500]);
+        }
+        _ => panic!("expected BlockStored from map format with unknown fields"),
+    }
+}
+
+// -----------------------------------------------------------------------
 // VllmEventMap normalize — correct field extraction
 // -----------------------------------------------------------------------
 
@@ -364,6 +465,35 @@ fn make_vllm_block_stored_payload(
     rmp_serde::to_vec(&batch).unwrap()
 }
 
+/// Tagged-map inner event inside a Format-A `KVEventBatch` layout
+/// `[ts, events, dp_rank]`. Covers the DSV4 wire path end-to-end through
+/// `parse_vllm_batch` (not just bare `VllmEventMap` decode).
+fn make_vllm_map_block_stored_payload(
+    kind: Option<&str>,
+    block_hashes: Vec<u64>,
+    token_ids: Vec<i64>,
+    block_size: u32,
+    dp_rank: Option<i32>,
+) -> Vec<u8> {
+    let mut inner = serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": block_hashes,
+        "parent_block_hash": 99,
+        "token_ids": token_ids,
+        "block_size": block_size,
+        "medium": "GPU",
+        "group_idx": 0,
+    });
+    if let Some(k) = kind {
+        inner
+            .as_object_mut()
+            .unwrap()
+            .insert("kv_cache_spec_kind".into(), serde_json::json!(k));
+    }
+    let batch = serde_json::json!([1.0, [inner], dp_rank]);
+    rmp_serde::to_vec(&batch).unwrap()
+}
+
 #[test]
 fn test_parse_vllm_batch_format_a() {
     let payload =
@@ -381,6 +511,63 @@ fn test_parse_vllm_batch_filters_swa_events() {
     let (events, _) = parse_vllm_batch(&payload).unwrap();
     assert_eq!(events.len(), 1);
     assert!(matches!(events[0], VllmEvent::Ignored));
+}
+
+#[test]
+fn test_parse_vllm_batch_map_format_a() {
+    let payload = make_vllm_map_block_stored_payload(
+        Some("MlaAttention"),
+        vec![100, 200],
+        vec![1, 2, 3, 4],
+        4,
+        Some(3),
+    );
+    let (events, dp_rank) = parse_vllm_batch(&payload).unwrap();
+    assert_eq!(dp_rank, 3);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        VllmEvent::BlockStored {
+            block_hashes,
+            parent_block_hash,
+            token_ids,
+            block_size,
+            medium,
+            ..
+        } => {
+            assert_eq!(block_hashes, &vec![100, 200]);
+            assert_eq!(*parent_block_hash, Some(99));
+            assert_eq!(token_ids, &vec![1, 2, 3, 4]);
+            assert_eq!(*block_size, 4);
+            assert_eq!(medium.as_deref(), Some("GPU"));
+        }
+        other => panic!("expected BlockStored from map batch, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_parse_vllm_batch_map_format_b_dp_rank_first() {
+    // Format B: [ts, dp_rank, events] — map inner must still parse via
+    // the fallback layout.
+    let inner = serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": [42],
+        "token_ids": [9, 8, 7, 6],
+        "block_size": 4,
+        "medium": "GPU",
+        "kv_cache_spec_kind": "MlaAttention",
+    });
+    let batch = serde_json::json!([1.0, 7, [inner]]);
+    let payload = rmp_serde::to_vec(&batch).unwrap();
+    let (events, dp_rank) = parse_vllm_batch(&payload).unwrap();
+    assert_eq!(dp_rank, 7);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events[0],
+        VllmEvent::BlockStored {
+            block_hashes: ref h,
+            ..
+        } if h == &vec![42]
+    ));
 }
 
 // -----------------------------------------------------------------------
@@ -406,6 +593,7 @@ fn test_apply_vllm_block_stored_computes_tokens_hash() {
         block_size,
         medium: Some("xpu".into()),
         group_idx: None,
+        identity: None,
     };
 
     let result = apply_vllm_event(
@@ -452,9 +640,332 @@ fn test_apply_vllm_block_stored_computes_tokens_hash() {
     );
 }
 
+#[test]
+fn test_apply_vllm_drops_hybrid_group_block_size_mismatch() {
+    // DeepSeek-V4 MLA events carry native block_size=128 while the engine
+    // scheduler LCM / --block-size is 32. A registered size of 32 must not
+    // ingest those events; 128 must.
+    use crate::indexer::Indexer;
+
+    let token_ids: Vec<i64> = (0..128).collect();
+    let event_block_size = 128u32;
+    let event = VllmEvent::BlockStored {
+        block_hashes: vec![0x1111],
+        parent_block_hash: None,
+        token_ids: token_ids.clone(),
+        block_size: event_block_size,
+        medium: Some("GPU".into()),
+        group_idx: Some(0),
+        identity: None,
+    };
+
+    let dropped = Indexer::new();
+    apply_vllm_event(
+        &dropped,
+        &event,
+        "dsv4",
+        "default",
+        "vllm-prefill-1",
+        0,
+        &[StorageMedium::Npu],
+        MatchMode::None,
+        &None,
+        32,
+    )
+    .unwrap();
+    let dropped_entry = dropped.get_or_create("dsv4", "default");
+    assert!(
+        dropped_entry
+            .find_matches(&token_ids, event_block_size)
+            .blocks
+            .is_empty(),
+        "MLA block_size=128 must be dropped when conductor is registered at 32"
+    );
+
+    let ingested = Indexer::new();
+    apply_vllm_event(
+        &ingested,
+        &event,
+        "dsv4",
+        "default",
+        "vllm-prefill-1",
+        0,
+        &[StorageMedium::Npu],
+        MatchMode::None,
+        &None,
+        128,
+    )
+    .unwrap();
+    let ingested_entry = ingested.get_or_create("dsv4", "default");
+    assert!(
+        !ingested_entry
+            .find_matches(&token_ids, event_block_size)
+            .blocks
+            .is_empty(),
+        "MLA block_size=128 must be indexed when conductor is registered at 128"
+    );
+}
+
 // -----------------------------------------------------------------------
 // Non-HBM event caching → pool backend matching (two-phase)
 // -----------------------------------------------------------------------
+
+#[test]
+fn v1_cpu_missing_identity_requires_confirmed_hbm_binding_and_pool_confirmation() {
+    let indexer = identity_indexer();
+    let mut offload = identity_root_event(None, None);
+    offload["medium"] = "cpu".into();
+    for field in ["extra_keys", "group_idx", "kv_cache_spec_kind"] {
+        offload.as_object_mut().unwrap().remove(field);
+    }
+    // The actual Ascend shape cannot create a Base/NoSalt root on its own.
+    let _ = apply_identity_wire(&indexer, &offload);
+    assert_eq!(
+        identity_coverage(
+            &indexer,
+            &identity_for(None, None),
+            &[1, 2],
+            StorageMedium::Cpu
+        ),
+        0
+    );
+    let root = identity_root_event(Some("adapter"), Some("salt"));
+    apply_identity_wire(&indexer, &root).unwrap();
+    apply_identity_wire(&indexer, &offload).unwrap();
+    let identity = identity_for(Some("adapter"), Some("salt"));
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Cpu),
+        0
+    );
+    let pool: PoolEvent = serde_json::from_value(serde_json::json!({
+        "event_id": 1, "event_type": "stored", "seq_hashes": [100], "medium": "cpu"
+    }))
+    .unwrap();
+    apply_pool_event(
+        &indexer,
+        &pool,
+        "identity-model",
+        "default",
+        "engine",
+        0,
+        &[StorageMedium::Cpu],
+        MatchMode::None,
+        &None,
+    )
+    .unwrap();
+    apply_identity_wire(
+        &indexer,
+        &serde_json::json!({
+            "type": "BlockRemoved", "block_hashes": [100], "medium": "GPU", "group_idx": 3
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Cpu),
+        1
+    );
+    assert_eq!(
+        identity_coverage(
+            &indexer,
+            &identity_for(None, None),
+            &[1, 2],
+            StorageMedium::Cpu
+        ),
+        0
+    );
+}
+
+#[test]
+fn v1_missing_medium_uses_subscriber_cpu_scope_without_creating_a_base_root() {
+    let indexer = identity_indexer();
+    let mut wire = identity_root_event(None, None);
+    wire.as_object_mut().unwrap().remove("medium");
+    let result = apply_vllm_event(
+        &indexer,
+        &identity_wire_event(&wire),
+        "identity-model",
+        "default",
+        "engine",
+        0,
+        &[StorageMedium::Cpu],
+        MatchMode::None,
+        &None,
+        2,
+    );
+    assert!(
+        result.is_err(),
+        "unbound CPU offload cannot establish root identity"
+    );
+    assert_eq!(
+        identity_coverage(
+            &indexer,
+            &identity_for(None, None),
+            &[1, 2],
+            StorageMedium::Cpu
+        ),
+        0
+    );
+}
+
+fn apply_identity_pool(
+    indexer: &crate::indexer::Indexer,
+    value: serde_json::Value,
+) -> Result<(), KvConductorError> {
+    let event: PoolEvent = serde_json::from_value(value).unwrap();
+    apply_pool_event(
+        indexer,
+        &event,
+        "identity-model",
+        "default",
+        "engine",
+        0,
+        &[StorageMedium::Cpu],
+        MatchMode::None,
+        &None,
+    )
+}
+
+fn identity_cpu_offload() -> serde_json::Value {
+    serde_json::json!({
+        "type": "BlockStored", "block_hashes": [100], "parent_block_hash": null,
+        "token_ids": [1, 2], "block_size": 2, "medium": "cpu", "lora_name": null
+    })
+}
+
+#[test]
+fn v1_pool_decode_preserves_binary_hashes_with_equal_low_bits() {
+    use crate::identity::EngineBlockHash;
+    use rmpv::Value;
+    let first = vec![1, 0, 0, 0, 0, 0, 0, 0, 42];
+    let second = vec![2, 0, 0, 0, 0, 0, 0, 0, 42];
+    let payload = Value::Map(vec![
+        ("event_type".into(), "stored".into()),
+        ("medium".into(), "cpu".into()),
+        (
+            "seq_hashes".into(),
+            Value::Array(vec![
+                Value::Binary(first.clone()),
+                Value::Binary(second.clone()),
+            ]),
+        ),
+    ]);
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &payload).unwrap();
+    let pool: PoolEvent = from_slice(&bytes).unwrap();
+    let hashes = pool.seq_hashes.unwrap();
+    assert_eq!((hashes[0].0, hashes[1].0), (42, 42));
+    assert_eq!(hashes[0].1, Some(EngineBlockHash::Bytes(first)));
+    assert_eq!(hashes[1].1, Some(EngineBlockHash::Bytes(second)));
+}
+
+#[test]
+fn v1_pool_enforces_registered_scope_and_retains_root_for_cpu_to_disk() {
+    let indexer = identity_indexer();
+    let identity = identity_for(Some("adapter"), Some("salt"));
+    apply_identity_wire(
+        &indexer,
+        &identity_root_event(Some("adapter"), Some("salt")),
+    )
+    .unwrap();
+    apply_identity_wire(&indexer, &identity_cpu_offload()).unwrap();
+    let pool_store =
+        serde_json::json!({"event_type": "stored", "seq_hashes": [100], "medium": "cpu"});
+    for (field, value) in [
+        ("model_name", "other-model"),
+        ("tenant_id", "other-tenant"),
+        ("medium", "npu"),
+    ] {
+        let mut event = pool_store.clone();
+        event[field] = value.into();
+        apply_identity_pool(&indexer, event).unwrap();
+    }
+    assert!(indexer.get("other-model", "default").is_none());
+    assert!(indexer.get("identity-model", "other-tenant").is_none());
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Cpu),
+        0
+    );
+    apply_identity_pool(&indexer, pool_store).unwrap();
+    apply_identity_wire(
+        &indexer,
+        &serde_json::json!({
+            "type": "BlockRemoved", "block_hashes": [100], "medium": "GPU", "group_idx": 3
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Cpu),
+        1
+    );
+    apply_identity_pool(
+        &indexer,
+        serde_json::json!({
+            "event_type": "removed", "seq_hashes": [100], "medium": "cpu"
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Cpu),
+        0
+    );
+    apply_identity_pool(
+        &indexer,
+        serde_json::json!({
+            "event_type": "stored", "seq_hashes": [100], "medium": "disk"
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Disk),
+        1
+    );
+    apply_identity_pool(
+        &indexer,
+        serde_json::json!({"event_type": "cleared", "medium": "disk"}),
+    )
+    .unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Disk),
+        0
+    );
+}
+
+#[test]
+fn v1_removed_pool_pending_is_not_restored_by_later_offload() {
+    let indexer = identity_indexer();
+    let identity = identity_for(None, Some("salt"));
+    apply_identity_wire(&indexer, &identity_root_event(None, Some("salt"))).unwrap();
+    apply_identity_pool(
+        &indexer,
+        serde_json::json!({
+            "event_type": "stored", "seq_hashes": [100], "medium": "cpu"
+        }),
+    )
+    .unwrap();
+    apply_identity_pool(
+        &indexer,
+        serde_json::json!({
+            "event_type": "removed", "seq_hashes": [100], "medium": "cpu"
+        }),
+    )
+    .unwrap();
+    apply_identity_wire(&indexer, &identity_cpu_offload()).unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Cpu),
+        0
+    );
+    apply_identity_pool(
+        &indexer,
+        serde_json::json!({
+            "event_type": "stored", "seq_hashes": [100], "medium": "cpu"
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Cpu),
+        1
+    );
+}
 
 #[test]
 fn test_non_hbm_event_cached_not_in_tree() {
@@ -472,6 +983,7 @@ fn test_non_hbm_event_cached_not_in_tree() {
         block_size,
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -519,6 +1031,7 @@ fn test_pool_backend_store_matches_cached_block() {
         block_size,
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -548,7 +1061,7 @@ fn test_pool_backend_store_matches_cached_block() {
         backend_id: Some("test-pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xBEEF)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xBEEF))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -599,7 +1112,7 @@ fn test_pool_backend_store_ignores_unknown_hash() {
         backend_id: Some("test-pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xDEAD)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xDEAD))]),
         block_hashes: None,
     };
     let result = apply_pool_event(
@@ -741,6 +1254,65 @@ fn test_memcache_batch_parse_and_apply_ip_only() {
 }
 
 #[test]
+fn test_pool_event_before_hbm_registration_is_dropped_then_routed() {
+    use crate::indexer::Indexer;
+    use crate::protocols::HbmIpIndex;
+
+    let indexer = Indexer::new();
+    // HBM DPs are registered after the pool subscriber comes up — the node IP
+    // is not in the index yet.
+    let ip_index = HbmIpIndex::default();
+
+    let token_ids = vec![1i64, 2, 3, 4];
+    let block_size = 4u32;
+    let hash = compute_block_hash_for_seq(&token_ids, block_size)[0].0;
+    let packed = rmp_serde::to_vec(&memcache_wire_batch(hash)).unwrap();
+    let parsed: MemcacheEventBatch = from_slice(&packed).unwrap();
+    let event = &parsed.events[0];
+
+    let apply = |index: &HbmIpIndex| {
+        apply_pool_event(
+            &indexer,
+            event,
+            "test-model",
+            "default",
+            "memcache-pool", // subscriber's own backend_id: not an IP either
+            0,
+            &[StorageMedium::Cpu],
+            MatchMode::IpOnly,
+            &Some(index.clone()),
+        )
+        .unwrap();
+    };
+
+    let entry = indexer.get_or_create("test-model", "default");
+
+    // Neither the event's backend_id nor the subscriber's resolves to a worker,
+    // so the event is dropped (and reported via warn_unresolved_pool_event).
+    apply(&ip_index);
+    assert!(
+        entry.offload_pool_state.read().pending_pool.is_empty(),
+        "an event that resolves to no worker must not be queued"
+    );
+
+    // Same event once the node's HBM DP has registered.
+    ip_index
+        .write()
+        .entry("10.244.0.5".to_string())
+        .or_default()
+        .push(("vllm-prefill-1".to_string(), 0));
+    apply(&ip_index);
+    assert!(
+        entry
+            .offload_pool_state
+            .read()
+            .pending_pool
+            .contains_key(&hash),
+        "the event must be routed once the node IP is registered"
+    );
+}
+
+#[test]
 fn test_pool_backend_remove_evicts_cache() {
     use crate::indexer::Indexer;
 
@@ -756,6 +1328,7 @@ fn test_pool_backend_remove_evicts_cache() {
         block_size,
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -791,7 +1364,10 @@ fn test_pool_backend_remove_evicts_cache() {
         backend_id: Some("test-pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xAAA), FlexHash(0xBBB)]),
+        seq_hashes: Some(vec![
+            super::pool::PoolHash::from(FlexHash(0xAAA)),
+            super::pool::PoolHash::from(FlexHash(0xBBB)),
+        ]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -818,7 +1394,7 @@ fn test_pool_backend_remove_evicts_cache() {
         backend_id: Some("test-pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xAAA)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xAAA))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -890,7 +1466,7 @@ fn test_pool_arrives_before_offload() {
         backend_id: Some("test-pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xBEEF)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xBEEF))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -929,6 +1505,7 @@ fn test_pool_arrives_before_offload() {
         block_size,
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -989,7 +1566,7 @@ fn test_pool_arrives_before_offload_multi_worker() {
             backend_id: Some("pool".into()),
             medium: Some("cpu".into()),
             dp_rank: Some(dp),
-            seq_hashes: Some(vec![FlexHash(0xCAFE)]),
+            seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xCAFE))]),
             block_hashes: None,
         };
         apply_pool_event(
@@ -1021,6 +1598,7 @@ fn test_pool_arrives_before_offload_multi_worker() {
         block_size,
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -1081,7 +1659,7 @@ fn test_pool_removal_cleans_pending() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xD00D)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xD00D))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -1114,7 +1692,7 @@ fn test_pool_removal_cleans_pending() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xD00D)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xD00D))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -1159,6 +1737,7 @@ fn test_offload_then_vllm_removal() {
         block_size,
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -1185,6 +1764,7 @@ fn test_offload_then_vllm_removal() {
         block_hashes: vec![0xAAA],
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -1229,6 +1809,7 @@ fn test_removal_after_both_matched() {
         block_size,
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -1255,7 +1836,7 @@ fn test_removal_after_both_matched() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xF00)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xF00))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -1306,7 +1887,7 @@ fn test_removal_after_both_matched() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xF00)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xF00))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -1352,7 +1933,7 @@ fn test_vllm_removal_after_pool_queued() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xB00)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xB00))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -1379,6 +1960,7 @@ fn test_vllm_removal_after_pool_queued() {
         block_hashes: vec![0xB00],
         medium: Some("cpu".into()),
         group_idx: None,
+        identity: None,
     };
     apply_vllm_event(
         &indexer,
@@ -1422,7 +2004,7 @@ fn test_duplicate_pool_stored_idempotent() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xCCC)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xCCC))]),
         block_hashes: None,
     };
 
@@ -1480,7 +2062,9 @@ fn test_pending_worker_cleanup() {
             backend_id: Some("pool".into()),
             medium: Some("cpu".into()),
             dp_rank: Some(dp),
-            seq_hashes: Some(vec![FlexHash(0xE00 + dp as u64)]),
+            seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(
+                0xE00 + dp as u64,
+            ))]),
             block_hashes: None,
         };
         apply_pool_event(
@@ -1533,7 +2117,7 @@ fn test_cleared_cleans_pending() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xABC)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xABC))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -1604,7 +2188,7 @@ fn test_sweep_stale_caches() {
         backend_id: Some("pool".into()),
         medium: Some("cpu".into()),
         dp_rank: Some(0),
-        seq_hashes: Some(vec![FlexHash(0xBAD)]),
+        seq_hashes: Some(vec![super::pool::PoolHash::from(FlexHash(0xBAD))]),
         block_hashes: None,
     };
     apply_pool_event(
@@ -1667,6 +2251,7 @@ fn test_vllm_parent_hash_root_level() {
             block_size,
             medium: Some("xpu".into()),
             group_idx: Some(0),
+            identity: None,
         },
         "m",
         "t",
@@ -1723,6 +2308,7 @@ fn test_vllm_parent_hash_cross_event_chain() {
             block_size,
             medium: Some("xpu".into()),
             group_idx: Some(0),
+            identity: None,
         },
         "m",
         "t",
@@ -1745,6 +2331,7 @@ fn test_vllm_parent_hash_cross_event_chain() {
             block_size,
             medium: Some("xpu".into()),
             group_idx: Some(0),
+            identity: None,
         },
         "m",
         "t",
@@ -1776,6 +2363,7 @@ fn test_vllm_parent_hash_cross_event_chain() {
             block_size,
             medium: Some("xpu".into()),
             group_idx: Some(0),
+            identity: None,
         },
         "m",
         "t",
@@ -1790,4 +2378,654 @@ fn test_vllm_parent_hash_cross_event_chain() {
         matches!(result, Err(KvConductorError::ParentBlockNotFound)),
         "got {result:?}"
     );
+}
+
+#[test]
+fn test_vllm_map_batch_preserves_fields_and_lifecycle_events() {
+    let payload = serde_json::json!([1.5, [
+        {
+            "type": "BlockStored", "block_hashes": [100, "0xc8"],
+            "parent_block_hash": "0x32", "token_ids": [1, 2, 3, 4],
+            "block_size": 2, "medium": "cpu", "group_idx": 3,
+            "lora_id": null, "lora_name": null,
+            "kv_cache_spec_kind": "FullAttention",
+            "extra_keys": [[null, "salt"]], "future_field": {"nested": [1]}
+        },
+        {"type": "BlockRemoved", "block_hashes": [100, 200], "medium": "cpu", "group_idx": 3},
+        {"type": "AllBlocksCleared"}
+    ], 2]);
+    let packed = rmp_serde::to_vec(&payload).unwrap();
+    let (events, rank) = parse_vllm_batch(&packed).unwrap();
+    assert_eq!(rank, 2);
+    assert_eq!(events.len(), 3);
+    match &events[0] {
+        VllmEvent::BlockStored {
+            block_hashes,
+            parent_block_hash,
+            token_ids,
+            block_size,
+            medium,
+            group_idx,
+            ..
+        } => {
+            assert_eq!(block_hashes, &[100, 200]);
+            assert_eq!(*parent_block_hash, Some(50));
+            assert_eq!(token_ids, &[1, 2, 3, 4]);
+            assert_eq!(*block_size, 2);
+            assert_eq!(medium.as_deref(), Some("cpu"));
+            assert_eq!(*group_idx, Some(3));
+        }
+        other => panic!("expected stored event, got {other:?}"),
+    }
+    assert!(
+        matches!(&events[1], VllmEvent::BlockRemoved { block_hashes, medium, group_idx, .. }
+        if block_hashes == &[100, 200] && medium.as_deref() == Some("cpu") && *group_idx == Some(3))
+    );
+    assert!(matches!(events[2], VllmEvent::AllBlocksCleared));
+}
+
+#[test]
+fn test_vllm_map_optional_fields_and_attention_filter() {
+    for kind in [None, Some("FullAttention"), Some("SlidingWindow")] {
+        let mut event = serde_json::json!({
+            "type": "BlockStored", "block_hashes": [100],
+            "token_ids": [1, 2], "block_size": 2
+        });
+        if let Some(kind) = kind {
+            event["kv_cache_spec_kind"] = kind.into();
+        }
+        let packed = rmp_serde::to_vec(&event).unwrap();
+        let parsed: VllmEventMap = from_slice(&packed).unwrap();
+        if kind == Some("SlidingWindow") {
+            assert!(matches!(parsed.normalize(), VllmEvent::Ignored));
+        } else {
+            assert!(matches!(
+                parsed.normalize(),
+                VllmEvent::BlockStored {
+                    parent_block_hash: None,
+                    medium: None,
+                    group_idx: None,
+                    ..
+                }
+            ));
+        }
+    }
+}
+
+fn identity_wire_event(value: &serde_json::Value) -> VllmEvent {
+    let parsed: VllmEventMap = from_slice(&rmp_serde::to_vec(value).unwrap()).unwrap();
+    parsed.normalize()
+}
+
+fn identity_indexer() -> crate::indexer::Indexer {
+    crate::indexer::Indexer::with_identity_config(
+        crate::indexer::CacheMaintenanceConfig::default(),
+        crate::identity::IdentityConfig {
+            mode: crate::identity::IdentityMode::V1,
+        },
+    )
+}
+
+fn identity_root_event(name: Option<&str>, salt: Option<&str>) -> serde_json::Value {
+    let mut extra: Vec<&str> = name.into_iter().collect();
+    extra.extend(salt);
+    let extra = if extra.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(extra)
+    };
+    serde_json::json!({
+        "type": "BlockStored", "block_hashes": [100], "parent_block_hash": null,
+        "token_ids": [1, 2], "block_size": 2, "medium": "GPU",
+        "lora_name": name, "extra_keys": [extra],
+        "kv_cache_spec_kind": "FullAttention"
+    })
+}
+
+fn apply_identity_wire(
+    indexer: &crate::indexer::Indexer,
+    value: &serde_json::Value,
+) -> Result<(), KvConductorError> {
+    apply_vllm_event(
+        indexer,
+        &identity_wire_event(value),
+        "identity-model",
+        "default",
+        "engine",
+        0,
+        &[StorageMedium::Npu],
+        MatchMode::None,
+        &None,
+        2,
+    )
+}
+
+fn identity_for(name: Option<&str>, salt: Option<&str>) -> crate::identity::CacheIdentity {
+    crate::identity::CacheIdentity {
+        schema_version: 1,
+        adapter: name.map_or(crate::identity::AdapterIdentity::Base, |name| {
+            crate::identity::AdapterIdentity::Lora { name: name.into() }
+        }),
+        cache_salt: salt.map(str::to_owned),
+    }
+}
+
+fn identity_coverage(
+    indexer: &crate::indexer::Indexer,
+    identity: &crate::identity::CacheIdentity,
+    tokens: &[i64],
+    medium: StorageMedium,
+) -> u32 {
+    let mut hashes = compute_block_hash_for_seq(tokens, 2);
+    hashes[0] = crate::hashing::compute_identity_root_hash(identity, hashes[0]);
+    indexer
+        .get_or_create("identity-model", "default")
+        .find_matches_by_hash(&hashes)
+        .blocks
+        .iter()
+        .filter(|(worker, _)| worker.medium == medium)
+        .map(|(_, count)| *count)
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+fn v1_wire_preserves_null_missing_lora_and_each_extra_key() {
+    use super::identity_event::WireField;
+    let mut map = identity_root_event(Some("adapter"), Some("salt"));
+    map["block_hashes"] = serde_json::json!([100, 101]);
+    map["token_ids"] = serde_json::json!([1, 2, 3, 4]);
+    map["extra_keys"] = serde_json::json!([["adapter", "salt"], ["adapter"]]);
+    let array = serde_json::json!([
+        "BlockStored",
+        [100, 101],
+        null,
+        [1, 2, 3, 4],
+        2,
+        null,
+        "GPU",
+        "adapter",
+        [["adapter", "salt"], ["adapter"]],
+        3,
+        "FullAttention"
+    ]);
+    for value in [map.clone(), array] {
+        let VllmEvent::BlockStored {
+            identity: Some(stored),
+            ..
+        } = identity_wire_event(&value)
+        else {
+            panic!("missing strict wire evidence");
+        };
+        assert_eq!(stored.parent, WireField::Null);
+        assert_eq!(stored.lora_name, WireField::Value("adapter".into()));
+        assert_eq!(stored.extra_keys.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            stored.text_identity(),
+            Some(identity_for(Some("adapter"), Some("salt")))
+        );
+    }
+    map.as_object_mut().unwrap().remove("parent_block_hash");
+    map.as_object_mut().unwrap().remove("lora_name");
+    let VllmEvent::BlockStored {
+        identity: Some(stored),
+        ..
+    } = identity_wire_event(&map)
+    else {
+        panic!("missing strict wire evidence");
+    };
+    assert_eq!(stored.parent, WireField::Missing);
+    assert_eq!(stored.lora_name, WireField::Missing);
+    assert!(stored.text_identity().is_none());
+}
+
+#[test]
+fn v1_wire_keeps_full_binary_engine_hashes_while_legacy_keeps_low_bits() {
+    use crate::identity::EngineBlockHash;
+    use rmpv::Value;
+    let first = Value::Binary(vec![1, 0, 0, 0, 0, 0, 0, 0, 42]);
+    let second = Value::Binary(vec![2, 0, 0, 0, 0, 0, 0, 0, 42]);
+    let stored = Value::Array(vec![
+        "BlockStored".into(),
+        Value::Array(vec![first.clone(), second.clone()]),
+        Value::Nil,
+        Value::Array(vec![1.into(), 2.into(), 3.into(), 4.into()]),
+        2.into(),
+        Value::Nil,
+        "GPU".into(),
+        Value::Nil,
+        Value::Array(vec![Value::Nil, Value::Nil]),
+        3.into(),
+        "FullAttention".into(),
+    ]);
+    let removed = Value::Array(vec![
+        "BlockRemoved".into(),
+        Value::Array(vec![second]),
+        "GPU".into(),
+        3.into(),
+    ]);
+    let batch = Value::Array(vec![
+        1.into(),
+        Value::Array(vec![stored, removed]),
+        0.into(),
+    ]);
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, &batch).unwrap();
+    let (events, _) = parse_vllm_batch(&bytes).unwrap();
+    let VllmEvent::BlockStored {
+        block_hashes,
+        identity: Some(stored),
+        ..
+    } = &events[0]
+    else {
+        panic!("expected stored");
+    };
+    assert_eq!(block_hashes, &[42, 42]);
+    assert_ne!(stored.block_hashes[0], stored.block_hashes[1]);
+    assert_eq!(
+        stored.block_hashes[0],
+        EngineBlockHash::Bytes(vec![1, 0, 0, 0, 0, 0, 0, 0, 42])
+    );
+    let VllmEvent::BlockRemoved {
+        identity: Some(removed),
+        ..
+    } = &events[1]
+    else {
+        panic!("expected removed");
+    };
+    assert_eq!(removed.block_hashes, stored.block_hashes[1..]);
+    assert_eq!(
+        super::identity_event::engine_hash(&Value::Binary(vec![0, 42])),
+        Some(EngineBlockHash::U64(42))
+    );
+    assert_eq!(
+        super::identity_event::engine_hash(&Value::from("0x2a")),
+        Some(EngineBlockHash::U64(42))
+    );
+    let indexer = identity_indexer();
+    let identity = identity_for(None, None);
+    for (event, expected) in events.iter().zip([2, 1]) {
+        apply_vllm_event(
+            &indexer,
+            event,
+            "identity-model",
+            "default",
+            "engine",
+            0,
+            &[StorageMedium::Npu],
+            MatchMode::None,
+            &None,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            identity_coverage(&indexer, &identity, &[1, 2, 3, 4], StorageMedium::Npu),
+            expected
+        );
+    }
+}
+
+#[test]
+fn v1_root_events_isolate_nine_adapter_and_salt_combinations() {
+    for name in [None, Some("adapter-a"), Some("adapter-b")] {
+        for salt in [None, Some("salt-a"), Some("salt-b")] {
+            let indexer = identity_indexer();
+            apply_identity_wire(&indexer, &identity_root_event(name, salt)).unwrap();
+            for query_name in [None, Some("adapter-a"), Some("adapter-b")] {
+                for query_salt in [None, Some("salt-a"), Some("salt-b")] {
+                    assert_eq!(
+                        identity_coverage(
+                            &indexer,
+                            &identity_for(query_name, query_salt),
+                            &[1, 2],
+                            StorageMedium::Npu
+                        ),
+                        u32::from(name == query_name && salt == query_salt),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v1_continuation_uses_original_token_hash_and_requires_existing_parent() {
+    let indexer = identity_indexer();
+    let identity = identity_for(Some("adapter"), Some("salt"));
+    apply_identity_wire(
+        &indexer,
+        &identity_root_event(Some("adapter"), Some("salt")),
+    )
+    .unwrap();
+    let mut continuation = identity_root_event(Some("adapter"), None);
+    continuation["parent_block_hash"] = 100.into();
+    continuation["block_hashes"] = serde_json::json!([101]);
+    continuation["token_ids"] = serde_json::json!([3, 4]);
+    apply_identity_wire(&indexer, &continuation).unwrap();
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2, 3, 4], StorageMedium::Npu),
+        2
+    );
+    continuation["parent_block_hash"] = 999.into();
+    continuation["block_hashes"] = serde_json::json!([102]);
+    continuation["token_ids"] = serde_json::json!([5, 6]);
+    assert!(apply_identity_wire(&indexer, &continuation).is_err());
+    assert_eq!(
+        identity_coverage(&indexer, &identity, &[1, 2, 3, 4, 5, 6], StorageMedium::Npu),
+        2
+    );
+}
+
+#[test]
+fn v1_rejects_unknown_root_evidence_and_non_text_shapes() {
+    let root = identity_root_event(None, None);
+    let mut invalid = Vec::new();
+    for field in [
+        "parent_block_hash",
+        "lora_name",
+        "extra_keys",
+        "kv_cache_spec_kind",
+    ] {
+        let mut event = root.clone();
+        event.as_object_mut().unwrap().remove(field);
+        invalid.push(event);
+    }
+    for (field, value) in [
+        ("extra_keys", serde_json::json!(null)),
+        ("extra_keys", serde_json::json!([])),
+        ("extra_keys", serde_json::json!([[["image", 0]]])),
+        ("extra_keys", serde_json::json!([["salt", "unexpected"]])),
+        ("block_size", serde_json::json!(0)),
+        ("block_size", serde_json::json!(4)),
+        (
+            "kv_cache_spec_kind",
+            serde_json::json!("FutureAttentionType"),
+        ),
+        ("block_hashes", serde_json::json!([100, false])),
+        ("block_hashes", serde_json::json!([100, 101])),
+        ("token_ids", serde_json::json!([1, false, 2])),
+    ] {
+        let mut event = root.clone();
+        event[field] = value;
+        invalid.push(event);
+    }
+    for event in invalid {
+        let indexer = identity_indexer();
+        apply_identity_wire(&indexer, &event).unwrap();
+        assert_eq!(
+            identity_coverage(
+                &indexer,
+                &identity_for(None, None),
+                &[1, 2],
+                StorageMedium::Npu
+            ),
+            0,
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn v1_hbm_store_remove_and_clear_do_not_require_group_selection() {
+    let identity = identity_for(None, Some("salt"));
+    for group in [None, Some(0), Some(7)] {
+        let indexer = identity_indexer();
+        let mut stored = identity_root_event(None, Some("salt"));
+        let mut removed = serde_json::json!({
+            "type": "BlockRemoved", "block_hashes": [100], "medium": "GPU"
+        });
+        if let Some(group) = group {
+            stored["group_idx"] = group.into();
+            removed["group_idx"] = group.into();
+        }
+        apply_identity_wire(&indexer, &stored).unwrap();
+        assert_eq!(
+            identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Npu),
+            1
+        );
+        assert_eq!(
+            identity_coverage(
+                &indexer,
+                &identity_for(None, None),
+                &[1, 2],
+                StorageMedium::Npu
+            ),
+            0
+        );
+        apply_identity_wire(&indexer, &removed).unwrap();
+        assert_eq!(
+            identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Npu),
+            0
+        );
+        apply_identity_wire(&indexer, &stored).unwrap();
+        apply_identity_wire(&indexer, &serde_json::json!({"type": "AllBlocksCleared"})).unwrap();
+        assert_eq!(
+            identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Npu),
+            0
+        );
+    }
+}
+
+#[test]
+fn v1_offload_uses_subscriber_once_and_preserves_confirmed_pool_content() {
+    use crate::identity::EngineBlockHash;
+
+    for targets in [[("engine", 0), ("other", 1)], [("other", 1), ("engine", 0)]] {
+        let indexer = identity_indexer();
+        let identity = identity_for(Some("adapter"), Some("salt"));
+        let wrong_identity = identity_for(Some("adapter"), Some("other-salt"));
+        let mut event = identity_root_event(Some("adapter"), Some("salt"));
+        apply_identity_wire(&indexer, &event).unwrap();
+        let entry = indexer.get_or_create("identity-model", "default");
+        let hashes = [EngineBlockHash::U64(100)];
+        let workers: Vec<_> = targets
+            .iter()
+            .map(|&(instance_id, dp_rank)| WorkerKey {
+                instance_id: instance_id.into(),
+                backend_id: instance_id.into(),
+                dp_rank,
+                medium: StorageMedium::Cpu,
+            })
+            .collect();
+        for worker in &workers {
+            entry.apply_identity_pool_store(worker, &hashes).unwrap();
+        }
+        let ip_index = HbmIpIndex::default();
+        ip_index.write().insert(
+            "engine".into(),
+            targets.iter().map(|&(id, dp)| (id.into(), dp)).collect(),
+        );
+        event["medium"] = "cpu".into();
+        apply_vllm_event(
+            &indexer,
+            &identity_wire_event(&event),
+            "identity-model",
+            "default",
+            "engine",
+            0,
+            &[StorageMedium::Npu],
+            MatchMode::IpOnly,
+            &Some(ip_index),
+            2,
+        )
+        .unwrap();
+        {
+            let state = entry.offload_pool_state.read();
+            assert!(state.offload.is_empty());
+            assert!(state.pending_pool.is_empty());
+            assert_eq!(state.content.len(), 1);
+        }
+        let mut local = compute_block_hash_for_seq(&[1, 2], 2);
+        local[0] = crate::hashing::compute_identity_root_hash(&identity, local[0]);
+        let overlap = entry.find_matches_by_hash(&local);
+        for worker in &workers {
+            assert_eq!(overlap.blocks.get(worker), Some(&1));
+        }
+        assert_eq!(
+            identity_coverage(&indexer, &wrong_identity, &[1, 2], StorageMedium::Cpu),
+            0
+        );
+        // CPU removal must retain the confirmed mapping for a later Disk store.
+        entry.apply_identity_remove(&workers, &hashes).unwrap();
+        let disk = WorkerKey {
+            medium: StorageMedium::Disk,
+            ..workers[0].clone()
+        };
+        entry.apply_identity_pool_store(&disk, &hashes).unwrap();
+        assert_eq!(
+            identity_coverage(&indexer, &identity, &[1, 2], StorageMedium::Disk),
+            1
+        );
+        assert_eq!(
+            identity_coverage(&indexer, &wrong_identity, &[1, 2], StorageMedium::Disk),
+            0
+        );
+    }
+}
+
+struct PoolTestCtx {
+    idx: crate::indexer::Indexer,
+    ips: crate::protocols::HbmIpIndex,
+    seq: std::cell::Cell<u64>,
+}
+
+impl PoolTestCtx {
+    fn new(entries: &[(&str, &[(&str, u32)])]) -> Self {
+        let map = entries
+            .iter()
+            .map(|(ip, dps)| {
+                (
+                    (*ip).into(),
+                    dps.iter().map(|(i, d)| ((*i).into(), *d)).collect(),
+                )
+            })
+            .collect();
+        let (idx, ips) = (
+            crate::indexer::Indexer::new(),
+            std::sync::Arc::new(parking_lot::RwLock::new(map)),
+        );
+        Self {
+            idx,
+            ips,
+            seq: std::cell::Cell::new(0),
+        }
+    }
+
+    fn vllm(&self, inst: &str, ev: &VllmEvent) {
+        let (i, m) = (&self.idx, &[StorageMedium::Npu]);
+        apply_vllm_event(i, ev, "m", "t", inst, 0, m, MatchMode::None, &None, 4).unwrap();
+    }
+
+    fn store(&self, inst: &str, h: u64, toks: &[i64], med: Option<&str>) {
+        let ev = VllmEvent::BlockStored {
+            block_hashes: vec![h],
+            parent_block_hash: None,
+            token_ids: toks.to_vec(),
+            block_size: 4,
+            medium: med.map(Into::into),
+            group_idx: None,
+            identity: None,
+        };
+        self.vllm(inst, &ev);
+    }
+
+    fn pool(&self, sub: &str, et: &str, ip: Option<&str>, med: &str, h: u64) {
+        let id = self.seq.get() + 1;
+        self.seq.set(id);
+        let ev: PoolEvent = serde_json::from_value(serde_json::json!({
+            "event_id": id, "event_type": et, "model_name": "m", "tenant_id": "t",
+            "backend_id": ip, "medium": med, "seq_hashes": [h],
+        }))
+        .unwrap();
+        let (m, ips) = (&[StorageMedium::parse(med)], Some(self.ips.clone()));
+        apply_pool_event(&self.idx, &ev, "m", "t", sub, 0, m, MatchMode::IpOnly, &ips).unwrap();
+    }
+
+    fn q(
+        &self,
+        toks: &[i64],
+    ) -> std::collections::HashMap<String, crate::protocols::InstanceMatchData> {
+        self.idx
+            .query_profiled_with_global("m", "t", toks, 4, true)
+            .0
+            .unwrap()
+            .tenants
+            .remove("t")
+            .unwrap()
+    }
+}
+
+/// Bug 8B/8C + R-1/R-9: HBM/Unknown eviction preserves offload; multi-node re-offload, migration,
+/// post-TTL eviction, and YuanRong per-node multi-DP eviction leave zero ghosts.
+#[test]
+fn test_offload_eviction_reoffload_migration_and_yuanrong_pd_cleanup() {
+    let toks = [10, 20, 30, 40];
+    // (a) HBM & StorageMedium::Unknown eviction preserve in-flight state.offload.
+    let ctx = PoolTestCtx::new(&[("10.0.0.2", &[("d1", 0)])]);
+    ctx.store("p1", 0x111, &toks, None);
+    ctx.store("p1", 0x111, &toks, Some("cpu"));
+    ctx.vllm(
+        "p1",
+        &VllmEvent::BlockRemoved {
+            block_hashes: vec![0x111],
+            medium: None,
+            group_idx: None,
+            identity: None,
+        },
+    );
+    let entry = ctx.idx.get_or_create("m", "t");
+    assert!(entry.find_matches(&toks, 4).is_empty());
+    assert!(entry.offload_pool_state.read().offload.contains_key(&0x111));
+    let unk = WorkerKey {
+        instance_id: "p1".into(),
+        backend_id: "p1".into(),
+        dp_rank: 0,
+        medium: StorageMedium::Unknown,
+    };
+    assert_eq!(entry.evict_pending_blocks(&[0x111], &unk), vec![0x111]);
+    assert!(entry.offload_pool_state.read().offload.contains_key(&0x111));
+    ctx.pool("mc", "stored", Some("10.0.0.2"), "cpu", 0x111);
+    let dec = &ctx.q(&toks)["d1"];
+    assert_eq!((dec.cpu_global_hit, dec.dp["0"].cpu_end), (1, 1));
+
+    // (b) Multi-node re-offload refreshes content in-place; Node A evict keeps content for B CPU + A Disk.
+    let ctx = PoolTestCtx::new(&[
+        ("10.0.0.1", &[("p1", 0), ("p1", 1)]),
+        ("10.0.0.2", &[("d1", 0)]),
+    ]);
+    let entry = ctx.idx.get_or_create("m", "t");
+    ctx.store("p1", 0x333, &toks, Some("cpu"));
+    ctx.pool("mc", "stored", Some("10.0.0.1"), "cpu", 0x333);
+    ctx.store("d1", 0x333, &toks, Some("cpu"));
+    assert!(entry.offload_pool_state.read().offload.is_empty());
+    assert!(entry.offload_pool_state.read().content.contains_key(&0x333));
+
+    ctx.pool("mc", "removed", Some("10.0.0.1"), "cpu", 0x333);
+    assert!(entry.cpu_tiers.is_empty());
+    assert!(entry.offload_pool_state.read().content.contains_key(&0x333));
+    ctx.pool("mc", "stored", Some("10.0.0.2"), "cpu", 0x333);
+    ctx.pool("mc", "stored", Some("10.0.0.1"), "disk", 0x333);
+    assert!(entry.offload_pool_state.read().pending_pool.is_empty());
+    let t = ctx.q(&toks);
+    assert_eq!(t["d1"].dp["0"].cpu_end, 1);
+    let p = &t["p1"].dp;
+    assert_eq!(
+        (p["0"].cpu_end, p["0"].disk_end, p["1"].disk_end),
+        (0, 1, 1)
+    );
+
+    // Post-TTL content expiry + re-offload still evicts Node B cleanly.
+    entry.offload_pool_state.write().content.clear();
+    ctx.store("p1", 0x333, &toks, Some("cpu"));
+    assert!(entry.offload_pool_state.read().offload.contains_key(&0x333));
+    ctx.pool("mc", "removed", Some("10.0.0.2"), "cpu", 0x333);
+    assert!(entry.cpu_tiers.is_empty());
+
+    // (c) YuanRong per-node pool (`backend_id: None`, subscriber ID = IP) clears P+D DPs on eviction.
+    let ctx = PoolTestCtx::new(&[("10.0.9.1", &[("p1", 0), ("d1", 0)])]);
+    ctx.store("p1", 0x555, &[5, 6, 7, 8], Some("cpu"));
+    ctx.pool("10.0.9.1", "stored", None, "cpu", 0x555);
+    assert!(!ctx.idx.get_or_create("m", "t").cpu_tiers.is_empty());
+    ctx.pool("10.0.9.1", "removed", None, "cpu", 0x555);
+    assert!(ctx.idx.get_or_create("m", "t").cpu_tiers.is_empty());
 }

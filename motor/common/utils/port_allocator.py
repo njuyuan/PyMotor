@@ -8,17 +8,34 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+import json
+import os
 import socket
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 
 from motor.common.logger import get_logger
+from motor.common.resources.kv_connector import (
+    ConnectorType,
+    classify_connector,
+    is_multi_connector,
+    multi_connector_children,
+)
+from motor.common.utils.env import Env
 from motor.common.utils.net import detect_family, format_address, split_address
+from motor.common.utils.patch_check import safe_open
 from motor.config.coordinator import CoordinatorConfig
 from motor.config.controller import ControllerConfig
-from motor.config.node_manager import NodeManagerConfig
+from motor.config.node_manager import (
+    MOTOR_ENGINE_DECODE_CONFIG_KEY,
+    MOTOR_ENGINE_ENCODE_CONFIG_KEY,
+    MOTOR_ENGINE_PREFILL_CONFIG_KEY,
+    MOTOR_ENGINE_UNION_CONFIG_KEY,
+    NodeManagerConfig,
+)
 from motor.config.port_allocator_config import PortAllocatorConfig
+from motor.config.resolver import ConfigResolver, normalize_keys
 
 logger = get_logger(__name__)
 
@@ -163,159 +180,544 @@ def _allocator(cfg: PortAllocatorConfig) -> tuple[str, int, float, float]:
     )
 
 
+def _conductor_listens_locally(cond_host: str, bind_host: str) -> bool:
+    """True when kv-conductor binds on this machine rather than a remote service."""
+    host = _socket_host(cond_host).strip().lower()
+    if host in {"127.0.0.1", "::1", "localhost", "0.0.0.0", "::"}:
+        return True
+    pod_ip = _socket_host(Env.pod_ip or "").strip().lower()
+    if pod_ip and host == pod_ip:
+        return True
+    local_bind = _socket_host(bind_host or "").strip().lower()
+    if local_bind and local_bind not in {"0.0.0.0", "::"} and host == local_bind:
+        return True
+    return False
+
+
 def _parse_host_port(address: str, default_port: int) -> tuple[str, int]:
     if not address:
         return "", default_port
     host, port_str = split_address(address)
+    host = host or "127.0.0.1"
     if not port_str:
-        return host or "127.0.0.1", default_port
+        return host, default_port
     try:
-        return host or "127.0.0.1", int(port_str)
+        return host, int(port_str)
     except ValueError:
-        return address, default_port
+        return host, default_port
 
 
-def apply_coordinator_ports(config: CoordinatorConfig) -> None:
-    pac = config.port_allocator_config
+def _strip_endpoint_host(endpoint: str) -> str:
+    rest = endpoint.split("://", 1)[-1]
+    return rest.split("/", 1)[0]
+
+
+def _alloc_strategy(pac: PortAllocatorConfig, kind: str) -> str:
+    return kind if pac.enable else "config"
+
+
+def _maybe_strict(pac: PortAllocatorConfig, host: str, port: int, name: str, timeout: float) -> int:
     if not pac.enable:
+        return port
+    return PortAllocator.allocate_strict(host, port, name, timeout=timeout)
+
+
+def _ports_already_planned() -> bool:
+    """True after the single-container pre-start pass wrote the listen ports."""
+    return os.environ.get("MOTOR_PORTS_PLANNED") == "1"
+
+
+def planned_node_manager_ports() -> dict | None:
+    """Absolute ports for this process, when the pre-start planner ran."""
+    path = os.environ.get("MOTOR_PORT_PLAN", "")
+    if not path or not os.path.isfile(path) or Env.index is None or not Env.role:
+        return None
+    with open(path, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    if not isinstance(plan, dict):
+        return None
+    assigned = (plan.get("node_managers") or {}).get(f"{Env.role}:{Env.index}")
+    return assigned if isinstance(assigned, dict) else None
+
+
+def _maybe_auto(
+    pac: PortAllocatorConfig,
+    host: str,
+    port: int,
+    name: str,
+    scan_range: int,
+    timeout: float,
+    skip_ports: set[int] | None = None,
+) -> int:
+    if not pac.enable:
+        return port
+    return PortAllocator.allocate_auto(host, port, name, scan_range=scan_range, timeout=timeout, skip_ports=skip_ports)
+
+
+def _planned_or_auto(
+    pac: PortAllocatorConfig,
+    host: str,
+    port: int,
+    name: str,
+    scan_range: int,
+    timeout: float,
+    skip_ports: set[int] | None = None,
+) -> int:
+    """Keep a port the pre-start planner already chose. Otherwise scan for a free one."""
+    if _ports_already_planned():
+        return _maybe_strict(pac, host, port, name, timeout)
+    return _maybe_auto(pac, host, port, name, scan_range, timeout, skip_ports)
+
+
+def _append_etcd(rows: list[PortRow], etcd) -> None:
+    if not etcd.enable_etcd_persistence:
+        return
+    for host in etcd.etcd_hosts:
+        rows.append(_row("etcd", host, etcd.etcd_port, "remote", "etcd persistence"))
+
+
+_ENGINE_SECTION_BY_ROLE = {
+    "encode": MOTOR_ENGINE_ENCODE_CONFIG_KEY,
+    "prefill": MOTOR_ENGINE_PREFILL_CONFIG_KEY,
+    "decode": MOTOR_ENGINE_DECODE_CONFIG_KEY,
+    "union": MOTOR_ENGINE_UNION_CONFIG_KEY,
+    "both": MOTOR_ENGINE_UNION_CONFIG_KEY,
+}
+
+
+def _pod_role(role) -> str:
+    """Role key used to pick this pod's engine section.
+
+    ``str(PDRole.ROLE_P)`` is ``PDRole.ROLE_P`` on the runtime that printed the
+    2026-09-24 logs, so the enum value is read first.
+    """
+    if role is not None:
+        value = getattr(role, "value", None)
+        if isinstance(value, str) and value:
+            return value.lower()
+        text = str(role)
+        suffix = text.rsplit(".", 1)[-1].lower()
+        aliases = {
+            "role_p": "prefill",
+            "role_d": "decode",
+            "role_e": "encode",
+            "role_u": "union",
+            "both": "union",
+        }
+        return aliases.get(suffix, text.lower())
+    return (Env.role or "").lower()
+
+
+def _role_name(role: str | None) -> str:
+    mapping = {
+        "encode": "Encode",
+        "prefill": "Prefill",
+        "decode": "Decode",
+        "union": "Union",
+        "both": "Union",
+    }
+    return mapping.get((role or "").lower(), "Engine")
+
+
+def _as_port(value) -> int | None:
+    if value in (None, "", False):
+        return None
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 1 <= port <= 65535:
+        return port
+    return None
+
+
+def _load_user_config(path: str | None) -> dict:
+    if not path or not os.path.exists(path):
+        return {}
+    with safe_open(path, "r") as handle:
+        raw = json.load(handle)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _user_config(config) -> dict:
+    """Reuse the dict from_json already parsed. Read the file only if it is absent."""
+    cached = getattr(config, "user_config", None)
+    if isinstance(cached, dict):
+        return cached
+    return _load_user_config(getattr(config, "config_path", None))
+
+
+def _kv_transfer_listen_ports(engine_cfg: dict) -> list[tuple[int, str]]:
+    kv = engine_cfg.get("kv_transfer_config")
+    if not isinstance(kv, dict) or not kv:
+        return []
+    ports: list[tuple[int, str]] = []
+    extra = kv.get("kv_connector_extra_config")
+    extra = extra if isinstance(extra, dict) else {}
+    if is_multi_connector(kv):
+        try:
+            children = multi_connector_children(kv)
+        except ValueError:
+            return ports
+        for child in children:
+            connector_type = classify_connector(child)
+            if connector_type == ConnectorType.TRANSPORT:
+                kv_port = _as_port(child.get("kv_port"))
+                if kv_port:
+                    ports.append((kv_port, "KV transfer"))
+            elif connector_type == ConnectorType.STORE and child.get("kv_connector") != "UCMConnector":
+                lookup = child.get("lookup_rpc_port")
+                store_extra = child.get("kv_connector_extra_config")
+                if lookup is None and isinstance(store_extra, dict):
+                    lookup = store_extra.get("lookup_rpc_port")
+                lookup_port = _as_port(lookup)
+                if lookup_port:
+                    ports.append((lookup_port, "KV lookup RPC"))
+        return ports
+    kv_port = _as_port(kv.get("kv_port"))
+    if kv_port:
+        ports.append((kv_port, "KV transfer"))
+    lookup_port = _as_port(extra.get("lookup_rpc_port"))
+    if lookup_port:
+        ports.append((lookup_port, "KV lookup RPC"))
+    return ports
+
+
+def _append_pd_engine_ports(
+    rows: list[PortRow],
+    config: NodeManagerConfig,
+    host: str,
+    seen: set[tuple[int, str]],
+) -> None:
+    role = _pod_role(config.basic_config.role) or (Env.role or "").lower()
+    component = _role_name(role)
+    section_key = _ENGINE_SECTION_BY_ROLE.get(role)
+    raw = _user_config(config)
+    section = raw.get(section_key) if section_key else None
+    if not isinstance(section, dict):
         return
 
+    def _emit(port, purpose: str) -> None:
+        parsed = _as_port(port)
+        if parsed is None or (parsed, purpose) in seen:
+            return
+        seen.add((parsed, purpose))
+        rows.append(_row(component, host, parsed, "config", purpose))
+
+    resolver = ConfigResolver(section)
+    _emit(resolver.get_parallel_config().get("dp_rpc_port"), "DP RPC")
+    engine_cfg = normalize_keys(section.get("engine_config") or {})
+    if isinstance(engine_cfg, dict):
+        for port, purpose in _kv_transfer_listen_ports(engine_cfg):
+            _emit(port, purpose)
+        _emit(engine_cfg.get("master_port") or engine_cfg.get("master-port"), "PCP master")
+        _emit(
+            engine_cfg.get("disaggregation_bootstrap_port") or engine_cfg.get("disaggregation-bootstrap-port"),
+            "PD bootstrap",
+        )
+        ml_extra = engine_cfg.get("model_loader_extra_config")
+        if isinstance(ml_extra, str):
+            try:
+                ml_extra = json.loads(ml_extra)
+            except json.JSONDecodeError:
+                ml_extra = None
+        if isinstance(ml_extra, dict):
+            _emit(ml_extra.get("listen_port") or ml_extra.get("LISTEN_PORT"), "D2D listen")
+
+
+def apply_coordinator_ports(config: CoordinatorConfig, *, allocate_conductor_callback: bool = True) -> None:
+    pac = config.port_allocator_config
     host, scan_range, probe_timeout, remote_timeout = _allocator(pac)
     rows: list[PortRow] = []
     api = config.api_config
+    kind = _alloc_strategy(pac, "strict")
 
-    api.coordinator_api_infer_port = PortAllocator.allocate_strict(
+    api.coordinator_api_infer_port = _maybe_strict(
+        pac,
         host,
         api.coordinator_api_infer_port,
         "coordinator_api_infer_port",
-        timeout=probe_timeout,
+        probe_timeout,
     )
-    rows.append(_row("Coordinator", host, api.coordinator_api_infer_port, "strict", "infer API (external)"))
+    rows.append(_row("Coordinator", host, api.coordinator_api_infer_port, kind, "infer API (external)"))
 
-    api.coordinator_api_mgmt_port = PortAllocator.allocate_auto(
+    kind_auto = _alloc_strategy(pac, "strict" if _ports_already_planned() else "auto")
+    # The pre-start planner already moved these if they clashed. A second auto
+    # pass would make Coordinator listen somewhere Controller did not record.
+    api.coordinator_api_mgmt_port = _planned_or_auto(
+        pac,
         host,
         api.coordinator_api_mgmt_port,
         "coordinator_api_mgmt_port",
-        scan_range=scan_range,
-        timeout=probe_timeout,
+        scan_range,
+        probe_timeout,
     )
-    rows.append(_row("Coordinator", host, api.coordinator_api_mgmt_port, "auto", "mgmt API"))
+    rows.append(_row("Coordinator", host, api.coordinator_api_mgmt_port, kind_auto, "mgmt API"))
 
-    api.coordinator_obs_port = PortAllocator.allocate_auto(
+    api.coordinator_obs_port = _planned_or_auto(
+        pac,
         host,
         api.coordinator_obs_port,
         "coordinator_obs_port",
-        scan_range=scan_range,
-        timeout=probe_timeout,
+        scan_range,
+        probe_timeout,
     )
-    rows.append(_row("Coordinator", host, api.coordinator_obs_port, "auto", "observability API"))
+    rows.append(_row("Coordinator", host, api.coordinator_obs_port, kind_auto, "observability API"))
+
+    iwc = config.inference_workers_config
+    if iwc.worker_metaserver_base_port > 0:
+        base_port = iwc.worker_metaserver_base_port
+        for idx in range(iwc.num_workers):
+            rows.append(_row("Coordinator", host, base_port + idx, "config", f"worker metaserver #{idx}"))
 
     kv_cfg = config.scheduler_config.kv_conductor_config
     if kv_cfg.conductor_service:
         cond_host, cond_port = _parse_host_port(kv_cfg.conductor_service, kv_cfg.http_server_port)
-        if cond_host:
-            reachable = PortAllocator.check_remote_reachable(cond_host, cond_port, timeout=remote_timeout)
+        local_conductor = cond_host and _conductor_listens_locally(cond_host, host)
+        if local_conductor:
+            # The listen port is shared with the conductor process. Shifting it here
+            # would make Coordinator call a port the process never binds.
+            already_up = False
+            if pac.enable:
+                already_up = PortAllocator.check_remote_reachable(cond_host, cond_port, timeout=remote_timeout)
+                if not already_up:
+                    probe_host = host if cond_host in {"0.0.0.0", "::"} else cond_host
+                    kv_cfg.http_server_port = _maybe_strict(
+                        pac,
+                        probe_host,
+                        cond_port,
+                        "kv_conductor_http_port",
+                        probe_timeout,
+                    )
+                    cond_port = kv_cfg.http_server_port
             rows.append(
                 _row(
                     "Conductor",
                     cond_host,
                     cond_port,
-                    "remote",
-                    f"KV pool conductor (reachable={reachable})",
+                    "strict" if pac.enable and not already_up else "config",
+                    "KV conductor HTTP" + (" (listening)" if already_up else ""),
                 )
             )
+        else:
+            if cond_host:
+                reachable = True
+                if pac.enable:
+                    reachable = PortAllocator.check_remote_reachable(cond_host, cond_port, timeout=remote_timeout)
+                rows.append(
+                    _row(
+                        "Conductor",
+                        cond_host,
+                        cond_port,
+                        "remote",
+                        f"KV pool conductor (reachable={reachable})",
+                    )
+                )
+                if not reachable:
+                    logger.warning(
+                        "[Port] Mooncake Conductor %s not reachable at startup",
+                        format_address(cond_host, cond_port),
+                    )
+
+        if not local_conductor and allocate_conductor_callback:
+            kv_cfg.http_server_port = _planned_or_auto(
+                pac,
+                host,
+                kv_cfg.http_server_port,
+                "http_server_port",
+                scan_range,
+                probe_timeout,
+            )
+            rows.append(_row("Coordinator", host, kv_cfg.http_server_port, kind_auto, "Conductor callback HTTP"))
+
+    render = config.render_config
+    if render.enable:
+        render_host = render.endpoint.host or "127.0.0.1"
+        render_port = render.endpoint.port
+        if _conductor_listens_locally(render_host, host):
+            # Same rule as the conductor HTTP port: this process binds it, so do not
+            # move it when the first probe finds it free.
+            already_up = False
+            if pac.enable:
+                already_up = PortAllocator.check_remote_reachable(render_host, render_port, timeout=remote_timeout)
+                if not already_up:
+                    probe_host = host if render_host in {"0.0.0.0", "::"} else render_host
+                    render.endpoint.port = _maybe_strict(
+                        pac,
+                        probe_host,
+                        render_port,
+                        "render_endpoint_port",
+                        probe_timeout,
+                    )
+                    render_port = render.endpoint.port
+            rows.append(
+                _row(
+                    "Render",
+                    render_host,
+                    render_port,
+                    "strict" if pac.enable and not already_up else "config",
+                    "vLLM Render" + (" (listening)" if already_up else ""),
+                )
+            )
+        else:
+            reachable = True
+            if pac.enable:
+                reachable = PortAllocator.check_remote_reachable(render_host, render_port, timeout=remote_timeout)
+            rows.append(_row("Render", render_host, render_port, "remote", f"vLLM Render (reachable={reachable})"))
             if not reachable:
                 logger.warning(
-                    "[Port] Mooncake Conductor %s not reachable at startup",
-                    format_address(cond_host, cond_port),
+                    "[Port] Render %s not reachable at startup",
+                    format_address(render_host, render_port),
                 )
 
-        kv_cfg.http_server_port = PortAllocator.allocate_auto(
-            host,
-            kv_cfg.http_server_port,
-            "http_server_port",
-            scan_range=scan_range,
-            timeout=probe_timeout,
-        )
-        rows.append(_row("Coordinator", host, kv_cfg.http_server_port, "auto", "Conductor callback HTTP"))
+    pmc = config.prometheus_metrics_config
+    if pmc.enable_kv_store_metrics:
+        metrics_port = pmc.kv_store_metrics_port
+        if not metrics_port:
+            metrics_port = 50088 if (pmc.kv_store_backend or "").lower() == "mooncake" else 50090
+        metrics_host = pmc.kv_store_service or "remote"
+        endpoint = pmc.kv_store_metrics_endpoint
+        if endpoint:
+            parsed_host, parsed_port = _parse_host_port(_strip_endpoint_host(endpoint), metrics_port)
+            if parsed_host:
+                metrics_host = parsed_host
+            if parsed_port:
+                metrics_port = parsed_port
+        rows.append(_row("KVMetrics", metrics_host, metrics_port, "remote", "KV store Prometheus scrape"))
 
+    _append_etcd(rows, config.etcd_config)
     PortAllocator.print_matrix(rows)
 
 
 def apply_controller_ports(config: ControllerConfig) -> None:
     pac = config.port_allocator_config
-    if not pac.enable:
-        return
-
     host, scan_range, probe_timeout, _ = _allocator(pac)
     rows: list[PortRow] = []
     api = config.api_config
 
-    api.controller_api_port = PortAllocator.allocate_strict(
+    api.controller_api_port = _maybe_strict(
+        pac,
         host,
         api.controller_api_port,
         "controller_api_port",
-        timeout=probe_timeout,
+        probe_timeout,
     )
-    rows.append(_row("Controller", host, api.controller_api_port, "strict", "mgmt API (external)"))
+    rows.append(
+        _row("Controller", host, api.controller_api_port, _alloc_strategy(pac, "strict"), "mgmt API (external)")
+    )
 
-    api.observability_api_port = PortAllocator.allocate_auto(
+    api.observability_api_port = _planned_or_auto(
+        pac,
         host,
         api.observability_api_port,
         "observability_api_port",
-        scan_range=scan_range,
-        timeout=probe_timeout,
+        scan_range,
+        probe_timeout,
     )
-    rows.append(_row("Controller", host, api.observability_api_port, "auto", "observability API"))
+    obs_kind = _alloc_strategy(pac, "strict" if _ports_already_planned() else "auto")
+    rows.append(_row("Controller", host, api.observability_api_port, obs_kind, "observability API"))
 
+    _append_etcd(rows, config.etcd_config)
     PortAllocator.print_matrix(rows)
 
 
 def apply_node_manager_ports(config: NodeManagerConfig) -> None:
     pac = config.port_allocator_config
-    if not pac.enable:
-        return
-
     host, scan_range, probe_timeout, _ = _allocator(pac)
     rows: list[PortRow] = []
     api = config.api_config
     ep = config.endpoint_config
+    kind_auto = _alloc_strategy(pac, "auto")
+    role = _pod_role(config.basic_config.role) or (Env.role or "").lower()
+    engine = _role_name(role)
+    seen: set[tuple[int, str]] = set()
 
     reserved = {api.node_manager_port} | {int(p) for p in ep.service_ports}
     sc = config.single_container_config
     if sc.single_container_flag:
-        reserved |= {p for p in (sc.kv_port, sc.lookup_rpc_port, sc.dp_rpc_port) if p}
+        reserved |= {p for p in (sc.kv_port, sc.dp_rpc_port) if p}
+        raw = _user_config(config)
+        kv_cfg = raw.get("kv_conductor_config")
+        if isinstance(kv_cfg, dict):
+            conductor_port = _as_port(kv_cfg.get("http_server_port"))
+            if conductor_port:
+                reserved.add(conductor_port)
+        from motor.config.config_utils import resolve_render_enabled
+
+        if resolve_render_enabled(raw):
+            coordinator_cfg = raw.get("motor_coordinator_config")
+            render_cfg = coordinator_cfg.get("render_config") if isinstance(coordinator_cfg, dict) else None
+            endpoint = render_cfg.get("endpoint") if isinstance(render_cfg, dict) else None
+            render_port = _as_port(endpoint.get("port")) if isinstance(endpoint, dict) else None
+            reserved.add(render_port or 8100)
     allocated: set[int] = set()
+    planned: dict = {}
+    if _ports_already_planned():
+        planned = planned_node_manager_ports() or {}
+    planned_services = [int(port) for port in planned.get("service_ports") or []]
 
-    def _auto(pref: int, name: str) -> int:
-        p = PortAllocator.allocate_auto(
-            host, pref, name, scan_range=scan_range, timeout=probe_timeout, skip_ports=(reserved - {pref}) | allocated
-        )
-        allocated.add(p)
-        return p
+    def _assign(pref: int, name: str, planned_port: int | None = None) -> tuple[int, str]:
+        if planned_port is not None:
+            chosen = _maybe_strict(pac, host, int(planned_port), name, probe_timeout)
+            strategy = _alloc_strategy(pac, "strict")
+        else:
+            chosen = _maybe_auto(
+                pac,
+                host,
+                pref,
+                name,
+                scan_range,
+                probe_timeout,
+                skip_ports=(reserved - {pref}) | allocated,
+            )
+            strategy = kind_auto
+        allocated.add(chosen)
+        return chosen, strategy
 
-    api.node_manager_port = _auto(api.node_manager_port, "node_manager_port")
-    rows.append(_row("NodeManager", host, api.node_manager_port, "auto", "NM API"))
+    def _emit(component: str, port: int, strategy: str, purpose: str) -> None:
+        parsed = _as_port(port)
+        if parsed is None or (parsed, purpose) in seen:
+            return
+        seen.add((parsed, purpose))
+        rows.append(_row(component, host, parsed, strategy, purpose))
 
-    new_service_ports: list[str] = []
-    for idx, svc_pref in enumerate(ep.service_ports):
-        svc_port = _auto(int(svc_pref), f"service_ports[{idx}]")
-        new_service_ports.append(str(svc_port))
-        rows.append(_row("NativeEngine", host, svc_port, "auto", f"DP{idx} business"))
+    api.node_manager_port, nm_strategy = _assign(
+        api.node_manager_port,
+        "node_manager_port",
+        planned.get("node_manager_port"),
+    )
+    _emit("NodeManager", api.node_manager_port, nm_strategy, "NM API")
 
-    ep.service_ports = new_service_ports
+    if ep.service_ports:
+        new_service_ports: list[str] = []
+        for idx, svc_pref in enumerate(ep.service_ports):
+            planned_service = planned_services[idx] if idx < len(planned_services) else None
+            svc_port, svc_strategy = _assign(int(svc_pref), f"service_ports[{idx}]", planned_service)
+            new_service_ports.append(str(svc_port))
+            _emit(engine, svc_port, svc_strategy, f"DP{idx} business")
+        ep.service_ports = new_service_ports
+    else:
+        _emit(engine, ep.base_port, "config", "business base")
+
+    if ep.bootstrap_port:
+        _emit(engine, ep.bootstrap_port, "config", "PD bootstrap")
 
     if sc.single_container_flag:
         if sc.kv_port is not None:
-            sc.kv_port = _auto(sc.kv_port, "kv_port")
-            rows.append(_row("NativeEngine", host, sc.kv_port, "auto", "KV transfer"))
-        if sc.lookup_rpc_port is not None:
-            sc.lookup_rpc_port = _auto(sc.lookup_rpc_port, "lookup_rpc_port")
-            rows.append(_row("NativeEngine", host, sc.lookup_rpc_port, "auto", "KV lookup RPC"))
+            sc.kv_port, kv_strategy = _assign(sc.kv_port, "kv_port", planned.get("kv_port"))
+            _emit(engine, sc.kv_port, kv_strategy, "KV transfer")
         if sc.dp_rpc_port is not None:
-            sc.dp_rpc_port = _auto(sc.dp_rpc_port, "dp_rpc_port")
-            rows.append(_row("NativeEngine", host, sc.dp_rpc_port, "auto", "DP RPC"))
+            sc.dp_rpc_port, rpc_strategy = _assign(sc.dp_rpc_port, "dp_rpc_port", planned.get("dp_rpc_port"))
+            _emit(engine, sc.dp_rpc_port, rpc_strategy, "DP RPC")
 
+    kcfg = config.kv_cache_store_config
+    if kcfg.enable:
+        _emit("KVStore", kcfg.port, "config", "KV MetaService RPC")
+        if kcfg.store_http_port > 0:
+            _emit("KVStore", kcfg.store_http_port, "config", "Mooncake store HTTP")
+
+    if not sc.single_container_flag:
+        _append_pd_engine_ports(rows, config, host, seen)
     PortAllocator.print_matrix(rows)
 
 

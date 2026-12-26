@@ -10,6 +10,7 @@
 
 import os
 import sys
+import threading
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -20,17 +21,27 @@ os.environ["ROLE"] = "both"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from motor.node_manager.core.register_manager import RegisterManager
+from motor.node_manager.api_client import controller_api_client
 from motor.node_manager.api_client.controller_api_client import ControllerApiClient
 from motor.config.node_manager import NodeManagerConfig
 from motor.common.resources.http_msg_spec import StartCmdMsg, RegisterMsg, ReregisterMsg
 from motor.common.resources.endpoint import Endpoint
-from motor.common.resources.instance import ParallelConfig, PDRole
+from motor.common.resources.instance import FtCapabilitySnapshot, ParallelConfig, PDRole
 
 from tests.node_manager.conftest import apply_node_manager_test_config, create_config_mock
 
 
+def snapshot_metadata_loader(values):
+    def load(_path, field):
+        if field not in values:
+            raise ValueError("missing snapshot metadata field")
+        return values[field]
+
+    return load
+
+
 @pytest.fixture(name="register_manager")
-def _register_manager_fixture(config_data):
+def _register_manager_fixture(config_data, request):
     """Create RegisterManager instance with mocked config"""
     with (
         patch("motor.config.node_manager.safe_open") as mock_safe_open,
@@ -49,6 +60,7 @@ def _register_manager_fixture(config_data):
         config = NodeManagerConfig()
         apply_node_manager_test_config(config, config_data)
 
+        config.fault_tolerance_config.enable_kv_migration = getattr(request, "param", False)
         manager = RegisterManager(config)
         # __init__ starts a register thread; prevent background _register during tests.
         manager._register_thread = MagicMock()
@@ -132,8 +144,10 @@ class TestRegisterManager:
         # If it returns True, that's acceptable behavior for this implementation
         assert result in [True, False]  # Allow either result
 
-    def test_gen_register_msg_success(self, register_manager):
+    @pytest.mark.parametrize("register_manager", [False, True], indirect=True)
+    def test_gen_register_msg_success(self, register_manager, monkeypatch):
         """Test _gen_register_msg with valid config"""
+        monkeypatch.setenv("POD_UID", "active-pod")
         register_manager._config.basic_config.job_name = "test_job"
         register_manager._config.basic_config.model_name = "test_model"
         register_manager._config.basic_config.role = PDRole.ROLE_U
@@ -145,6 +159,10 @@ class TestRegisterManager:
         register_manager._config.basic_config.enable_multi_endpoints = True
 
         msg = register_manager._gen_register_msg()
+        if register_manager._config.fault_tolerance_config.enable_kv_migration:
+            assert msg.model_dump()["pod_uid"] == "active-pod"
+        else:
+            assert "pod_uid" not in msg.model_dump()
         # The method may return None if configuration is incomplete
         if msg is not None:
             assert isinstance(msg, RegisterMsg)
@@ -156,6 +174,31 @@ class TestRegisterManager:
         else:
             # If None is returned, that's acceptable for this implementation
             pass
+
+    def test_registration_messages_include_ft_capability(self, register_manager, sample_endpoints):
+        capability = FtCapabilitySnapshot(
+            enabled=True,
+            scale_down_supported=True,
+            external_lb=True,
+        )
+        register_manager._config.basic_config.job_name = "test_job"
+        register_manager._config.basic_config.model_name = "test_model"
+        register_manager._config.basic_config.role = PDRole.ROLE_U
+        register_manager._config.basic_config.ft_capability = capability
+        register_manager._config.api_config.pod_ip = "192.168.1.100"
+        register_manager._config.endpoint_config.service_ports = ["8080"]
+        register_manager._config.api_config.node_manager_port = 8080
+        register_manager._config.basic_config.parallel_config = ParallelConfig()
+
+        register_msg = register_manager._gen_register_msg()
+        assert register_msg is not None
+        assert register_msg.ft_capability == capability
+
+        register_manager.endpoints = sample_endpoints
+        register_manager.instance_id = 1
+        reregister_msg = register_manager._gen_reregister_msg()
+        assert reregister_msg is not None
+        assert reregister_msg.ft_capability == capability
 
     def test_gen_register_msg_includes_is_snapshot_master(self, register_manager):
         """Test _gen_register_msg propagates is_snapshot_master as is_master."""
@@ -377,7 +420,14 @@ class TestRegisterManager:
     @patch("motor.node_manager.core.register_manager.RegisterManager.post_register_msg")
     def test_register_retry_mechanism(self, mock_post_register, mock_sleep, _mock_wait_api_ready, register_manager):
         """Test registration retry mechanism: unbounded retries with backoff."""
-        mock_sleep.return_value = None
+        caller = threading.current_thread()
+        recorded = []
+
+        def record(seconds):
+            if threading.current_thread() is caller:
+                recorded.append(seconds)
+
+        mock_sleep.side_effect = record
 
         # Fail 6 attempts, then succeed — the loop must not exit early
         mock_post_register.side_effect = [False] * 6 + [True]
@@ -387,9 +437,9 @@ class TestRegisterManager:
 
         # Retried until the first success
         assert mock_post_register.call_count == 7
-        # Backoff doubles from 2s up to the 32s cap
-        intervals = [call.args[0] for call in mock_sleep.call_args_list]
-        assert intervals == [2, 4, 8, 16, 32, 32]
+        # Backoff doubles from 2s up to the 32s cap. Patching this module's
+        # time.sleep replaces the shared time.sleep, so other threads are ignored.
+        assert recorded == [2, 4, 8, 16, 32, 32]
 
     @patch("motor.node_manager.core.register_manager.wait_until_api_ready", return_value=True)
     @patch("motor.node_manager.core.register_manager.RegisterManager.post_register_msg")
@@ -547,6 +597,117 @@ class TestSnapshotSupport:
             ControllerApiClient.controller_config.api_config.controller_api_dns == "controller.new-ns.svc.cluster.local"
         )
 
+    @pytest.mark.parametrize(
+        "controller_ip,expected_controller_ip",
+        [("192.168.1.2", "192.168.1.2"), ("[2001:db8::2]", "2001:db8::2")],
+    )
+    @patch("motor.node_manager.core.register_manager.get_pod_ip", return_value="10.1.2.3")
+    @patch("motor.node_manager.core.register_manager.load_snapshot_metadata")
+    @patch("motor.node_manager.core.register_manager.os.path.exists", return_value=True)
+    def test_register_prepare_after_restore_refreshes_controller_ip_and_connection(
+        self,
+        _mock_exists,
+        mock_load,
+        _mock_get_pod_ip,
+        register_manager,
+        controller_ip,
+        expected_controller_ip,
+    ):
+        register_manager._config.snapshot_config.enable_snapshot = True
+        register_manager._config.snapshot_config.snapshot_metadata_path = "/snapshot/snapshot_metadata.json"
+
+        mock_controller_config = MagicMock()
+        mock_controller_config.api_config.controller_api_dns = "192.168.1.1"
+        mock_load.side_effect = snapshot_metadata_loader(
+            {
+                "job_name": "restored-job",
+                "controller_ip": controller_ip,
+            }
+        )
+        stale_client = MagicMock()
+
+        with (
+            patch.object(ControllerApiClient, "controller_config", mock_controller_config),
+            patch.object(controller_api_client, "_HEARTBEAT_CLIENT", stale_client),
+        ):
+            register_manager.register_prepare_after_restore()
+
+            assert controller_api_client._HEARTBEAT_CLIENT is None
+
+        stale_client.close.assert_called_once_with()
+        assert mock_controller_config.api_config.controller_api_dns == expected_controller_ip
+
+    @pytest.mark.parametrize("controller_ip", ["", "invalid-address"])
+    @patch("motor.node_manager.core.register_manager.load_snapshot_metadata")
+    @patch("motor.node_manager.core.register_manager.os.path.exists", return_value=True)
+    def test_register_prepare_after_restore_rejects_invalid_controller_ip(
+        self, _mock_exists, mock_load, register_manager, controller_ip
+    ):
+        register_manager._config.snapshot_config.enable_snapshot = True
+        register_manager._config.snapshot_config.snapshot_metadata_path = "/snapshot/snapshot_metadata.json"
+
+        mock_controller_config = MagicMock()
+        mock_controller_config.api_config.controller_api_dns = "192.168.1.1"
+        mock_load.side_effect = snapshot_metadata_loader(
+            {
+                "job_name": "restored-job",
+                "controller_ip": controller_ip,
+            }
+        )
+
+        with (
+            patch.object(ControllerApiClient, "controller_config", mock_controller_config),
+            pytest.raises(ValueError, match="must be a valid IPv4 or IPv6 address"),
+        ):
+            register_manager.register_prepare_after_restore()
+
+    @patch("motor.node_manager.core.register_manager.load_snapshot_metadata")
+    @patch("motor.node_manager.core.register_manager.os.path.exists", return_value=True)
+    def test_register_prepare_after_restore_requires_controller_ip_for_ip_communication(
+        self, _mock_exists, mock_load, register_manager
+    ):
+        register_manager._config.snapshot_config.enable_snapshot = True
+        register_manager._config.snapshot_config.snapshot_metadata_path = "/snapshot/snapshot_metadata.json"
+
+        mock_controller_config = MagicMock()
+        mock_controller_config.api_config.controller_api_dns = "192.168.1.1"
+        mock_load.side_effect = snapshot_metadata_loader({"job_name": "restored-job"})
+
+        with (
+            patch.object(ControllerApiClient, "controller_config", mock_controller_config),
+            pytest.raises(ValueError),
+        ):
+            register_manager.register_prepare_after_restore()
+
+    @patch.object(ControllerApiClient, "reset_heartbeat_client")
+    def test_register_prepare_after_restore_skipped_when_snapshot_disabled(self, mock_reset, register_manager):
+        register_manager._config.snapshot_config.enable_snapshot = False
+
+        register_manager.register_prepare_after_restore()
+
+        mock_reset.assert_not_called()
+
+    def test_static_restore_keeps_configured_peers_and_refreshes_local_identity(self, register_manager, tmp_path):
+        register_manager._config.snapshot_config.enable_snapshot = True
+        metadata_path = tmp_path / "snapshot_metadata.json"
+        metadata_path.write_text('{"job_name": "restored-job"}', encoding="utf-8")
+        # Use owned metadata instead of making the default ConfigMap path appear to exist.
+        register_manager._config.snapshot_config.snapshot_metadata_path = str(metadata_path)
+        with (
+            patch.object(ControllerApiClient, "uses_probe_discovery", return_value=True),
+            patch.object(ControllerApiClient, "controller_config", None),
+            patch.object(ControllerApiClient, "reset_heartbeat_client") as reset,
+            patch("motor.node_manager.core.register_manager.get_pod_ip", return_value="192.0.2.22"),
+            patch(
+                "motor.node_manager.core.register_manager.load_snapshot_metadata", return_value="restored-job"
+            ) as load,
+        ):
+            register_manager.register_prepare_after_restore()
+        assert register_manager._config.basic_config.job_name == "restored-job"
+        assert register_manager._config.api_config.pod_ip == "192.0.2.22"
+        load.assert_called_once_with(str(metadata_path), "job_name")
+        reset.assert_called_once_with()
+
     @patch("motor.node_manager.core.register_manager.update_snapshot_metadata")
     @patch("motor.node_manager.core.register_manager.load_snapshot_metadata")
     def test_engine_resume_prepare_updates_missing_fields(
@@ -626,3 +787,80 @@ class TestEngineRelaunchParams:
         assert params["master_dp_ip"] == "192.168.1.100"
         assert params["role"] == "both"
         assert [ep.id for ep in params["endpoints"]] == [0, 1]
+
+
+def _prepare_physical_device_config(register_manager, device_num: int = 4) -> None:
+    register_manager._config.basic_config.job_name = "a5-decode"
+    register_manager._config.basic_config.model_name = "test_model"
+    register_manager._config.basic_config.role = PDRole.ROLE_U
+    register_manager._config.basic_config.device_num = device_num
+    register_manager._config.api_config.pod_ip = "192.168.1.100"
+    register_manager._config.endpoint_config.service_ports = ["8080", "8082"]
+    register_manager._config.api_config.node_manager_port = 8080
+    register_manager._config.basic_config.parallel_config = ParallelConfig(tp_size=2, pp_size=1)
+    register_manager._config.single_container_config.single_container_flag = False
+
+
+def test_registration_reports_launch_device_ids(register_manager):
+    from motor.node_manager.core.services.native_engine.ascend_device_ids import calc_endpoint_visible_device_ids
+
+    _prepare_physical_device_config(register_manager)
+    with patch("motor.node_manager.core.register_manager.list_pod_device_ids", return_value=["4", "5", "6", "7"]):
+        msg = register_manager._gen_register_msg()
+    assert msg.physical_device_ids == ["4", "5", "6", "7"]
+    for dp_rank in range(2):
+        launch_ids = calc_endpoint_visible_device_ids(
+            dp_rank,
+            4,
+            2,
+            pod_physical_ids=msg.physical_device_ids,
+            single_container_flag=False,
+            device_offset=0,
+        )
+        assert launch_ids.split(",") == msg.physical_device_ids[dp_rank * 2 : dp_rank * 2 + 2]
+
+
+@pytest.mark.parametrize("device_ids", [["4", "5"], ["4", "5", "6", "6"], ["4", "5", "6", "x"]])
+def test_registration_omits_invalid_physical_ids(register_manager, device_ids):
+    _prepare_physical_device_config(register_manager)
+    with patch("motor.node_manager.core.register_manager.list_pod_device_ids", return_value=device_ids):
+        msg = register_manager._gen_register_msg()
+
+    assert msg is not None
+    assert msg.physical_device_ids == []
+
+
+def test_registration_single_container_reports_offset_device_ids(register_manager):
+    _prepare_physical_device_config(register_manager)
+    register_manager._config.single_container_config.single_container_flag = True
+    register_manager._config.single_container_config.device_offset = 8
+    with patch("motor.node_manager.core.register_manager.list_pod_device_ids") as mock_pod_ids:
+        msg = register_manager._gen_register_msg()
+
+    assert msg.physical_device_ids == ["8", "9", "10", "11"]
+    mock_pod_ids.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mounted", "explicit", "single_container", "offset", "device_num", "expected"),
+    [
+        ("2,3,4,5,6,7", "", False, None, 4, ["2", "3", "4", "5"]),
+        ("2,4,6,7", "", True, None, 2, ["2", "4"]),
+        ("2,4,6,7", "", True, 2, 2, ["6", "7"]),
+        ("2,4,6,7", "7,6,4,2", False, None, 4, ["6", "7", "2", "4"]),
+        ("2,4,6,7", "", True, 3, 2, []),
+    ],
+)
+def test_registration_a5_docker_reports_role_physical_ids(
+    register_manager, monkeypatch, mounted, explicit, single_container, offset, device_num, expected
+):
+    _prepare_physical_device_config(register_manager, device_num=device_num)
+    single = register_manager._config.single_container_config
+    single.single_container_flag = single_container
+    single.device_offset = offset
+    monkeypatch.setenv("MOTOR_A5_DOCKER_PHYSICAL_IDS", mounted)
+    monkeypatch.setenv("MOTOR_START_DEVICES", explicit)
+
+    msg = register_manager._gen_register_msg()
+
+    assert msg.physical_device_ids == expected

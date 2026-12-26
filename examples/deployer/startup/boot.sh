@@ -12,6 +12,12 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/common.sh"
 
+# Docker snapshots the final argv and environment. Other launchers run the same argv directly.
+motor_launch=()
+if [ -n "${MOTOR_DOCKER_MANAGER:-}" ]; then
+    motor_launch=(python3 "$MOTOR_DOCKER_MANAGER" _launch "${ROLE//_/-}")
+fi
+
 case "$ROLE" in
     "SINGLE_CONTAINER")
         source "$SCRIPT_DIR/all_combine_in_single_container.sh"
@@ -25,8 +31,17 @@ case "$ROLE" in
     "coordinator")
         source "$SCRIPT_DIR/coordinator.sh"
         ;;
+    "coordinator_controller")
+        source "$SCRIPT_DIR/coordinator_controller.sh"
+        ;;
+    "ccae_reporter")
+        source "$SCRIPT_DIR/ccae_reporter.sh"
+        ;;
     "kv_store")
         source "$SCRIPT_DIR/kv_cache_store.sh"
+        ;;
+    "render")
+        source "$SCRIPT_DIR/render.sh"
         ;;
     "kv_conductor")
         source "$SCRIPT_DIR/kv_conductor.sh"
@@ -36,7 +51,7 @@ case "$ROLE" in
         ;;
     *)
         echo "Error: Unknown ROLE=$ROLE"
-        echo "Valid roles: SINGLE_CONTAINER, encode, prefill, decode, union, controller, coordinator, kv_store, kv_conductor, mf_store"
+        echo "Valid roles: SINGLE_CONTAINER, encode, prefill, decode, union, controller, coordinator, coordinator_controller, ccae_reporter, kv_store, kv_conductor, mf_store, render"
         exit 1
         ;;
 esac

@@ -22,15 +22,28 @@ from lib.generator.infer_service import (
     _find_infer_service_set_doc,
     get_infer_role,
 )
+from lib.generator.engine import apply_engine_node_selector_overrides
 from lib.utils import (
     apply_coordinator_infer_node_port,
     apply_node_selector_override,
     get_coordinator_infer_node_port,
     load_yaml,
+    resolve_model_name,
 )
 
 
 DEPLOYER_ROOT = Path(__file__).resolve().parents[3] / "examples" / "deployer"
+
+
+@pytest.mark.parametrize("name", [None, "", []])
+def test_vllm_model_name_defaults_to_model(name):
+    section = {
+        "engine_type": "vllm",
+        "engine_config": {"model": "/weights/model", "served_model_name": name},
+        "model_config": {"model_name": "legacy"},
+    }
+
+    assert resolve_model_name(section) == "/weights/model"
 
 
 @pytest.mark.parametrize(
@@ -110,6 +123,42 @@ def test_apply_node_selector_override_merges_and_validates():
         apply_node_selector_override({}, {C.PREFILL_NODE_SELECTOR: "label1=value1"}, C.PREFILL_NODE_SELECTOR)
 
 
+def test_apply_node_selector_override_encode_merges_and_validates():
+    """encode_node_selector 应与 prefill_node_selector 行为一致：合并并校验类型。"""
+    pod_spec = {C.NODE_SELECTOR: {C.ACCELERATOR_TYPE: C.ACCELERATOR_TYPE_A3}}
+    apply_node_selector_override(pod_spec, {C.ENCODE_NODE_SELECTOR: {"label1": "value1"}}, C.ENCODE_NODE_SELECTOR)
+
+    assert pod_spec[C.NODE_SELECTOR] == {
+        C.ACCELERATOR_TYPE: C.ACCELERATOR_TYPE_A3,
+        "label1": "value1",
+    }
+
+    with pytest.raises(ValueError, match="encode_node_selector"):
+        apply_node_selector_override({}, {C.ENCODE_NODE_SELECTOR: "label1=value1"}, C.ENCODE_NODE_SELECTOR)
+
+
+def test_apply_node_selector_override_hybrid_merges_and_validates():
+    """hybrid_node_selector 应与 encode/prefill/decode 行为一致：合并并校验类型。"""
+    pod_spec = {C.NODE_SELECTOR: {C.ACCELERATOR_TYPE: C.ACCELERATOR_TYPE_A3}}
+    apply_node_selector_override(pod_spec, {C.HYBRID_NODE_SELECTOR: {"label1": "value1"}}, C.HYBRID_NODE_SELECTOR)
+
+    assert pod_spec[C.NODE_SELECTOR] == {
+        C.ACCELERATOR_TYPE: C.ACCELERATOR_TYPE_A3,
+        "label1": "value1",
+    }
+
+    with pytest.raises(ValueError, match="hybrid_node_selector"):
+        apply_node_selector_override({}, {C.HYBRID_NODE_SELECTOR: "label1=value1"}, C.HYBRID_NODE_SELECTOR)
+
+
+def test_apply_engine_node_selector_overrides_accepts_node_type_and_prefix():
+    """engine 生成传 node_type("u")，infer_service_set/RBG 传 prefix("hybrid")，两者都要命中。"""
+    for key in (C.NODE_TYPE_U, C.HYBRID_ENGINE_PREFIX):
+        pod_spec = {}
+        apply_engine_node_selector_overrides(pod_spec, {C.HYBRID_NODE_SELECTOR: {"label1": "value1"}}, key)
+        assert pod_spec[C.NODE_SELECTOR] == {"label1": "value1"}
+
+
 def test_prune_metadata_annotations_keeps_other_annotations():
     metadata = {C.ANNOTATIONS: {C.SP_BLOCK: "16", C.VOLCANO_QUEUE_ANNOTATION: "queue-a"}}
 
@@ -148,6 +197,7 @@ def test_infer_service_roles_apply_component_selectors_and_node_port(monkeypatch
             C.CONFIG_JOB_ID: "selector-test",
             C.IMAGE_NAME: "mindie:latest",
             C.COORDINATOR_INFER_NODE_PORT: "-",
+            C.WEIGHT_MOUNT_PATH: "/data/weights",
             **selectors,
         },
         C.MOTOR_CONTROLLER_CONFIG: {},
@@ -173,3 +223,38 @@ def test_infer_service_roles_apply_component_selectors_and_node_port(monkeypatch
 
     coordinator = get_infer_role(infer_doc, C.COORDINATOR)
     assert C.NODE_PORT not in coordinator[C.SERVICES][0][C.SPEC][C.PORTS][0]
+    coordinator_pod_spec = coordinator[C.SPEC][C.TEMPLATE][C.SPEC]
+    coordinator_container = coordinator_pod_spec[C.CONTAINERS][0]
+    weight_volume = next(volume for volume in coordinator_pod_spec[C.VOLUMES] if volume[C.NAME] == C.WEIGHT_MOUNT)
+    weight_mount = next(mount for mount in coordinator_container[C.VOLUME_MOUNTS] if mount[C.NAME] == C.WEIGHT_MOUNT)
+    assert weight_volume[C.HOST_PATH][C.PATH] == "/data/weights"
+    assert weight_mount[C.MOUNT_PATH] == "/data/weights"
+    assert weight_mount[C.K8S_READ_ONLY] is True
+
+
+def test_configure_coordinator_role_skips_when_role_missing():
+    user_config = {
+        C.MOTOR_DEPLOY_CONFIG: {
+            C.CONFIG_JOB_ID: "selector-test",
+            C.IMAGE_NAME: "mindie:latest",
+            C.WEIGHT_MOUNT_PATH: "/data/weights",
+        },
+        C.MOTOR_COORDINATOR_CONFIG: {},
+    }
+
+    _configure_coordinator_role({}, user_config)
+
+
+@pytest.mark.parametrize("key", ["served_model_name", "served-model-name"])
+def test_vllm_uses_primary_alias(key):
+    section = {"engine_config": {"model": "/weights/model", key: ["glm", "glm-pro"]}}
+    assert resolve_model_name(section) == "glm"
+
+
+def test_sglang_keeps_legacy_name_without_native_key():
+    section = {
+        "engine_type": "sglang",
+        "engine_config": {"served_model_name": "unused"},
+        "model_config": {"model_name": "legacy"},
+    }
+    assert resolve_model_name(section) == "legacy"

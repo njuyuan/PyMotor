@@ -8,26 +8,32 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-import os
-import json
-import re
 import ipaddress
+import json
+import math
+import os
+import re
 import tempfile
-from pathlib import Path
-from typing import Optional, Any
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
-from dataclasses import dataclass, field, asdict, is_dataclass
+from pathlib import Path
+from types import UnionType
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
+from motor.common.http.key_encryption import set_default_key_encryption_by_name
 from motor.common.logger import get_logger
 from motor.common.utils.env import Env
-from motor.common.http.key_encryption import set_default_key_encryption_by_name
-from motor.config.etcd import EtcdConfig
-from motor.config.log_config import LoggingConfig
-from motor.config.standby import StandbyConfig
-from motor.config.tls_config import TLSConfig
 from motor.config.config_utils import (
-    ConfigKey,
+    ETCD_TLS_CONFIG,
+    INFER_TLS_CONFIG,
+    MGMT_TLS_CONFIG,
     MOTOR_ENGINE_UNION_CONFIG,
+    ConfigKey,
+    _redirect_prefill_kv_event_config,
+    _update_instances_num,
+    _update_prefill_kv_event_config,
+    _update_tls_config,
     apply_config_path_metadata,
     apply_standby_persistence_rule,
     finalize_json_config_load,
@@ -35,17 +41,20 @@ from motor.config.config_utils import (
     log_json_config_load_error,
     reload_dataclass_config_from_json,
     resolve_config_json_path,
+    resolve_engine_model_paths,
+    resolve_render_enabled,
+    resolve_request_model_map,
+    resolve_vllm_model_names,
     save_instance_config_to_json,
-    _update_tls_config,
-    _update_instances_num,
-    _update_prefill_kv_event_config,
-    _redirect_prefill_kv_event_config,
-    MGMT_TLS_CONFIG,
-    INFER_TLS_CONFIG,
-    ETCD_TLS_CONFIG,
+    serving_model_roles,
 )
-from motor.config.resolver import ConfigResolver, normalize_keys
+from motor.config.etcd import EtcdConfig
+from motor.config.log_config import LoggingConfig
 from motor.config.port_allocator_config import PortAllocatorConfig
+from motor.config.resolver import ConfigResolver, normalize_keys
+from motor.config.standby import StandbyConfig
+from motor.config.tls_config import TLSConfig
+from motor.config.validators import validate_log_level, validate_port, validate_positive
 
 FILE_ENCODING = "utf-8"
 
@@ -67,12 +76,42 @@ logger = get_logger(__name__)
 MGMT_API_KEY_HEADER = "X-Motor-Management-Key"
 
 
+def merge_identity_config(coordinator: dict[str, Any], user_config: dict[str, Any]) -> None:
+    """Merge the identity mode and reject conflicting top-level/nested values."""
+    top_level = user_config.get("kv_conductor_config", {})
+    if not isinstance(top_level, dict) or "identity_mode" not in top_level:
+        return
+    nested = coordinator.setdefault("scheduler_config", {}).setdefault("kv_conductor_config", {})
+    if "identity_mode" in nested and nested["identity_mode"] != top_level["identity_mode"]:
+        raise ValueError("Conflicting kv_conductor_config.identity_mode values")
+    nested["identity_mode"] = top_level["identity_mode"]
+
+
 def _require_engine_config(engine_section: dict[str, Any], *, source: str) -> dict[str, Any]:
     if ENGINE_CONFIG not in engine_section:
         raise KeyError(
             f"'{ENGINE_CONFIG}' not found in {source} config. Available keys: {sorted(engine_section.keys())}"
         )
     return normalize_keys(engine_section[ENGINE_CONFIG])
+
+
+def _decode_runtime_guard_enabled(raw: dict[str, Any]) -> bool:
+    """Derive the observer switch from Decode's configured detectors."""
+    decode = raw.get(ConfigKey.MOTOR_ENGINE_DECODE.value, {})
+    engine = decode.get(ENGINE_CONFIG, {}) if isinstance(decode, dict) else {}
+    if not isinstance(engine, dict):
+        return False
+    additional = engine.get("additional_config", engine.get("additional-config", {}))
+    if isinstance(additional, str):
+        try:
+            additional = json.loads(additional)
+        except (ValueError, TypeError):
+            return False
+    runtime = additional.get("runtime_config", {}) if isinstance(additional, dict) else {}
+    detectors = runtime.get("detector", {}) if isinstance(runtime, dict) else {}
+    return isinstance(detectors, dict) and any(
+        isinstance(detector, dict) and detector.get("enabled") is True for detector in detectors.values()
+    )
 
 
 def _require_max_model_len(engine_cfg: dict[str, Any], *, source: str) -> Any:
@@ -94,7 +133,7 @@ def _apply_aigw_common_fields(aigw: dict[str, Any], *, model_id: str) -> None:
 def _build_aigw_model_metadata(cfg: dict[str, Any], user_config_data: dict[str, Any]) -> None:
     """Fill ``cfg['aigw']`` from engine sections when possible.
 
-    Preference: complete PD (prefill+decode) over PD-hybrid union. Only missing
+    Use the configured pool, preferring complete PD when the mode is implicit. Only missing
     ``aigw`` keys are filled; explicit user values in ``motor_coordinator_config.aigw``
     are preserved.
     """
@@ -102,23 +141,19 @@ def _build_aigw_model_metadata(cfg: dict[str, Any], user_config_data: dict[str, 
     decode = user_config_data.get(ConfigKey.MOTOR_ENGINE_DECODE.value)
     union = user_config_data.get(MOTOR_ENGINE_UNION_CONFIG)
 
-    if prefill and decode:
+    if prefill and decode and "prefill" in serving_model_roles(user_config_data):
         prefill_engine = _require_engine_config(prefill, source="prefill")
         decode_engine = _require_engine_config(decode, source="decode")
-        if AIGW not in cfg:
-            cfg[AIGW] = {}
-        prefill_resolver = ConfigResolver(prefill)
-        _apply_aigw_common_fields(cfg[AIGW], model_id=prefill_resolver.get_model_name(""))
+        model_id = ConfigResolver(prefill).get_model_name()
+        _apply_aigw_common_fields(cfg.setdefault(AIGW, {}), model_id=model_id)
         cfg[AIGW].setdefault(AIGW_P_MAX_SEQLEN, _require_max_model_len(prefill_engine, source="prefill"))
         cfg[AIGW].setdefault(AIGW_D_MAX_SEQLEN, _require_max_model_len(decode_engine, source="decode"))
         return
 
     if isinstance(union, dict) and union:
         union_engine = _require_engine_config(union, source="union")
-        if AIGW not in cfg:
-            cfg[AIGW] = {}
-        union_resolver = ConfigResolver(union)
-        _apply_aigw_common_fields(cfg[AIGW], model_id=union_resolver.get_model_name(""))
+        model_id = ConfigResolver(union).get_model_name()
+        _apply_aigw_common_fields(cfg.setdefault(AIGW, {}), model_id=model_id)
         max_model_len = _require_max_model_len(union_engine, source="union")
         # Hybrid has one engine; expose the same limit on both P/D fields for API parity.
         cfg[AIGW].setdefault(AIGW_P_MAX_SEQLEN, max_model_len)
@@ -131,6 +166,7 @@ ROLE_SHM_NAME = "coordinator_standby_role"
 ROLE_SHM_SIZE = 9  # 1 byte role (byte0) + 8 bytes heartbeat (bytes 1-8, little-endian uint64)
 ROLE_SHM_MASTER = 1  # byte0 value when this node is master
 ROLE_SHM_STANDBY = 0  # byte0 value when standby or unknown
+ROLE_SHM_ISOLATED = 2  # lock renew failed; must leave the inference Service now
 ROLE_HEARTBEAT_INTERVAL_SEC = 2.0
 ROLE_HEARTBEAT_STALE_SEC = 5.0
 
@@ -143,6 +179,7 @@ def _default_skip_paths() -> set[str]:
         "/liveness",
         "/metrics",
         "/instances/refresh",
+        "/agent-status",
         "/docs",
         "/redoc",
         "/openapi.json",
@@ -156,6 +193,7 @@ def default_rate_limit_skip_paths() -> list[str]:
         "/liveness",
         "/readiness",
         "/metrics",
+        "/agent-status",
         "/docs",
         "/redoc",
         "/openapi.json",
@@ -187,17 +225,20 @@ def _merge_kv_store_metrics_config(cfg: dict, raw: dict) -> None:
         os.getenv("KV_STORE_METRICS_URL", ""),
     )
     if not pm.get("enable_kv_store_metrics"):
-        # Auto-enable when an explicit kv_cache_store_config is present
-        pm["enable_kv_store_metrics"] = True
+        # Auto-enable only when there is a scrape target. An HA master address
+        # ("etcd://..."/"redis://...") exposes no single host, so the endpoint must be
+        # configured explicitly; otherwise stay disabled instead of warning every cycle.
+        pm["enable_kv_store_metrics"] = bool(pm.get("kv_store_service") or pm.get("kv_store_metrics_endpoint"))
 
 
 class SchedulerType(Enum):
     LOAD_BALANCE = "load_balance"
     ROUND_ROBIN = "round_robin"
     KV_CACHE_AFFINITY = "kv_cache_affinity"
+    DYNAMIC_BUCKET = "dynamic_bucket"
 
     @classmethod
-    def from_string(cls, value: str) -> Optional["SchedulerType"]:
+    def from_string(cls, value: str) -> "SchedulerType | None":
         """Convert string to SchedulerType enum."""
         try:
             return cls[value.upper()]
@@ -206,7 +247,7 @@ class SchedulerType(Enum):
             return None
 
 
-# Sub-strategy selected by SchedulerConfig.kv_affinity.mode when scheduler_type=kv_cache_affinity.
+# Sub-strategy selected by SchedulerConfig.kv_affinity.mode when a role uses kv_cache_affinity.
 #   "unified"    - single score fusing affinity and live load (default).
 #   "load_gated" - keep the N least-loaded endpoints, then pick the longest cached prefix.
 KV_AFFINITY_MODE_UNIFIED = "unified"
@@ -231,7 +272,21 @@ _LEGACY_KV_AFFINITY_FLAT_KEYS = {
     "kv_affinity_w_npu": "w_npu",
     "kv_affinity_w_cpu": "w_cpu",
     "kv_affinity_w_disk": "w_disk",
+    "kv_affinity_w_cpu_remote": "w_cpu_remote",
+    "kv_affinity_w_disk_remote": "w_disk_remote",
 }
+
+
+def _migrate_legacy_scheduler_type(scheduler_dict: dict[str, Any]) -> None:
+    """Map deprecated ``scheduler_type`` onto both P/D fields when they are omitted."""
+    if "scheduler_type" not in scheduler_dict:
+        return
+    legacy = scheduler_dict.pop("scheduler_type")
+    scheduler_dict.setdefault("prefill_scheduler_type", legacy)
+    scheduler_dict.setdefault("decode_scheduler_type", legacy)
+    logger.warning(
+        "scheduler_config.scheduler_type is deprecated; set prefill_scheduler_type and decode_scheduler_type instead"
+    )
 
 
 def _migrate_legacy_kv_affinity_flat_keys(scheduler_dict: dict[str, Any]) -> None:
@@ -257,6 +312,68 @@ def _migrate_legacy_kv_affinity_flat_keys(scheduler_dict: dict[str, Any]) -> Non
         nested.setdefault(key, value)
 
 
+# Deprecated flat two-bucket tunables replaced by the list-based layout.
+_LEGACY_DYNAMIC_BUCKET_KEYS = (
+    "dynamic_bucket_short_median",
+    "dynamic_bucket_long_median",
+    "dynamic_bucket_border",
+    "dynamic_bucket_length_scale",
+    "dynamic_bucket_load_scale",
+    "dynamic_bucket_short_bucket_count",
+    "dynamic_bucket_long_bucket_count",
+)
+
+# List-based layout fields; their presence means the legacy layout is superseded.
+_DYNAMIC_BUCKET_LAYOUT_KEYS = (
+    "dynamic_bucket_boundaries",
+    "dynamic_bucket_medians",
+    "dynamic_bucket_counts",
+    "dynamic_bucket_length_scales",
+    "dynamic_bucket_load_scales",
+)
+
+
+def _migrate_legacy_dynamic_bucket_keys(scheduler_dict: dict[str, Any]) -> None:
+    """Translate the deprecated two-bucket tunables into the list-based layout.
+
+    The legacy keys described exactly one short/long split.  When the config
+    already uses any list-based layout field, the new form wins and the legacy
+    keys are dropped with a warning.  Otherwise the legacy values (or their
+    historical defaults) are applied so existing tuning keeps working after an
+    upgrade.
+    """
+    legacy_keys = [key for key in _LEGACY_DYNAMIC_BUCKET_KEYS if key in scheduler_dict]
+    if not legacy_keys:
+        return
+
+    short_median = scheduler_dict.pop("dynamic_bucket_short_median", 16 * 1024)
+    long_median = scheduler_dict.pop("dynamic_bucket_long_median", 96 * 1024)
+    border = scheduler_dict.pop("dynamic_bucket_border", 32 * 1024)
+    length_scale = scheduler_dict.pop("dynamic_bucket_length_scale", 1.0)
+    load_scale = scheduler_dict.pop("dynamic_bucket_load_scale", 4.0)
+    short_count = scheduler_dict.pop("dynamic_bucket_short_bucket_count", 0)
+    long_count = scheduler_dict.pop("dynamic_bucket_long_bucket_count", 0)
+
+    if any(key in scheduler_dict for key in _DYNAMIC_BUCKET_LAYOUT_KEYS):
+        logger.warning(
+            "scheduler_config legacy dynamic_bucket keys (%s) are ignored because "
+            "the list-based dynamic bucket layout is configured",
+            ", ".join(legacy_keys),
+        )
+        return
+
+    logger.warning(
+        "scheduler_config.dynamic_bucket_* flat keys are deprecated; use "
+        "dynamic_bucket_boundaries/medians/counts/length_scales/load_scales instead"
+    )
+    scheduler_dict["dynamic_bucket_boundaries"] = [border]
+    scheduler_dict["dynamic_bucket_medians"] = [short_median, long_median]
+    scheduler_dict["dynamic_bucket_counts"] = [short_count, long_count]
+    scheduler_dict["dynamic_bucket_length_scales"] = [length_scale, length_scale]
+    scheduler_dict["dynamic_bucket_load_scales"] = [load_scale, load_scale]
+    scheduler_dict["dynamic_bucket_legacy_layout"] = True
+
+
 @dataclass
 class KvConductorConfig:
     """KV cache event registration configuration for kv-conductor.
@@ -266,11 +383,14 @@ class KvConductorConfig:
 
     - Mooncake / Memcache: register the pool once (``pool_endpoint``) +
       per-DP HBM via ``npu_endpoint``.
-    - YuanRong: per-DP multi-port via ``npu/cpu/disk_endpoint`` patterns.
+    - YuanRong: per-DP NPU via ``npu_endpoint`` (port + ``dp_rank``);
+      CPU/Disk once per node via ``cpu_endpoint`` / ``disk_endpoint``
+      (base port, no ``dp_rank`` offset).
 
-    Endpoint patterns use ``*`` as IP placeholder and add ``dp_rank``
-    to the port, e.g. ``"tcp://*:15557"`` resolves to
-    ``tcp://<endpoint_ip>:<15557 + dp_rank>``.
+    Endpoint patterns use ``*`` as IP placeholder. NPU (and Mooncake/Memcache
+    HBM) add ``dp_rank`` to the port, e.g. ``"tcp://*:15557"`` resolves to
+    ``tcp://<endpoint_ip>:<15557 + dp_rank>``. YuanRong CPU/Disk use the
+    base port on the node IP (no ``dp_rank`` offset).
 
     This config replaces the legacy ``prefill_kv_event_config`` —
     connection info (``conductor_service``, ``http_server_port``) and
@@ -294,13 +414,30 @@ class KvConductorConfig:
     - ``"json"``: legacy JSON encoding (for older kv-conductor versions).
     """
 
+    global_hit: bool = False
+    """Ask kv-conductor to compute the shared-pool global hit fields.
+
+    Default ``False`` keeps the ownership-agnostic global walk off; set
+    ``True`` (together with a positive ``w_cpu_remote`` / ``w_disk_remote``)
+    to enable shared-pool scoring. The response carries zero global fields
+    while disabled.
+    """
+
     # ── KV cache identity ─────────────────────────────────────────────
+    identity_mode: str = "legacy"
+    """``v1`` requires a resolved identity and server protocol confirmation for cache scores."""
+
     store_backend: str = ""
     """KV cache pooling backend: "Mooncake", "Memcache", "YuanRong"."""
 
     block_size: int = 128
     """KV block size in tokens — determines token→hash granularity.
-    Must match the engine's ``--block-size``.  Default 128."""
+
+    Must match the main-attention KV event ``block_size``, not necessarily
+    the engine ``--block-size`` / scheduler LCM. In hybrid-KV models (e.g.
+    DeepSeek-V4 MLA = 128 while ``--block-size`` may be 32), register the
+    MLA event grain or events are dropped as ``block_size_mismatch``.
+    Default 128."""
 
     engine_type: str = "vLLM"
     """Inference engine type, sent to conductor on registration."""
@@ -339,7 +476,7 @@ class KvConductorConfig:
 
 @dataclass
 class KvAffinityConfig:
-    """Tunables for ``scheduler_type=kv_cache_affinity``.
+    """Tunables for ``kv_cache_affinity`` (used when a role selects that policy).
 
     Nested under ``scheduler_config.kv_affinity`` in user JSON.
     """
@@ -364,19 +501,207 @@ class KvAffinityConfig:
     w_npu: float = 1.0
     w_cpu: float = 1.0
     w_disk: float = 0.0
+    # Weights for pool-global blocks beyond the local coverage (blocks stored
+    # by another node of the same shared pool). Default 0 keeps the previous
+    # local-only scoring; enable only when the store backend is cluster-wide.
+    w_cpu_remote: float = 0.0
+    w_disk_remote: float = 0.0
+    # Minimum prefix hit rate required to keep affinity routing. 0 disables the gate
+    # (always score by affinity). Values in (0, 1] require
+    # max(matched_tokens) / prompt_tokens > threshold; otherwise fall back to load_balance.
+    hit_rate_threshold: float = 0.0
+
+
+@dataclass
+class PolicyPluginConfig:
+    """External endpoint policy configuration shared by one configured role group."""
+
+    role: list[str] = field(default_factory=list)
+    name: str = ""
+    options: dict[str, Any] = field(default_factory=dict)
+    timeout_ms: int = 50
+    startup_timeout_ms: int = 5000
+    cooldown_seconds: float = 30.0
+
+    def validate(self) -> None:
+        """Reject malformed configuration without importing any plugin code."""
+        if not isinstance(self.name, str) or not self.name.strip() or len(self.name) > 128:
+            raise ValueError("policy_plugin.name must be a non-empty string of at most 128 characters")
+        if not isinstance(self.options, dict):
+            raise ValueError("policy_plugin.options must be a JSON object")
+        json.dumps(self.options, allow_nan=False)
+        if (
+            not isinstance(self.role, list)
+            or not self.role
+            or any(
+                not isinstance(role, str) or role not in ("prefill", "decode", "union", "encode") for role in self.role
+            )
+            or len(set(self.role)) != len(self.role)
+        ):
+            raise ValueError("policy_plugin.role must be a non-empty list of unique roles: prefill/decode/union/encode")
+        for key in ("timeout_ms", "startup_timeout_ms"):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 60000:
+                raise ValueError("policy_plugin.%s must be an integer in [1, 60000]" % key)
+        value = self.cooldown_seconds
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 1:
+            raise ValueError("policy_plugin.cooldown_seconds must be finite and >= 1")
+
+
+def normalize_policy_plugins(value: Any) -> list[PolicyPluginConfig]:
+    """Validate and normalize role-scoped plugin entries with indexed errors."""
+    if isinstance(value, dict):
+        if "roles" in value:
+            raise ValueError(
+                "scheduler_config.policy_plugin uses the old object/roles schema; use a list of items with role"
+            )
+        raise ValueError("scheduler_config.policy_plugin must be a list of role plugin objects")
+    if not isinstance(value, list):
+        raise ValueError("scheduler_config.policy_plugin must be a list")
+    allowed = {"role", "name", "options", "timeout_ms", "startup_timeout_ms", "cooldown_seconds"}
+    roles = set()
+    plugins = []
+    for index, item in enumerate(value):
+        path = "scheduler_config.policy_plugin[%d]" % index
+        if isinstance(item, PolicyPluginConfig):
+            plugin = item
+        elif isinstance(item, dict):
+            unknown = set(item) - allowed
+            if unknown:
+                raise ValueError("%s has unknown key(s): %s" % (path, ", ".join(sorted(unknown))))
+            for required in ("role", "name"):
+                if required not in item:
+                    raise ValueError("%s.%s is required" % (path, required))
+            try:
+                plugin = PolicyPluginConfig(**item)
+            except TypeError as exc:
+                raise ValueError("%s: %s" % (path, exc)) from exc
+        else:
+            raise ValueError("%s must be an object" % path)
+        try:
+            plugin.validate()
+        except (TypeError, ValueError) as exc:
+            raise ValueError("%s: %s" % (path, exc)) from exc
+        overlap = roles.intersection(plugin.role)
+        if overlap:
+            raise ValueError("%s.role duplicates role(s): %s" % (path, ", ".join(sorted(overlap))))
+        roles.update(plugin.role)
+        plugins.append(plugin)
+    return plugins
 
 
 @dataclass
 class SchedulerConfig:
-    scheduler_type: SchedulerType = field(default=SchedulerType.LOAD_BALANCE)
+    prefill_scheduler_type: SchedulerType = field(default=SchedulerType.LOAD_BALANCE)
+    decode_scheduler_type: SchedulerType = field(default=SchedulerType.LOAD_BALANCE)
+    policy_plugin: list[PolicyPluginConfig] = field(default_factory=list)
     enable_pd_separation_fallback_to_hybrid: bool = True
     # Weight of the instance average workload in endpoint-first load balancing.
     # 0 means pure global endpoint minimum; small values preserve instance pressure awareness.
     endpoint_instance_score_weight: float = 0.05
+    # Dynamic sequence-length bucket tunables. Boundaries are inclusive upper
+    # bounds in tokens: bucket i covers (boundaries[i-1], boundaries[i]] and the
+    # last bucket is open-ended. Medians/counts/scales are aligned one-to-one with
+    # the buckets; an empty scales list broadcasts the default to every bucket.
+    dynamic_bucket_length_scales: list[float] = field(default_factory=list)
+    dynamic_bucket_load_scales: list[float] = field(default_factory=list)
+    dynamic_bucket_boundaries: list[int] = field(default_factory=lambda: [32 * 1024])
+    dynamic_bucket_medians: list[int] = field(default_factory=list)
+    dynamic_bucket_counts: list[int] = field(default_factory=list)
+    # Internal migration marker: retain the historical two-bucket constraints and counts.
+    dynamic_bucket_legacy_layout: bool = False
+    # Window (seconds) for per-worker per-DP telemetry: one log line per DP
+    # with request count and SHM active_tokens (dp_stats). Independent of
+    # kv_affinity hit telemetry. 0 disables emission.
+    dp_stats_window: int = 60
+    # Soft-priority admission (Agent Hint `priority`), Phase 3. Both default off.
+    # priority_load_threshold: endpoint workload score (active tokens) above which an
+    # endpoint is considered overloaded for NORMAL-priority requests; 0 disables the
+    # gate. The gate never fails a request (falls back to the unfiltered pool).
+    priority_load_threshold: int = 0
+    # priority_admission_level: hint priority >= this value bypasses the soft-load
+    # gate and consumes the rate limiter's priority reserve. Single source shared by
+    # the scheduler gate and the rate limiter.
+    priority_admission_level: int = 3
+    # Soft session-affinity capacity gate. 0 disables it (historical hard
+    # stickiness). When > 0, a pinned instance whose SHM active-token load is
+    # above ``min_load * (1 + ratio)`` loses the pin and the request falls back
+    # to load_balance. This implements the handoff's "affinity is a preference,
+    # never a capacity override" rule.
+    affinity_load_gate_ratio: float = 0.0
     # kv_cache_affinity tunables (affinity + load + per-medium weights).
     kv_affinity: KvAffinityConfig = field(default_factory=KvAffinityConfig)
     # KV event registration config for kv-conductor.
     kv_conductor_config: KvConductorConfig = field(default_factory=KvConductorConfig)
+
+    def __post_init__(self) -> None:
+        self.policy_plugin = normalize_policy_plugins(self.policy_plugin)
+
+    def type_for_role(self, role: object | None = None) -> SchedulerType:
+        """Return the scheduling policy for a PD role.
+
+        Prefill / encode / union use ``prefill_scheduler_type``. Decode uses
+        ``decode_scheduler_type``.
+        """
+        role_value = getattr(role, "value", role)
+        if role_value == "decode":
+            return self.decode_scheduler_type
+        return self.prefill_scheduler_type
+
+    def uses_kv_cache_affinity(self) -> bool:
+        """Prefill / encode / union affinity only; decode never takes the KVA path."""
+        return self.prefill_scheduler_type == SchedulerType.KV_CACHE_AFFINITY
+
+    def uses_dynamic_bucket(self) -> bool:
+        """Return whether either scheduling plane uses dynamic buckets."""
+        return SchedulerType.DYNAMIC_BUCKET in (self.prefill_scheduler_type, self.decode_scheduler_type)
+
+    @property
+    def scheduler_type(self) -> SchedulerType:
+        """Deprecated alias of ``prefill_scheduler_type`` for in-process callers."""
+        return self.prefill_scheduler_type
+
+    @scheduler_type.setter
+    def scheduler_type(self, value: SchedulerType | str) -> None:
+        if isinstance(value, str):
+            parsed = SchedulerType.from_string(value)
+            if parsed is None:
+                return
+            value = parsed
+        self.prefill_scheduler_type = value
+        self.decode_scheduler_type = value
+
+
+@dataclass
+class CapacityPlanningConfig:
+    """HPA capacity planning (demand-driven autoscaling) tunables.
+
+    Field names map one-to-one onto the CapacityPlanner's PlannerConfig,
+    plus the PD-ratio suggestion smoothing/clamping parameters.
+    """
+
+    # Target per-instance utilization the replica derivation aims for.
+    target_utilization: float = 0.8
+    # Target KV cache utilization for the decode KV constraint.
+    kv_target_utilization: float = 0.9
+    # EMA coefficient for demand / capacity / wait-time smoothing.
+    # Samples are already 3s-window aggregate means, so heavy smoothing is
+    # unnecessary: 0.85 converges within 3 collection cycles; transient spikes
+    # are absorbed by the downstream HPA stabilization window.
+    ema_alpha: float = 0.85
+    # Slow decay applied to the decode capacity peak per interval.
+    capacity_decay: float = 0.005
+    # Capacity priors (tokens/s per instance). 0 means "no prior": the
+    # estimate is uncalibrated until the first valid online sample.
+    prefill_tps_capacity_prior: float = 0.0
+    decode_tps_capacity_prior: float = 0.0
+    # Sliding-window length (in planning cycles) for the decode capacity decay
+    # floor: the estimate never decays below max(prior, window sample peak).
+    capacity_window_cycles: int = 200
+    # --- PD ratio suggestion tunables ---
+    pd_ratio_smooth_alpha: float = 0.3  # EMA coefficient; lower = smoother
+    pd_ratio_min: float = 0.05  # clamp bounds for motor:pd_ratio_suggested
+    pd_ratio_max: float = 20.0
 
 
 @dataclass
@@ -390,6 +715,22 @@ class PrometheusMetricsConfig:
     kv_store_backend: str = ""  # e.g. "memcache", "mooncake"
     kv_store_service: str = ""  # default falls back to $KVS_MASTER_SERVICE
     kv_store_metrics_port: int = 0  # 0 → auto: 50088 (mooncake) / 50090 (default)
+    # --- HPA capacity planning (planner + PD ratio suggestion) ---
+    capacity_planning: CapacityPlanningConfig = field(default_factory=CapacityPlanningConfig)
+
+
+@dataclass
+class ProfilingConfig:
+    """Coordinator-unified profiling trigger (vLLM-Ascend PyTorch Profiler).
+
+    The Coordinator exposes ``POST /profiling/start`` and ``POST /profiling/stop``
+    on the Observability port. Requests run serially with up to eight engine calls per request.
+    ``enable=False`` keeps the profiling API closed (HTTP 404).
+    """
+
+    enable: bool = False
+    request_timeout_seconds: float = 10.0
+    max_targets: int = 1024
 
 
 @dataclass
@@ -409,8 +750,9 @@ class ExceptionConfig:
     transport_max_retry: int | None = None
     retry_delay: float = 0.2
     first_token_timeout: int = 600  # 10 minutes
+    decode_first_token_timeout: int = 480  # 8 minutes
     infer_timeout: int = 3600  # 60 minutes
-    connect_timeout: float = 5.0  # TCP connect phase only; set 0 to inherit first_token_timeout
+    connect_timeout: float = 5.0  # TCP connect phase only; set 0 to inherit the request timeout
     upstream_error_body_max_bytes: int = 64 * 1024
 
     @property
@@ -430,14 +772,14 @@ class ExceptionConfig:
 class PrecisionDetectionConfig:
     """Precision detection configuration for online token/logprob sampling per PD instance group.
 
-    For each PD instance group (keyed by D instance ID or P+D instance ID pair),
-    at most one full request's token_ids and logprobs are sampled within
-    interval_seconds for precision detection reporting.
+    For each Decode instance, at most one request injects token_ids and
+    logprobs within interval_seconds. Detection results remain attributed to
+    the final P+D instance group.
     When precision_check_enabled=False, no sampling or request modification
     occurs — zero performance overhead.
     """
 
-    interval_seconds: float = 30.0  # Sampling interval per PD instance group (seconds)
+    interval_seconds: float = 30.0  # Minimum injection interval per Decode instance (seconds)
     logprobs_count: int = 1  # Number of top_logprobs (chat) / logprobs (completion) injected during sampling
     # Also determines the detection types enabled for msprobe:
     # 1 → repetition; >=3 → +garbled; >=5 → +rare characters (requires multiple keys)
@@ -451,12 +793,36 @@ class PrecisionDetectionConfig:
 
 
 @dataclass
+class CircuitConfig:
+    """Coordinator instance circuit-breaker (self-fusing) configuration.
+
+    Applied when the circuit breaker manager is constructed at Coordinator
+    startup; changing these requires a Coordinator restart.
+    Defaults reproduce the historical built-in behavior exactly.
+    """
+
+    enable: bool = True  # Master switch; False disarms counting/tripping entirely
+    failure_threshold: int = 3  # Consecutive failures before the circuit trips
+    base_timeout_s: float = 30.0  # First trip duration (seconds); doubled per re-trip
+    max_timeout_s: float = 300.0  # Cap on trip duration (seconds) = 5 min
+
+
+@dataclass
 class TimeoutConfig:
     request_timeout: int = 30
     connection_timeout: int = 10
     read_timeout: int = 15
     write_timeout: int = 15
     keep_alive_timeout: int = 60
+    engine_client_keepalive_expiry: float = 3.0
+
+
+@dataclass
+class CountTokensConfig:
+    """Limits for native tokenizer requests in one inference worker."""
+
+    timeout_seconds: float = 30.0
+    max_inflight: int = 32
 
 
 @dataclass
@@ -508,6 +874,7 @@ class InferenceWorkersConfig:
     num_workers: int = 4  # Number of inference API worker processes; >1 = multiprocess
     # Base port for per-worker metaserver; 0=disabled. Worker i listens on base+i.
     worker_metaserver_base_port: int = 12000
+    normalize_http_errors: bool = True  # Read when the inference worker starts.
 
 
 @dataclass
@@ -537,6 +904,74 @@ DEFAULT_SCHEDULER_PROCESS_CONFIG = SchedulerProcessConfig()
 
 
 @dataclass
+class AgentStatusConfig:
+    """Out-of-band agent_status event channel (Agent Hint spec §2.2, Phase 4).
+
+    ``enabled`` gates the ``POST/GET /agent-status`` inference-plane routes and
+    the session state machine; it is read at process start (route registration
+    is not hot-reloaded). ``session_ttl_s`` / ``max_sessions`` hot-reload via
+    the coordinator config watcher.
+    """
+
+    enabled: bool = False
+    session_ttl_s: int = 3600
+    max_sessions: int = 65536
+    # When True, one process (Obs) owns the session state machine and KVC
+    # lifecycle; inference workers forward every /agent-status event to it.
+    # Required for correctness with SO_REUSEPORT multi-worker inference: a
+    # per-worker timer cannot be cancelled by a ``running`` event that landed
+    # on another worker. Default False keeps the historical per-worker path.
+    central_lifecycle: bool = False
+    # When True, /agent-status inherits the inference-plane API-key and rate-limit
+    # gates (removed from their skip sets). Default False keeps the wire contract
+    # with agent harnesses that send no auth header; enabling auth is the hardened
+    # posture for deployments where the inference port is reachable beyond a
+    # trusted network (finalize can mutate affinity for known sessions).
+    require_infer_auth: bool = False
+
+
+@dataclass
+class KvcLifecycleConfig:
+    """Agent-hint KV-cache lifecycle (KVC) management.
+
+    Default off, so baseline behaviour is unchanged. ``enabled`` gates the
+    asynchronous lifecycle controller (pause -> idle offload/evict,
+    resume -> prefetch, finalize -> evict). ``idle_offload_s`` /
+    ``idle_evict_s`` are Motor-owned idle delays; 0 disables each stage.
+    """
+
+    enabled: bool = False
+    manage_timeout_s: float = 5.0
+    queue_size: int = 1024
+    # Motor-owned idle timers; 0 disables each stage.
+    idle_offload_s: float = 0.0
+    idle_evict_s: float = 0.0
+    # Capacity gate for offload/evict: act only when the max endpoint KV usage
+    # is at/above this ratio. 0 disables the gate (always act).
+    offload_kv_usage_high_water: float = 0.0
+    # Pull an offloaded session back on the next out-of-band ``resume``.
+    prefetch_enabled: bool = True
+    # Shared-memory region used to export KVC counters to the Obs process.
+    # Empty disables export; the name must match in every coordinator process.
+    metrics_shm_name: str = "motor_kvc_metrics"
+
+
+@dataclass
+class StrictPriorityConfig:
+    """Agent Hint `strict_priority` trust bootstrap (WP-E2).
+
+    ``enabled`` gates every strict_priority consumption path (default off —
+    zero behavior change). ``tokens`` lists the control-plane credentials
+    accepted in the ``X-Strict-Priority-Token`` header; a request whose token
+    does not match has its strict_priority stripped at the entry (anti-forgery:
+    consuming an untrusted claim would equal trusting arbitrary clients).
+    """
+
+    enabled: bool = False
+    tokens: list[str] = field(default_factory=list)
+
+
+@dataclass
 class RateLimitConfig:
     """Rate limiting configuration class"""
 
@@ -551,6 +986,11 @@ class RateLimitConfig:
     error_status_code: int = 429
     # Maximum request body size, in MB (1 MB = 1024*1024 bytes), supports decimal values (e.g., 0.5 means 0.5 MB); <= 0 means no limit.
     max_request_body_size: float = 0
+    # Fraction of the token-bucket capacity reserved for high-priority requests
+    # (Agent Hint `priority` >= scheduler_config.priority_admission_level). Normal
+    # requests stop consuming at the reserve floor; high-priority requests may dip
+    # into it. 0 disables the reserve (default, plain global bucket).
+    priority_reserve_ratio: float = 0.0
 
     olc_config_path: str = ""
 
@@ -606,11 +1046,102 @@ class PrefillKvEventConfig:
     conductor_service: str = field(default_factory=lambda: Env.conductor_service or "")
     http_server_port: int = 13333
     block_size: int = 128
+    """Must match main-attention KV event ``block_size`` (hybrid KV ≠
+    engine ``--block-size``; e.g. DeepSeek-V4 MLA = 128). Default 128."""
     endpoint: str = ""
     replay_endpoint: str = ""
     engine_type: str = "vLLM"
     model_path: str = ""
     re_register_interval_sec: int = 0
+
+
+@dataclass
+class RenderEndpointConfig:
+    """vLLM Render sidecar endpoint."""
+
+    host: str = "127.0.0.1"
+    port: int = 8100
+
+
+@dataclass
+class RenderConfig:
+    """Coordinator frontend tokenization through a vLLM Render sidecar."""
+
+    enable: bool = False
+    backend: str = "rust"
+    enable_token_only_decode: bool = False
+    endpoint: RenderEndpointConfig = field(default_factory=RenderEndpointConfig)
+    timeout_ms: int = 5000
+    image_name: str = ""
+    launch_args: dict[str, Any] = field(default_factory=dict)
+
+
+IMAGE_OBFUSCATION_GEOMETRY_FIELDS = (
+    "patch_size",
+    "merge_size",
+    "temporal_patch_size",
+    "longest_edge",
+    "shortest_edge",
+)
+
+
+@dataclass
+class ImageObfuscationConfig:
+    """Vision data permutation matching the data-obfuscated multimodal weights.
+
+    Geometry mirrors the model's image processor, so every field may be left at ``0``: an unset
+    field is read from the served model directory (``preprocessor_config.json``) at startup, and an
+    explicitly configured value always wins. ``model_path`` optionally pins that directory when it
+    cannot be taken from the engine sections (e.g. standalone deployment). See the data-obfuscation
+    feature guide.
+    """
+
+    enable: bool = False
+    model_path: str = ""
+    patch_size: int = 0
+    merge_size: int = 0
+    longest_edge: int = 0
+    shortest_edge: int = 0
+    temporal_patch_size: int = 0
+
+
+@dataclass
+class TokenObfuscationConfig:
+    """Data-obfuscation settings matching the data-obfuscated weights.
+
+    ``vocab_size`` / ``token_white_list`` / ``seed_content`` drive prompt token permutation; the
+    nested ``image_config`` shares the same data seed for multimodal (vision tensor) permutation.
+    All of them are model-specific (they must match the offline weight obfuscation) and the code
+    ships no built-in default: unset values are ``0`` / ``[]`` / ``""``. ``vocab_size`` is read from
+    the served model directory when unset; ``token_white_list`` and ``seed_content`` always have to
+    be configured. ``model_path`` optionally pins that directory when it cannot be taken from the
+    engine sections. See the data-obfuscation feature guide.
+    """
+
+    enable: bool = False
+    model_path: str = ""
+    vocab_size: int = 0
+    token_white_list: list[int] = field(default_factory=list)
+    seed_content: str = ""
+    image_config: ImageObfuscationConfig = field(default_factory=ImageObfuscationConfig)
+
+
+@dataclass
+class EpdConfig:
+    """Opt-in EC metadata routing. Strict mode rejects failed encodes."""
+
+    enabled: bool = False
+    strict: bool = False
+    # Explicit EC address for one consumer, or derive it from the selected DP rank.
+    consumer_zmq: str = ""
+    consumer_ec_ip: str = ""
+    consumer_ec_port: int = 19019
+    # EC port for DP rank r is consumer_ec_port + r * p_tp_size.
+    p_dp_size: int = 0
+    p_tp_size: int = 0
+    max_images: int = 8
+    encode_timeout_s: int = 30
+    meta_codec: str = "json"
 
 
 @dataclass
@@ -623,6 +1154,7 @@ class CoordinatorConfig:
 
     logging_config: LoggingConfig = field(default_factory=LoggingConfig)
     prometheus_metrics_config: PrometheusMetricsConfig = field(default_factory=PrometheusMetricsConfig)
+    profiling_config: ProfilingConfig = field(default_factory=ProfilingConfig)
     exception_config: ExceptionConfig = field(default_factory=ExceptionConfig)
     scheduler_config: SchedulerConfig = field(default_factory=SchedulerConfig)
     inference_workers_config: InferenceWorkersConfig = field(default_factory=InferenceWorkersConfig)
@@ -630,9 +1162,13 @@ class CoordinatorConfig:
     mgmt_tls_config: TLSConfig = field(default_factory=TLSConfig)
     etcd_tls_config: TLSConfig = field(default_factory=TLSConfig)
     timeout_config: TimeoutConfig = field(default_factory=TimeoutConfig)
+    count_tokens_config: CountTokensConfig = field(default_factory=CountTokensConfig, kw_only=True)
     api_key_config: APIKeyConfig = field(default_factory=APIKeyConfig)
     mgmt_api_key_config: MgmtAPIKeyConfig = field(default_factory=MgmtAPIKeyConfig)
     rate_limit_config: RateLimitConfig = field(default_factory=RateLimitConfig)
+    agent_status_config: AgentStatusConfig = field(default_factory=AgentStatusConfig)
+    kvc_lifecycle_config: KvcLifecycleConfig = field(default_factory=KvcLifecycleConfig)
+    strict_priority_config: StrictPriorityConfig = field(default_factory=StrictPriorityConfig)
     standby_config: StandbyConfig = field(default_factory=StandbyConfig)
 
     etcd_config: EtcdConfig = field(default_factory=EtcdConfig)
@@ -640,13 +1176,22 @@ class CoordinatorConfig:
     api_config: ApiConfig = field(default_factory=ApiConfig)
     deploy_config: DeployConfig = field(default_factory=DeployConfig)
     tracer_config: TracerConfig = field(default_factory=TracerConfig)
+    render_config: RenderConfig = field(default_factory=RenderConfig)
+    token_obfuscation_config: TokenObfuscationConfig = field(default_factory=TokenObfuscationConfig)
     prefill_kv_event_config: PrefillKvEventConfig = field(default_factory=PrefillKvEventConfig)
     precision_detection_config: PrecisionDetectionConfig = field(default_factory=PrecisionDetectionConfig)
+    circuit_config: CircuitConfig = field(default_factory=CircuitConfig)
     port_allocator_config: PortAllocatorConfig = field(default_factory=PortAllocatorConfig)
+    epd_config: EpdConfig = field(default_factory=EpdConfig)
 
     # internal fields
     config_path: str | None = field(default=None, init=False)
     last_modified: float | None = field(default=None, init=False)
+    engine_model_paths: list[str] = field(default_factory=list, init=False)
+    vllm_model_names: dict[str, list[str]] = field(default_factory=dict, init=False)
+    request_model_map: dict[str, dict[str, str]] = field(default_factory=dict, init=False)
+    discover_registered_model: bool = field(default=False, init=False, repr=False)
+    runtime_guard_enabled: bool = field(default=False, init=False)
     _errors: list[str] = field(default_factory=list, init=False)
     worker_index: int | None = field(default=None, repr=False)
     worker_metaserver_port: int | None = field(default=None, repr=False)
@@ -661,6 +1206,7 @@ class CoordinatorConfig:
         json_path, config_path = resolve_config_json_path(json_path)
 
         cfg = {}
+        raw = {}
         user_config_data = None
         try:
             if config_path and config_path.exists():
@@ -673,45 +1219,111 @@ class CoordinatorConfig:
                             cfg = raw.get("motor_coordinator_config", {})
                         else:
                             cfg = raw
-                        tls_configs = [
-                            MGMT_TLS_CONFIG,
-                            INFER_TLS_CONFIG,
-                            ETCD_TLS_CONFIG,
-                        ]
-                        _update_tls_config(tls_configs, cfg, raw)
-                        _update_instances_num(cfg, raw)
-                        _redirect_prefill_kv_event_config(cfg, raw)
-                        _update_prefill_kv_event_config(cfg, raw)
-                        _merge_kv_store_metrics_config(cfg, raw)
-        except (json.JSONDecodeError, Exception) as e:
+                        cls._normalize_document(cfg, raw)
+        except Exception as e:
             log_json_config_load_error(json_path, e)
 
-        try:
-            config = cls()
+        return cls._from_document(cfg, raw, user_config_data, config_path)
 
-            def update_config_from_dict(config_obj, config_dict, special_handlers=None):
+    @staticmethod
+    def _normalize_document(cfg: dict, raw: dict) -> None:
+        _update_tls_config([MGMT_TLS_CONFIG, INFER_TLS_CONFIG, ETCD_TLS_CONFIG], cfg, raw)
+        _update_instances_num(cfg, raw)
+        _redirect_prefill_kv_event_config(cfg, raw)
+        _update_prefill_kv_event_config(cfg, raw)
+        _merge_kv_store_metrics_config(cfg, raw)
+        cfg["engine_model_paths"] = resolve_engine_model_paths(raw)
+
+    @classmethod
+    def from_standalone_document(cls, raw: dict, host: str, port: int) -> "CoordinatorConfig":
+        """Build one startup snapshot without consulting cluster configuration files."""
+        if not isinstance(raw, dict):
+            raise ValueError("configuration root must be a JSON object")
+        raw = deepcopy(raw)
+        wrapped = "motor_coordinator_config" in raw
+        cfg = raw["motor_coordinator_config"] if wrapped else raw
+        if not isinstance(cfg, dict):
+            raise ValueError("motor_coordinator_config must be a JSON object")
+        known = {f.name for f in fields(cls) if f.init} | {"aigw"}
+        if wrapped and (conflicts := known.intersection(raw)):
+            raise ValueError(f"Coordinator fields outside motor_coordinator_config: {sorted(conflicts)}")
+        if unknown := cfg.keys() - known:
+            raise ValueError(f"unknown Coordinator fields: {sorted(unknown)}")
+        for name in ("api_config", "scheduler_config", "render_config"):
+            if not isinstance(cfg.setdefault(name, {}), dict):
+                raise ValueError(f"{name} must be a JSON object")
+        api = cfg["api_config"]
+        api.setdefault("coordinator_api_host", host)
+        api.setdefault("coordinator_api_infer_port", port)
+        scheduler = cfg["scheduler_config"]
+        scheduler.setdefault("enable_pd_separation_fallback_to_hybrid", False)
+        kv = scheduler.setdefault("kv_conductor_config", {})
+        if not isinstance(kv, dict):
+            raise ValueError("scheduler_config.kv_conductor_config must be a JSON object")
+        kv.setdefault("conductor_service", "")
+        if scheduler["enable_pd_separation_fallback_to_hybrid"]:
+            for role in ("prefill", "decode"):
+                key = f"motor_engine_{role}_config"
+                section = raw.get(key)
+                if not wrapped or not isinstance(section, dict) or not isinstance(section.get("engine_config"), dict):
+                    raise ValueError(f"hybrid fallback requires {key}.engine_config in a wrapped configuration")
+        cls._normalize_document(cfg, raw)
+        return cls._from_document(cfg, raw, raw if wrapped else None, None, standalone=True)
+
+    @classmethod
+    def _from_document(
+        cls, cfg: dict, raw: dict, user_config_data: dict | None, config_path: Path | None, *, standalone: bool = False
+    ) -> "CoordinatorConfig":
+        try:
+            if isinstance(raw, dict):
+                merge_identity_config(cfg, raw)
+            config = cls()
+            config.discover_registered_model = standalone
+            config.vllm_model_names = resolve_vllm_model_names(raw)
+            if isinstance(user_config_data, dict):
+                config.runtime_guard_enabled = _decode_runtime_guard_enabled(user_config_data)
+
+            def update_config_from_dict(config_obj, config_dict, special_handlers=None, prefix=""):
                 """Update configuration object fields from dictionary, only for existing keys.
                 Nested dicts are merged into existing dataclass attributes (e.g. inference_workers_config).
                 """
+                if standalone and not isinstance(config_dict, dict):
+                    raise ValueError(f"{prefix} must be a JSON object")
+                hints = get_type_hints(type(config_obj)) if standalone else {}
                 for key, value in config_dict.items():
+                    path = f"{prefix}.{key}"
                     if special_handlers and key in special_handlers:
                         special_handlers[key](config_obj, key, value)
                     elif hasattr(config_obj, key):
                         existing = getattr(config_obj, key)
                         if is_dataclass(existing) and isinstance(value, dict):
-                            update_config_from_dict(existing, value, special_handlers)
+                            update_config_from_dict(existing, value, special_handlers, path)
                         else:
+                            if standalone:
+                                hint = hints.get(key, type(existing))
+                                variants = get_args(hint) if get_origin(hint) in (Union, UnionType) else (hint,)
+                                accepted = {get_origin(t) or t for t in variants}
+                                if float in accepted:
+                                    accepted.add(int)
+                                if is_dataclass(existing) or (
+                                    accepted <= {str, int, float, bool, dict, list, type(None)}
+                                    and type(value) not in accepted
+                                ):
+                                    raise ValueError(f"{path} must have type {hint}")
                             setattr(config_obj, key, value)
 
             def set_enum_field(obj, key, value, enum_class):
                 """Set enum field value from string"""
+                if standalone and (not isinstance(value, str) or enum_class.from_string(value) is None):
+                    raise ValueError(f"scheduler_config.{key}: unknown scheduler {value!r}")
                 if isinstance(value, str):
                     enum_value = enum_class.from_string(value)
                     if enum_value is not None:
                         setattr(obj, key, enum_value)
 
             scheduler_handlers = {
-                'scheduler_type': lambda obj, key, value: set_enum_field(obj, key, value, SchedulerType),
+                "prefill_scheduler_type": lambda obj, key, value: set_enum_field(obj, key, value, SchedulerType),
+                "decode_scheduler_type": lambda obj, key, value: set_enum_field(obj, key, value, SchedulerType),
             }
 
             exception_config_data = cfg.get("exception_config", {})
@@ -740,45 +1352,73 @@ class CoordinatorConfig:
                 "recompute_max_retry": ignore_removed_recompute_retry,
             }
 
+            def ignore_removed_pin_ttl(_obj, _key, _value):
+                logger.warning(
+                    "kvc_lifecycle_config.pin_ttl_s is deprecated and ignored; "
+                    "cache_control.type=pin is no longer supported"
+                )
+
+            kvc_lifecycle_handlers = {"pin_ttl_s": ignore_removed_pin_ttl}
+
             # Build AIGW model metadata from engine configs.
             # This runs whenever engine sections are present, regardless of
             # whether the user wrote an "aigw" key in motor_coordinator_config.
             if user_config_data:
                 try:
                     _build_aigw_model_metadata(cfg, user_config_data)
-                except Exception as e:
+                except KeyError as e:
                     logger.warning("Failed to build aigw model metadata: %s", e)
 
             # Update configuration sections if they exist in JSON
             config_mappings = [
                 ("logging_config", config.logging_config, None),
                 ("prometheus_metrics_config", config.prometheus_metrics_config, None),
+                ("profiling_config", config.profiling_config, None),
                 ("exception_config", config.exception_config, exception_handlers),
                 ("scheduler_config", config.scheduler_config, scheduler_handlers),
                 ("inference_workers_config", config.inference_workers_config, None),
                 ("timeout_config", config.timeout_config, None),
+                ("count_tokens_config", config.count_tokens_config, None),
                 ("api_key_config", config.api_key_config, None),
                 ("mgmt_api_key_config", config.mgmt_api_key_config, None),
                 ("rate_limit_config", config.rate_limit_config, None),
+                ("agent_status_config", config.agent_status_config, None),
+                ("kvc_lifecycle_config", config.kvc_lifecycle_config, kvc_lifecycle_handlers),
+                ("strict_priority_config", config.strict_priority_config, None),
                 ("standby_config", config.standby_config, None),
-                ("etcd_config", config.etcd_config, None),
                 ("infer_tls_config", config.infer_tls_config, None),
                 ("mgmt_tls_config", config.mgmt_tls_config, None),
                 ("etcd_tls_config", config.etcd_tls_config, None),
                 ("api_config", config.api_config, None),
                 ("deploy_config", config.deploy_config, None),
                 ("tracer_config", config.tracer_config, None),
+                ("render_config", config.render_config, None),
+                ("token_obfuscation_config", config.token_obfuscation_config, None),
                 ("prefill_kv_event_config", config.prefill_kv_event_config, None),
                 ("precision_detection_config", config.precision_detection_config, None),
+                ("circuit_config", config.circuit_config, None),
                 ("port_allocator_config", config.port_allocator_config, None),
+                ("epd_config", config.epd_config, None),
             ]
 
             if "scheduler_config" in cfg and isinstance(cfg["scheduler_config"], dict):
+                _migrate_legacy_scheduler_type(cfg["scheduler_config"])
                 _migrate_legacy_kv_affinity_flat_keys(cfg["scheduler_config"])
+                _migrate_legacy_dynamic_bucket_keys(cfg["scheduler_config"])
 
             for section_name, config_obj, special_handlers in config_mappings:
                 if section_name in cfg:
-                    update_config_from_dict(config_obj, cfg[section_name], special_handlers)
+                    update_config_from_dict(config_obj, cfg[section_name], special_handlers, section_name)
+
+            config._apply_pd_fallback_guard(raw)
+
+            render_config_data = cfg.get("render_config")
+            render_enable_is_explicit = isinstance(render_config_data, dict) and "enable" in render_config_data
+            if not render_enable_is_explicit:
+                config.render_config.enable = resolve_render_enabled(user_config_data or cfg)
+
+            if "etcd_config" in cfg:
+                config.etcd_config = EtcdConfig.from_dict(cfg["etcd_config"])
 
             if CONTEXT_BUDGET_MODE in cfg:
                 config.context_budget_mode = cfg[CONTEXT_BUDGET_MODE]
@@ -790,7 +1430,13 @@ class CoordinatorConfig:
                 update_config_from_dict(config.precision_detection_config, cfg["token_sampling_config"])
 
             if "aigw" in cfg:
+                if standalone and not isinstance(cfg["aigw"], dict):
+                    raise ValueError("aigw must be a JSON object")
                 config.aigw_model = dict(cfg["aigw"])
+
+            config.engine_model_paths = list(cfg.get("engine_model_paths", []))
+            if config.scheduler_config.kv_conductor_config.identity_mode == "v1":
+                config.request_model_map = resolve_request_model_map(raw)
 
             apply_config_path_metadata(config, config_path)
 
@@ -800,6 +1446,8 @@ class CoordinatorConfig:
             # Re-validate configuration after applying values from JSON
             config.validate_config()
 
+            if standalone:
+                return config
             finalize_json_config_load(
                 config_path,
                 no_path_message="No configuration file specified, using default configuration",
@@ -811,16 +1459,85 @@ class CoordinatorConfig:
             logger.error("Failed to create configuration instance: %s", e)
             raise
 
+    def _apply_pd_fallback_guard(self, raw: dict[str, Any]) -> None:
+        """Disable PD degradation when an engine cannot safely run both stages."""
+        if not self.scheduler_config.enable_pd_separation_fallback_to_hybrid:
+            return
+        conflicts = []
+        for role in ("prefill", "decode"):
+            section = raw.get(f"motor_engine_{role}_config")
+            if not isinstance(section, dict):
+                continue
+            resolver = ConfigResolver(section)
+            pp_size = resolver.get_parallel_config().get("pp_size", 1)
+            if int(pp_size) > 1:
+                conflicts.append(f"{role} pp_size={pp_size}")
+            if role != "decode":
+                continue
+            additional = resolver.engine_config.get("additional_config") or {}
+            if isinstance(additional, str):
+                additional = normalize_keys(json.loads(additional))
+            if not isinstance(additional, dict):
+                continue
+            scheduler = additional.get("scheduler_config", {})
+            sources = [additional, scheduler] if isinstance(scheduler, dict) else [additional]
+            if any(
+                str(source.get("recompute_scheduler_enable", False)).strip().lower() == "true" for source in sources
+            ):
+                conflicts.append("decode recompute_scheduler_enable=true")
+        if conflicts:
+            self.scheduler_config.enable_pd_separation_fallback_to_hybrid = False
+            logger.warning(
+                "Automatically disabled scheduler_config.enable_pd_separation_fallback_to_hybrid: "
+                "incompatible engine features (%s). PD separation without a usable P/D pair will return 503.",
+                ", ".join(conflicts),
+            )
+
+    def _obfuscation_model_path_issue(self, explicit_model_path: str) -> str:
+        """Describe why model-side obfuscation params cannot be auto-resolved ('' when they can).
+
+        Model-side parameters (``vocab_size``, vision geometry) are read from the served weights
+        directory. An explicitly configured ``model_path`` always works; otherwise the directory
+        declared by the engine sections is used, and it must be unambiguous.
+        """
+        if isinstance(explicit_model_path, str) and explicit_model_path.strip():
+            return ""
+        if not self.engine_model_paths:
+            return "no model directory is configured (set model_path, or ensure engine_config.model is set)"
+        if len(self.engine_model_paths) > 1:
+            return (
+                "model_path is required because multiple model directories are served: "
+                f"{', '.join(self.engine_model_paths)}"
+            )
+        return ""
+
     def validate_config(self) -> None:
         """Validate the validity of configuration values"""
+        self.etcd_config.validate_hosts(self.etcd_tls_config.enable_tls)
         self._errors = []
 
+        # agent_status auth posture: when the out-of-band channel must inherit
+        # the inference-plane gates, drop /agent-status from both skip sets so
+        # the middleware enforces API key and rate limit on it.
+        if self.agent_status_config.require_infer_auth:
+            self.api_key_config.skip_paths.discard("/agent-status")
+            if "/agent-status" in self.rate_limit_config.skip_paths:
+                self.rate_limit_config.skip_paths.remove("/agent-status")
+
         # Validate logging configuration
-        valid_log_levels = ["DEBUG", "INFO", "WARNING", "ERROR"]
-        if self.logging_config.log_level.upper() not in valid_log_levels:
-            self._errors.append(f"log_level must be one of: {', '.join(valid_log_levels)}")
+        if error := validate_log_level(self.logging_config.log_level):
+            self._errors.append(error)
 
         self._validate_positive_number(self.logging_config.log_max_line_length, "log_max_line_length")
+
+        timeout = self.count_tokens_config.timeout_seconds
+        self._validate_positive_number(timeout, "count_tokens_config.timeout_seconds")
+        if isinstance(timeout, float) and timeout == -math.inf:
+            # Negative infinity has historically produced both the range and finite-value errors.
+            self._errors.append("count_tokens_config.timeout_seconds must be finite")
+        max_inflight = self.count_tokens_config.max_inflight
+        if isinstance(max_inflight, bool) or not isinstance(max_inflight, int) or max_inflight <= 0:
+            self._errors.append("count_tokens_config.max_inflight must be a positive integer")
 
         # Validate timeout configuration
         self._validate_positive_number(self.timeout_config.request_timeout, "request_timeout")
@@ -828,6 +1545,26 @@ class CoordinatorConfig:
         self._validate_positive_number(self.timeout_config.read_timeout, "read_timeout")
         self._validate_positive_number(self.timeout_config.write_timeout, "write_timeout")
         self._validate_positive_number(self.timeout_config.keep_alive_timeout, "keep_alive_timeout")
+        self._validate_positive_number(
+            self.timeout_config.engine_client_keepalive_expiry,
+            "engine_client_keepalive_expiry",
+        )
+
+        allowed_scheduler_types = ", ".join(item.value for item in SchedulerType)
+        try:
+            self.scheduler_config.policy_plugin = normalize_policy_plugins(self.scheduler_config.policy_plugin)
+        except (TypeError, ValueError) as exc:
+            self._errors.append(str(exc))
+        if not isinstance(self.scheduler_config.prefill_scheduler_type, SchedulerType):
+            self._errors.append(f"prefill_scheduler_type must be one of: {allowed_scheduler_types}")
+        if not isinstance(self.scheduler_config.decode_scheduler_type, SchedulerType):
+            self._errors.append(f"decode_scheduler_type must be one of: {allowed_scheduler_types}")
+        self._validate_dynamic_bucket_config()
+        if self.scheduler_config.decode_scheduler_type == SchedulerType.KV_CACHE_AFFINITY:
+            logger.warning(
+                "decode_scheduler_type=kv_cache_affinity is ignored for decode instance selection; "
+                "decode still uses load_balance"
+            )
 
         # Validate exception configuration
         self._validate_positive_number(self.exception_config.max_retry, "max_retry", allow_zero=True)
@@ -839,6 +1576,10 @@ class CoordinatorConfig:
             )
         self._validate_positive_number(self.exception_config.retry_delay, "retry_delay")
         self._validate_positive_number(self.exception_config.first_token_timeout, "first_token_timeout")
+        self._validate_positive_number(
+            self.exception_config.decode_first_token_timeout,
+            "decode_first_token_timeout",
+        )
         self._validate_positive_number(self.exception_config.infer_timeout, "infer_timeout")
         self._validate_positive_number(self.exception_config.connect_timeout, "connect_timeout", allow_zero=True)
         self._validate_positive_number(
@@ -850,18 +1591,129 @@ class CoordinatorConfig:
         # Validate tracer_config configuration
         self._validate_positive_number(self.tracer_config.root_sampling_rate, "root_sampling_rate")
         self._validate_positive_number(self.tracer_config.remote_parent_sampled, "remote_parent_sampled")
-        self._validate_positive_number(self.tracer_config.remote_parent_not_sampled, "remote_parent_not_sampled")
+        # 0 means the child span is never recorded when its parent was not sampled.
+        self._validate_positive_number(
+            self.tracer_config.remote_parent_not_sampled, "remote_parent_not_sampled", allow_zero=True
+        )
         self._validate_positive_number(self.tracer_config.local_parent_sampled, "local_parent_sampled")
-        self._validate_positive_number(self.tracer_config.local_parent_not_sampled, "local_parent_not_sampled")
+        self._validate_positive_number(
+            self.tracer_config.local_parent_not_sampled, "local_parent_not_sampled", allow_zero=True
+        )
 
         # Validate HTTP configuration
         self._validate_port_range(self.api_config.coordinator_api_infer_port, "coordinator_api_infer_port")
         self._validate_port_range(self.api_config.coordinator_api_mgmt_port, "coordinator_api_mgmt_port")
+        if self.discover_registered_model:
+            self._validate_port_range(self.api_config.coordinator_obs_port, "coordinator_obs_port")
         self._validate_positive_number(
             self.inference_workers_config.num_workers,
             "num_workers",
         )
         self._validate_worker_metaserver_ports()
+
+        if not isinstance(self.inference_workers_config.normalize_http_errors, bool):
+            self._errors.append("inference_workers_config.normalize_http_errors must be a boolean")
+
+        self._validate_ip_or_hostname(self.render_config.endpoint.host, "render_config.endpoint.host")
+        self._validate_port_range(self.render_config.endpoint.port, "render_config.endpoint.port")
+        self._validate_positive_number(self.render_config.timeout_ms, "render_config.timeout_ms")
+        if not isinstance(self.render_config.enable, bool):
+            self._errors.append("render_config.enable must be a bool")
+        if self.render_config.backend not in ("rust", "python"):
+            self._errors.append("render_config.backend must be 'rust' or 'python'")
+        if (
+            self.render_config.enable
+            and self.render_config.backend == "rust"
+            and self.render_config.enable_token_only_decode is True
+        ):
+            self._errors.append(
+                "Rust Render has no Derender; enable_token_only_decode=true requires render_config.backend='python'"
+            )
+        if not isinstance(self.render_config.enable_token_only_decode, bool):
+            self._errors.append("render_config.enable_token_only_decode must be a bool")
+        if not isinstance(self.render_config.image_name, str):
+            self._errors.append("render_config.image_name must be a string")
+        elif self.render_config.image_name and not self.render_config.image_name.strip():
+            self._errors.append("render_config.image_name cannot contain only whitespace")
+        if not isinstance(self.render_config.launch_args, dict):
+            self._errors.append("render_config.launch_args must be an object")
+
+        obfuscation = self.token_obfuscation_config
+        if not isinstance(obfuscation.enable, bool):
+            self._errors.append("token_obfuscation_config.enable must be a bool")
+        if obfuscation.enable and not self.render_config.enable:
+            self._errors.append("token_obfuscation_config requires render_config.enable=true")
+        if obfuscation.enable and not self.render_config.enable_token_only_decode:
+            self._errors.append("token_obfuscation_config requires render_config.enable_token_only_decode=true")
+        if not isinstance(obfuscation.vocab_size, int) or isinstance(obfuscation.vocab_size, bool):
+            self._errors.append("token_obfuscation_config.vocab_size must be an integer")
+        elif obfuscation.vocab_size < 0:
+            self._errors.append("token_obfuscation_config.vocab_size must not be negative")
+        elif obfuscation.enable and obfuscation.vocab_size == 0:
+            # Unset vocab_size is read from the served model directory (config.json).
+            reason = self._obfuscation_model_path_issue(obfuscation.model_path)
+            if reason:
+                self._errors.append(
+                    "token_obfuscation_config.vocab_size must be explicitly configured or resolvable from the "
+                    f"served model directory: {reason}"
+                )
+        white_list = obfuscation.token_white_list
+        if not isinstance(white_list, list) or any(
+            not isinstance(token_id, int) or isinstance(token_id, bool) or token_id < 0 for token_id in white_list
+        ):
+            self._errors.append("token_obfuscation_config.token_white_list must contain non-negative integer token ids")
+        elif obfuscation.enable and not white_list:
+            self._errors.append(
+                "token_obfuscation_config.token_white_list must be explicitly configured when obfuscation is enabled"
+            )
+        elif obfuscation.vocab_size > 0 and any(token_id >= obfuscation.vocab_size for token_id in white_list):
+            self._errors.append(
+                "token_obfuscation_config.token_white_list must contain integer token ids within vocab_size"
+            )
+        if not isinstance(obfuscation.seed_content, str):
+            self._errors.append("token_obfuscation_config.seed_content must be a string")
+        elif obfuscation.enable and not obfuscation.seed_content:
+            self._errors.append(
+                "token_obfuscation_config.seed_content must be explicitly configured when obfuscation is enabled"
+            )
+
+        if obfuscation.enable:
+            image = obfuscation.image_config
+            if not isinstance(image.enable, bool):
+                self._errors.append("token_obfuscation_config.image_config.enable must be a bool")
+            if image.enable and not self.render_config.enable:
+                self._errors.append("token_obfuscation_config.image_config requires render_config.enable=true")
+            if image.enable and not self.render_config.enable_token_only_decode:
+                self._errors.append(
+                    "token_obfuscation_config.image_config requires render_config.enable_token_only_decode=true"
+                )
+            unset_geometry = []
+            for field_name in IMAGE_OBFUSCATION_GEOMETRY_FIELDS:
+                value = getattr(image, field_name)
+                field_path = f"token_obfuscation_config.image_config.{field_name}"
+                if not isinstance(value, int) or isinstance(value, bool):
+                    self._errors.append(f"{field_path} must be an integer")
+                elif value < 0:
+                    self._errors.append(f"{field_path} must not be negative")
+                elif value == 0:
+                    unset_geometry.append(field_name)
+            if image.enable and unset_geometry:
+                # Unset fields are read from the served weights directory; without one they must be given.
+                reason = self._obfuscation_model_path_issue(image.model_path)
+                if reason:
+                    self._errors.append(
+                        "token_obfuscation_config.image_config requires explicit geometry "
+                        f"({', '.join(unset_geometry)}) or a readable served model directory: {reason}"
+                    )
+            if (
+                image.enable
+                and image.longest_edge > 0
+                and image.shortest_edge > 0
+                and image.longest_edge < image.shortest_edge
+            ):
+                self._errors.append(
+                    "token_obfuscation_config.image_config.longest_edge must be greater than or equal to shortest_edge"
+                )
 
         # Validate scheduler score configuration
         self._validate_positive_number(
@@ -905,6 +1757,32 @@ class CoordinatorConfig:
             "kv_affinity.w_disk",
             allow_zero=True,
         )
+        self._validate_positive_number(
+            affinity.w_cpu_remote,
+            "kv_affinity.w_cpu_remote",
+            allow_zero=True,
+        )
+        self._validate_positive_number(
+            affinity.w_disk_remote,
+            "kv_affinity.w_disk_remote",
+            allow_zero=True,
+        )
+        self._validate_positive_number(
+            affinity.hit_rate_threshold,
+            "kv_affinity.hit_rate_threshold",
+            allow_zero=True,
+        )
+        if (
+            isinstance(affinity.hit_rate_threshold, (int, float))
+            and not isinstance(affinity.hit_rate_threshold, bool)
+            and affinity.hit_rate_threshold > 1.0
+        ):
+            self._errors.append(f"kv_affinity.hit_rate_threshold must be in [0, 1], got {affinity.hit_rate_threshold}")
+        self._validate_positive_number(
+            self.scheduler_config.dp_stats_window,
+            "scheduler_config.dp_stats_window",
+            allow_zero=True,
+        )
         if affinity.mode not in KV_AFFINITY_MODES:
             self._errors.append(f"kv_affinity.mode must be one of {KV_AFFINITY_MODES}, got {affinity.mode!r}")
         if self.context_budget_mode not in CONTEXT_BUDGET_MODES:
@@ -928,11 +1806,26 @@ class CoordinatorConfig:
                 self._errors.append("aigw.p_max_seqlen or aigw.d_max_seqlen is required when context_budget_mode='on'")
 
         # Validate kv-conductor query wire encoding
+        conductor = self.scheduler_config.kv_conductor_config
+        if conductor.identity_mode not in ("legacy", "v1"):
+            self._errors.append("kv_conductor_config.identity_mode must be legacy or v1")
         valid_query_encodings = ["msgpack", "json"]
         query_encoding = self.scheduler_config.kv_conductor_config.query_encoding
         if query_encoding not in valid_query_encodings:
             self._errors.append(
                 f"kv_conductor_config.query_encoding must be one of {valid_query_encodings}, got {query_encoding!r}"
+            )
+
+        def _positive_number(value: object) -> bool:
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
+
+        if not isinstance(conductor.global_hit, bool):
+            self._errors.append("kv_conductor_config.global_hit must be a boolean")
+        elif not conductor.global_hit and (
+            _positive_number(affinity.w_cpu_remote) or _positive_number(affinity.w_disk_remote)
+        ):
+            self._errors.append(
+                "kv_conductor_config.global_hit=false conflicts with a positive kv_affinity.w_cpu_remote/w_disk_remote"
             )
 
         # Validate host address
@@ -943,6 +1836,45 @@ class CoordinatorConfig:
         self._validate_positive_number(self.rate_limit_config.window_size, "window_size")
         if self.rate_limit_config.max_request_body_size < 0:
             self._errors.append("max_request_body_size cannot be negative")
+        if not 0 <= self.rate_limit_config.priority_reserve_ratio <= 0.9:
+            self._errors.append("rate_limit_config.priority_reserve_ratio must be in range [0, 0.9]")
+
+        # Validate soft-priority admission configuration (Agent Hint Phase 3)
+        if self.scheduler_config.priority_load_threshold < 0:
+            self._errors.append("scheduler_config.priority_load_threshold cannot be negative")
+        if self.scheduler_config.priority_admission_level < 0:
+            self._errors.append("scheduler_config.priority_admission_level cannot be negative")
+        if self.scheduler_config.affinity_load_gate_ratio < 0:
+            self._errors.append("scheduler_config.affinity_load_gate_ratio cannot be negative")
+
+        # Validate agent_status out-of-band channel (Agent Hint Phase 4)
+        if self.agent_status_config.session_ttl_s <= 0:
+            self._errors.append("agent_status_config.session_ttl_s must be positive")
+        if self.agent_status_config.max_sessions <= 0:
+            self._errors.append("agent_status_config.max_sessions must be positive")
+        # KVC lifecycle: thresholds are 0-disabled, everything else must be positive.
+        if self.kvc_lifecycle_config.manage_timeout_s <= 0:
+            self._errors.append("kvc_lifecycle_config.manage_timeout_s must be positive")
+        if self.kvc_lifecycle_config.queue_size <= 0:
+            self._errors.append("kvc_lifecycle_config.queue_size must be positive")
+        if self.kvc_lifecycle_config.idle_offload_s < 0:
+            self._errors.append("kvc_lifecycle_config.idle_offload_s cannot be negative")
+        if self.kvc_lifecycle_config.idle_evict_s < 0:
+            self._errors.append("kvc_lifecycle_config.idle_evict_s cannot be negative")
+        if (
+            self.kvc_lifecycle_config.idle_offload_s > 0
+            and self.kvc_lifecycle_config.idle_evict_s > 0
+            and self.kvc_lifecycle_config.idle_evict_s < self.kvc_lifecycle_config.idle_offload_s
+        ):
+            self._errors.append("kvc_lifecycle_config.idle_evict_s must be >= idle_offload_s")
+        if not 0.0 <= self.kvc_lifecycle_config.offload_kv_usage_high_water <= 1.0:
+            self._errors.append("kvc_lifecycle_config.offload_kv_usage_high_water must be in [0, 1]")
+        # WP-E2: a strict channel enabled without credentials is a misconfig
+        # (every strict_priority would be stripped at the entry gate).
+        if self.strict_priority_config.enabled and not [
+            t for t in self.strict_priority_config.tokens if isinstance(t, str) and t.strip()
+        ]:
+            self._errors.append("strict_priority_config.tokens must contain at least one non-empty token when enabled")
 
         if not (100 <= self.rate_limit_config.error_status_code <= 599):
             self._errors.append("error_status_code must be in range 100-599")
@@ -962,6 +1894,20 @@ class CoordinatorConfig:
 
         # Validate Prometheus metrics configuration
         self._validate_positive_number(self.prometheus_metrics_config.reuse_time, "reuse_time")
+        self._validate_capacity_planning()
+
+        # Validate unified profiling configuration
+        if not isinstance(self.profiling_config.enable, bool):
+            self._errors.append("profiling_config.enable must be a bool")
+        self._validate_positive_number(
+            self.profiling_config.request_timeout_seconds,
+            "profiling_config.request_timeout_seconds",
+        )
+        max_targets = self.profiling_config.max_targets
+        if isinstance(max_targets, bool) or not isinstance(max_targets, int):
+            self._errors.append("profiling_config.max_targets must be an integer")
+        elif max_targets < 1:
+            self._errors.append("profiling_config.max_targets must be greater than 0")
 
         # Validate standby configuration
         self._validate_positive_number(
@@ -982,7 +1928,6 @@ class CoordinatorConfig:
         # Validate ETCD configuration
         self._validate_port_range(self.etcd_config.etcd_port, "etcd_port")
         self._validate_positive_number(self.etcd_config.etcd_timeout, "etcd_timeout")
-        self._validate_ip_or_hostname(self.etcd_config.etcd_host, "etcd_host")
 
         # Validate precision_detection_config (fields always validated for positive values)
         self._validate_positive_number(
@@ -1006,8 +1951,14 @@ class CoordinatorConfig:
             self.precision_detection_config.probe_timeout_seconds, "precision_detection_config.probe_timeout_seconds"
         )
 
-        # Note: TLS certificate file validation is handled by the TLS configuration's check_files flag
-        # and is performed during TLS handshake, not during configuration validation
+        # Validate circuit_config (self circuit breaker)
+        self._validate_positive_number(self.circuit_config.failure_threshold, "circuit_config.failure_threshold")
+        self._validate_positive_number(self.circuit_config.base_timeout_s, "circuit_config.base_timeout_s")
+        self._validate_positive_number(self.circuit_config.max_timeout_s, "circuit_config.max_timeout_s")
+        if self.circuit_config.base_timeout_s > self.circuit_config.max_timeout_s:
+            self._errors.append("circuit_config.base_timeout_s must be <= circuit_config.max_timeout_s")
+
+        # CertUtil checks certificate paths and files when creating an SSL context.
 
         # Validate API key configuration
         if self.api_key_config.enable_api_key:
@@ -1035,7 +1986,9 @@ class CoordinatorConfig:
         return reload_dataclass_config_from_json(
             self,
             self.from_json,
-            skip=frozenset({"worker_index", "worker_metaserver_port"}),
+            skip=frozenset(
+                {"worker_index", "worker_metaserver_port", "runtime_guard_enabled", "discover_registered_model"}
+            ),
             skip_private=True,
         )
 
@@ -1048,12 +2001,19 @@ class CoordinatorConfig:
         # Remove internal fields that shouldn't be in the output
         config_dict.pop("config_path", None)
         config_dict.pop("last_modified", None)
+        # Derived from the engine sections on load; never part of the public configuration surface
+        config_dict.pop("engine_model_paths", None)
+        config_dict.pop("request_model_map", None)
+        config_dict.pop("vllm_model_names", None)
+        config_dict.pop("runtime_guard_enabled", None)
+        config_dict.pop("discover_registered_model", None)
 
         # Convert enums to their string values for JSON serialization
-        if 'scheduler_config' in config_dict:
-            scheduler_config = config_dict['scheduler_config']
-            if 'scheduler_type' in scheduler_config and isinstance(scheduler_config['scheduler_type'], SchedulerType):
-                scheduler_config['scheduler_type'] = scheduler_config['scheduler_type'].value
+        if "scheduler_config" in config_dict:
+            scheduler_config = config_dict["scheduler_config"]
+            for key in ("prefill_scheduler_type", "decode_scheduler_type"):
+                if key in scheduler_config and isinstance(scheduler_config[key], SchedulerType):
+                    scheduler_config[key] = scheduler_config[key].value
         # Convert sets to lists for JSON serialization
         if "api_key_config" in config_dict:
             api_key_config = config_dict["api_key_config"]
@@ -1078,7 +2038,7 @@ class CoordinatorConfig:
         """Get configuration summary information"""
         separator = "=" * 80
         title = " " * 20 + "Coordinator Configuration Summary"
-        etcd_host = self.etcd_config.etcd_host
+        etcd_hosts = ", ".join(self.etcd_config.etcd_hosts)
         etcd_port = self.etcd_config.etcd_port
         etcd_timeout = self.etcd_config.etcd_timeout
         master_standby_check_interval = self.standby_config.master_standby_check_interval
@@ -1116,7 +2076,8 @@ class CoordinatorConfig:
             f"    └─ Observability Port:  {self.api_config.coordinator_obs_port}\n"
             "\n"
             "  Scheduler Configuration:\n"
-            f"    ├─ Scheduler Type:             {self.scheduler_config.scheduler_type.value}\n"
+            f"    ├─ Prefill Scheduler Type:     {self.scheduler_config.prefill_scheduler_type.value}\n"
+            f"    ├─ Decode Scheduler Type:      {self.scheduler_config.decode_scheduler_type.value}\n"
             f"    ├─ Endpoint Instance Weight:   {self.scheduler_config.endpoint_instance_score_weight}\n"
             f"    ├─ KV Affinity Mode:           {self.scheduler_config.kv_affinity.mode}\n"
             f"    ├─ KV Affinity Load Weight:    {self.scheduler_config.kv_affinity.load_weight}\n"
@@ -1124,6 +2085,8 @@ class CoordinatorConfig:
             f"    ├─ KV Affinity W NPU:          {self.scheduler_config.kv_affinity.w_npu}\n"
             f"    ├─ KV Affinity W CPU:          {self.scheduler_config.kv_affinity.w_cpu}\n"
             f"    ├─ KV Affinity W Disk:         {self.scheduler_config.kv_affinity.w_disk}\n"
+            f"    ├─ KV Affinity Hit Rate:       {self.scheduler_config.kv_affinity.hit_rate_threshold}\n"
+            f"    ├─ DP Stats Window:            {self.scheduler_config.dp_stats_window}s\n"
             f"    └─ Context Budget Mode:        {self.context_budget_mode}\n"
             "\n"
             "  Multiprocess (Inference Workers):\n"
@@ -1142,7 +2105,7 @@ class CoordinatorConfig:
             "  High Availability:\n"
             f"    ├─ ETCD:\n"
             f"    │   ├─ Persistence:       {'Enabled' if self.etcd_config.enable_etcd_persistence else 'Disabled'}\n"
-            f"    │   ├─ Host:              {etcd_host}\n"
+            f"    │   ├─ Hosts:             {etcd_hosts}\n"
             f"    │   ├─ Port:              {etcd_port}\n"
             f"    │   └─ Timeout:           {etcd_timeout} seconds\n"
             f"    └─ Master/Standby:      {'Enabled' if self.standby_config.enable_master_standby else 'Disabled'}\n"
@@ -1155,12 +2118,156 @@ class CoordinatorConfig:
             f"{separator}"
         )
 
+    def _validate_dynamic_bucket_config(self) -> None:
+        """Reject invalid bucket tunables before scheduler workers are created."""
+        config = self.scheduler_config
+        boundaries = config.dynamic_bucket_boundaries
+        medians = config.dynamic_bucket_medians
+        counts = config.dynamic_bucket_counts
+        length_scales = config.dynamic_bucket_length_scales
+        load_scales = config.dynamic_bucket_load_scales
+        if boundaries is None:
+            boundaries = []
+        if medians is None:
+            medians = []
+        if counts is None:
+            counts = []
+        if length_scales is None:
+            length_scales = []
+        if load_scales is None:
+            load_scales = []
+        if not isinstance(boundaries, list):
+            self._errors.append("scheduler_config.dynamic_bucket_boundaries must be a list of integers")
+            return
+        if not boundaries:
+            self._errors.append("scheduler_config.dynamic_bucket_boundaries must not be empty")
+            return
+        if not isinstance(medians, list):
+            self._errors.append("scheduler_config.dynamic_bucket_medians must be a list of integers")
+            medians = []
+        if not isinstance(counts, list):
+            self._errors.append("scheduler_config.dynamic_bucket_counts must be a list of integers")
+            counts = []
+        if not isinstance(length_scales, list):
+            self._errors.append("scheduler_config.dynamic_bucket_length_scales must be a list of numbers")
+            length_scales = []
+        if not isinstance(load_scales, list):
+            self._errors.append("scheduler_config.dynamic_bucket_load_scales must be a list of numbers")
+            load_scales = []
+
+        self._validate_multi_bucket_layout(boundaries, medians, counts, length_scales, load_scales)
+
+    def _validate_multi_bucket_layout(
+        self,
+        boundaries: list,
+        medians: list,
+        counts: list,
+        length_scales: list,
+        load_scales: list,
+    ) -> None:
+        """Validate the N-bucket boundaries and their aligned medians/counts/scales."""
+        bucket_total = len(boundaries) + 1
+        previous_boundary = 0
+        valid_boundaries = True
+        for index, boundary in enumerate(boundaries):
+            if isinstance(boundary, bool) or not isinstance(boundary, int) or boundary <= previous_boundary:
+                self._errors.append(
+                    "scheduler_config.dynamic_bucket_boundaries"
+                    f"[{index}] must be a positive integer greater than the previous boundary"
+                )
+                valid_boundaries = False
+                continue
+            previous_boundary = boundary
+        if not valid_boundaries:
+            return
+
+        lower_bounds = [0] + boundaries
+        if medians:
+            if len(medians) != bucket_total:
+                self._errors.append(
+                    f"scheduler_config.dynamic_bucket_medians must contain one integer per bucket ({bucket_total})"
+                )
+            else:
+                previous_median = 0
+                for index, median in enumerate(medians):
+                    if isinstance(median, bool) or not isinstance(median, int):
+                        self._errors.append(f"scheduler_config.dynamic_bucket_medians[{index}] must be an integer")
+                        continue
+                    if median <= lower_bounds[index] or (
+                        not self.scheduler_config.dynamic_bucket_legacy_layout and median <= previous_median
+                    ):
+                        self._errors.append(
+                            "scheduler_config.dynamic_bucket_medians"
+                            f"[{index}] must be greater than the bucket lower bound and the previous median"
+                        )
+                        continue
+                    previous_median = median
+
+        if counts:
+            if len(counts) != bucket_total:
+                self._errors.append(
+                    f"scheduler_config.dynamic_bucket_counts must contain one integer per bucket ({bucket_total})"
+                )
+            else:
+                for index, count in enumerate(counts):
+                    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                        self._errors.append(
+                            f"scheduler_config.dynamic_bucket_counts[{index}] must be a non-negative integer"
+                        )
+
+        for name, values in (
+            ("dynamic_bucket_length_scales", length_scales),
+            ("dynamic_bucket_load_scales", load_scales),
+        ):
+            if not values:
+                continue
+            if len(values) != bucket_total:
+                self._errors.append(f"scheduler_config.{name} must contain one number per bucket ({bucket_total})")
+                continue
+            for index, value in enumerate(values):
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    self._errors.append(f"scheduler_config.{name}[{index}] must be a number")
+                elif value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
+                    self._errors.append(f"scheduler_config.{name}[{index}] must be finite and greater than 0")
+
     def _validate_positive_number(self, value: float | int, field_name: str, allow_zero: bool = False) -> None:
         """Validate that a number is positive (optionally allow zero)"""
-        if allow_zero and value < 0:
-            self._errors.append(f"{field_name} cannot be negative")
-        elif not allow_zero and value <= 0:
-            self._errors.append(f"{field_name} must be greater than 0")
+        if error := validate_positive(value, field_name, allow_zero=allow_zero):
+            self._errors.append(error)
+
+    def _validate_capacity_planning(self) -> None:
+        """Validate capacity_planning ranges at load time.
+
+        Mirrors CapacityPlanner's PlannerConfig.__post_init__ checks so an
+        invalid value fails fast at config load instead of surfacing as a
+        per-collection-cycle planner error.
+        """
+        prefix = "prometheus_metrics_config.capacity_planning"
+        cp = self.prometheus_metrics_config.capacity_planning
+
+        def fraction(field_name: str, value: float) -> None:
+            if not 0.0 < value <= 1.0:
+                self._errors.append(f"{prefix}.{field_name} must be in (0, 1], got {value}")
+
+        fraction("target_utilization", cp.target_utilization)
+        fraction("kv_target_utilization", cp.kv_target_utilization)
+        fraction("ema_alpha", cp.ema_alpha)
+        fraction("pd_ratio_smooth_alpha", cp.pd_ratio_smooth_alpha)
+        if not 0.0 <= cp.capacity_decay < 1.0:
+            self._errors.append(f"{prefix}.capacity_decay must be in [0, 1), got {cp.capacity_decay}")
+        self._validate_positive_number(
+            cp.prefill_tps_capacity_prior, f"{prefix}.prefill_tps_capacity_prior", allow_zero=True
+        )
+        self._validate_positive_number(
+            cp.decode_tps_capacity_prior, f"{prefix}.decode_tps_capacity_prior", allow_zero=True
+        )
+        if cp.capacity_window_cycles < 1:
+            self._errors.append(f"{prefix}.capacity_window_cycles must be >= 1, got {cp.capacity_window_cycles}")
+        if not 0.0 < cp.pd_ratio_min <= cp.pd_ratio_max:
+            self._errors.append(
+                f"{prefix} requires 0 < pd_ratio_min <= pd_ratio_max, "
+                f"got pd_ratio_min={cp.pd_ratio_min}, pd_ratio_max={cp.pd_ratio_max}"
+            )
 
     def _validate_worker_metaserver_ports(self) -> None:
         """Allow 0 (disabled); otherwise each worker port must fit in 1-65535."""
@@ -1176,8 +2283,8 @@ class CoordinatorConfig:
 
     def _validate_port_range(self, port: int, field_name: str) -> None:
         """Validate that a port number is in valid range (1-65535)"""
-        if not (1 <= port <= 65535):
-            self._errors.append(f"{field_name} must be in range 1-65535")
+        if error := validate_port(port, field_name):
+            self._errors.append(error)
 
     def _validate_ip_or_hostname(self, value: str, field_name: str) -> None:
         """Validate that a string is a valid IP address or hostname"""

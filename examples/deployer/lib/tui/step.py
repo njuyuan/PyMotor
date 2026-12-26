@@ -26,8 +26,12 @@ import subprocess
 import sys
 import threading
 import time
+from typing import TYPE_CHECKING
 
-from tqdm import tqdm
+if TYPE_CHECKING:
+    from tqdm import tqdm
+
+import lib.constant as C
 
 
 def _detect_cmd(name: str, fallback: str) -> str:
@@ -53,9 +57,11 @@ KEY_STEPS = {
     'NodeManagerAPI server is ready': 10,
     'vllm serve': 20,
     'Loading safetensors': 30,
+    'Multi-thread loading shards': 30,
     'Loading model weights': 80,
     'Graph capturing finished': 90,
     'EndpointStatus.INITIAL to EndpointStatus.NORMAL': 100,
+    'EndpointStatus.WAIT2START to EndpointStatus.NORMAL': 100,
 }
 
 
@@ -70,7 +76,7 @@ def parse_log_line(line: str) -> int:
     for step_name, step_value in KEY_STEPS.items():
         if step_name not in line:
             continue
-        if step_name == 'Loading safetensors':
+        if step_name in ('Loading safetensors', 'Multi-thread loading shards'):
             percent_match = re.search(r'(\d+)%', line)
             if percent_match:
                 return int(int(percent_match.group(1)) / SAFETENSORS_WEIGHT + step_value)
@@ -168,6 +174,11 @@ class VLLMProgressMonitor:
         incremental progress.  In tqdm mode creates a tqdm progress bar.
         """
         if self._use_tqdm:
+            try:
+                from tqdm import tqdm  # pylint: disable=import-outside-toplevel
+            except ImportError:
+                print(f"[{pod_name}] tqdm is not installed, progress bar disabled. Install with: pip install tqdm")
+                return
             pbar = tqdm(
                 total=PROGRESS_TOTAL,
                 desc="vLLM start step",
@@ -252,7 +263,6 @@ class VLLMProgressMonitor:
         exit.
         """
         if self._use_tqdm:
-            print("")
             print("━" * SEPARATOR_WIDTH)
 
         thread_list = []
@@ -285,13 +295,69 @@ class VLLMProgressMonitor:
 # ------------------------------------------------------------------
 
 
-def shell_get_pod(name_space: str):
+def engine_pod_name_pattern(service: str = "") -> str:
+    """grep pattern for this deploy's Running engine pods.
+
+    ``infer_service_set`` prefixes the template root, so pods are
+    ``service2-vllm-0-prefill-0-0``. Restricting the match to that prefix also
+    ignores a sibling service already running in the same namespace. Other
+    deploy modes still use the ``vllm-`` root.
+    """
+    if service:
+        return f"^{service}-"
+    return "vllm-"
+
+
+def engine_pods(namespace: str, rbg_name: str) -> dict[str, str]:
+    """Return Running engine Pod names and UIDs; API failures remain errors."""
+    import json
+
+    executable = shutil.which("kubectl")
+    if executable is None:
+        raise FileNotFoundError("kubectl is required for RBG Pod discovery")
+    result = subprocess.run(
+        [
+            executable,
+            "get",
+            "pods",
+            "-n",
+            namespace,
+            "-l",
+            f"{C.RBG_GROUP_LABEL}={rbg_name}",
+            "-o",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    records = {}
+    for pod in json.loads(result.stdout)["items"]:
+        meta = pod["metadata"]
+        if (
+            meta.get("labels", {}).get(C.RBG_ROLE_LABEL) in {"prefill", "decode", "encode", "union"}
+            and not meta.get("deletionTimestamp")
+            and pod.get("status", {}).get("phase") == "Running"
+        ):
+            records[meta["name"]] = meta["uid"]
+    return records
+
+
+def shell_get_pod(name_space: str, rbg_name: str | None = None):
     """Get list of Running vLLM engine pods in *name_space*.
 
     Returns:
-        List of pod names, or ``None`` on error.
+        List of pod names, or ``None`` on query error. An empty RBG name is invalid.
     """
+    from lib.service_identity import service_name  # pylint: disable=import-outside-toplevel
+
+    name_pattern = engine_pod_name_pattern(service_name())
+    if rbg_name is not None and not rbg_name.strip():
+        raise ValueError("rbg_name must be nonempty; use None for legacy Pod discovery")
     try:
+        if rbg_name is not None:
+            return list(engine_pods(name_space, rbg_name))
         with (
             subprocess.Popen(
                 [CMD_KUBECTL, 'get', 'pods', '-n', name_space],
@@ -304,7 +370,7 @@ def shell_get_pod(name_space: str):
                 stdout=subprocess.PIPE,
             ) as awk_cmd,
             subprocess.Popen(
-                [CMD_GREP, 'vllm-'],
+                [CMD_GREP, name_pattern],
                 stdin=awk_cmd.stdout,
                 stdout=subprocess.PIPE,
             ) as grep_cmd,
@@ -333,7 +399,7 @@ def update_log_display(len_list_pod: int, pod_num: int) -> None:
 # ------------------------------------------------------------------
 
 
-def start_monitor(name_space: str, pod_num: int) -> None:
+def start_monitor(name_space: str, pod_num: int, rbg_name: str | None = None) -> None:
     """Wait for pods to be ready, then start tqdm-based progress monitoring.
 
     Continuously checks for Running vLLM pods until the expected count is
@@ -343,7 +409,7 @@ def start_monitor(name_space: str, pod_num: int) -> None:
     print("━" * SEPARATOR_WIDTH)
     while True:
         time.sleep(1)
-        list_pod = shell_get_pod(name_space)
+        list_pod = shell_get_pod(name_space, rbg_name) if rbg_name is not None else shell_get_pod(name_space)
         if list_pod is None:
             continue
         update_log_display(len(list_pod), pod_num)
@@ -354,5 +420,10 @@ def start_monitor(name_space: str, pod_num: int) -> None:
         print("No running vLLM pods found")
         return
 
+    print()
+    print(
+        'Note: err:N in the progress line is the number of log lines containing "ERROR" seen so far '
+        "(it does not necessarily mean the pod failed); see the full logs for details."
+    )
     monitor = VLLMProgressMonitor(use_tqdm=True)
     monitor.start(list_pod, name_space)

@@ -16,12 +16,27 @@ __all__ = [
     "StrategyBase",
     "generate_strategy_map",
     "ScaleP2DStrategy",
-    "TokenReinferenceStrategy",
     "EngineRelaunchStrategy",
+    "EngineFastRecoveryStrategy",
+    "GenericFastRecoveryStrategy",
+    "HbmUceRecoveryStrategy",
+    "DpScaleDownStrategy",
+    "DpScaleUpStrategy",
+    "InstanceReconfigurationStrategy",
+    "NmSuicideStrategy",
+    "TokenReinferenceStrategy",
 ]
 
 from .base import StrategyBase
 from .strategy import generate_strategy_map
 from .scale_p2d import ScaleP2DStrategy
-from .token_reinference import TokenReinferenceStrategy
-from .engine_relaunch import EngineRelaunchStrategy
+from .engine_ft.engine_relaunch import EngineRelaunchStrategy
+from .engine_ft.dp_scaling import DpScaleDownStrategy, DpScaleUpStrategy
+from .reconfiguration import InstanceReconfigurationStrategy
+from .engine_ft.fast_recovery import (
+    EngineFastRecoveryStrategy,
+    GenericFastRecoveryStrategy,
+    HbmUceRecoveryStrategy,
+    TokenReinferenceStrategy,
+)
+from .nm_suicide import NmSuicideStrategy

@@ -1,12 +1,10 @@
-# pyMotor 可观测性栈 · Grafana 使用指导
+# MindIE Motor 可观测性栈 · Grafana 使用指导
 
 本指导说明栈内 Grafana 的页面设计、内置看板与数据源，并提供「如何在看板中新增其他 metrics 指标」的可复现步骤。
 
 > 服务拉起 / 停止操作见 [SERVICE_GUIDE.md](SERVICE_GUIDE.md)。
 
 前提：已按 [SERVICE_GUIDE.md](SERVICE_GUIDE.md) 拉起栈，且 `http://localhost:3000` 可访问。
-
----
 
 ## 1. 登录与访问
 
@@ -18,21 +16,20 @@
 
 登录后进入 **Dashboards** 即可看到下文的三个内置看板。
 
----
-
 ## 2. 页面设计总览
 
 ### 2.1 数据源（Datasources）
 
-数据源由 `grafana/provisioning/datasources/datasources.yml` 预置，无需手动添加：
+Docker 模式会自动预置数据源：minimal 使用 `datasources-minimal.yml`，full 使用 `datasources.yml`；
+native 模式只生成 Prometheus / Tempo 数据源，不提供 Loki。
 
-| 数据源 | UID | 地址 | 用途 |
-|--------|-----|------|------|
+| 数据源 | UID | Docker 内地址 | 用途 |
+|--------|-----|---------------|------|
 | **Prometheus** | `prometheus` | `http://prometheus:9090` | 指标查询（默认数据源） |
 | **Tempo** | `tempo` | `http://tempo:3200` | 分布式追踪（Trace） |
-| **Loki** | `loki` | `http://loki:3100` | 日志（minimal / full 均包含） |
+| **Loki** | `loki` | `http://loki:3100` | 日志（Docker minimal / full 均包含） |
 
-并已配置三者间的联动跳转：
+Docker 模式已配置三者间的联动跳转：
 
 - **Trace → Log**（Tempo `tracesToLogsV2`）：按 `service.name` / `x_request_id` 关联，时间窗口前后 5 分钟。
 - **Trace → Metrics**（Tempo `tracesToMetrics`）：按 `service.name` 关联 Prometheus。
@@ -44,7 +41,7 @@
 
 | 看板 | UID | 文件 | 内容 |
 |------|-----|------|------|
-| **pyMotor Metrics · 指标总览** | `motor-all-metrics` | `motor-all-metrics.json` | 集群概览、PD Role / Instance 分组、吞吐与延迟 |
+| **MindIE Motor Metrics · 指标总览** | `motor-all-metrics` | `motor-all-metrics.json` | 集群概览、PD Role / Instance 分组、吞吐与延迟 |
 | **KV 缓存** | `motor-kv-cache` | `motor-kv-cache.json` | vLLM KV cache 使用率、prefix cache 命中率 |
 | **引擎性能剖析** | `motor-vllm-profiling` | `motor-vllm-profiling.json` | `vllm_profiling_*` 性能剖析（显存、forward/execute/scheduler 时延等） |
 
@@ -78,8 +75,6 @@
 
 新增面板时**应复用这些变量**做标签过滤，并将变量的 `allValue` 设为 `.*`，避免标签缺失导致 No Data。「引擎性能剖析」看板另有 `$source`、`$job`、`$phase`、`$dp` 等变量，含义类似。
 
----
-
 ## 3. 验证指标是否已被采集
 
 新增看板指标前，先确认 Prometheus 已抓到目标指标，避免在 Grafana 侧反复调试。
@@ -96,8 +91,6 @@ curl -s http://localhost:9090/api/v1/targets
 ```
 
 也可在 Grafana 左侧 **Explore** 选择 Prometheus 数据源，直接输入 PromQL 验证表达式。
-
----
 
 ## 4. 在看板中新增其他 metrics 指标
 
@@ -176,17 +169,15 @@ python3 grafana/scripts/build-profiling-dashboard.py \
 
 适用于 Engine 暴露了新的 `vllm_profiling_*` 指标后，批量刷新剖析看板。
 
----
+## 5. Trace 与 Profiling 数据接入（MindIE Motor 侧）
 
-## 5. Trace 与 Profiling 数据接入（pyMotor 侧）
+要让 Tempo / profiling 面板有数据，需在 MindIE Motor 侧开启上报；**需要在拉起栈之前完成的 MindIE Motor 配置清单见 [SERVICE_GUIDE.md §1.4](SERVICE_GUIDE.md)**。本节为操作要点速查。
 
-要让 Tempo / profiling 面板有数据，需在 pyMotor 侧开启上报；**需要在拉起栈之前完成的 pyMotor 配置清单见 [SERVICE_GUIDE.md §1.4](SERVICE_GUIDE.md)**。本节为操作要点速查。
-
-> 基础指标（指标总览 / KV 缓存）无需改 pyMotor 配置即可生效；当前方案不使用 Controller metrics 接口，相关配置可忽略。
+> 基础指标（指标总览 / KV 缓存）无需改 MindIE Motor 配置即可生效；当前方案不使用 Controller metrics 接口，相关配置可忽略。
 
 ### 5.1 Tracing
 
-pyMotor 建议配置（`<obs-host>` 为观测主机，参考 `config/tracing.example.json`）：
+MindIE Motor 建议配置（`<obs-host>` 为观测主机，参考 `config/tracing.example.json`）：
 
 - Coordinator：`tracer_config.endpoint = http://<obs-host>:4318/v1/traces`
 - Engine：`engine_config.otlp-traces-endpoint = http://<obs-host>:4318/v1/traces`
@@ -216,8 +207,6 @@ ms-service-metric status  # 查看状态
 
 随后 `vllm_profiling_*` 指标会被 Prometheus 抓取，「引擎性能剖析」看板即可显示数据。
 
----
-
 ## 6. 常见问题
 
 | 现象 | 处理建议 |
@@ -226,4 +215,4 @@ ms-service-metric status  # 查看状态
 | 新增面板 No Data | 检查 PromQL 是否带了看板变量过滤；变量 `allValue` 是否为 `.*`；指标名是否含冒号（如 `vllm:*`，本栈已开启 `--enable-feature=utf8-names`）。 |
 | UI 改动刷新后丢失 | 容器只读挂载 `grafana/dashboards`，需将 JSON Model 写回源文件（第 4 节）。 |
 | 看板报 500 / 504 | Grafana 容器经外网代理访问 `prometheus` / `tempo` 超时；确认容器内 `HTTP_PROXY` 为空（详见 [SERVICE_GUIDE.md](SERVICE_GUIDE.md) 第 6 节）。 |
-| Loki 数据源不可用 | Loki 仅在 full 模式拉起，minimal 模式无 Loki。 |
+| Loki 数据源不可用 | Docker minimal / full 均包含 Loki；native 模式不提供 Loki。Docker 下可检查 `pymotor-loki` 容器与 `http://localhost:3100/ready`。 |

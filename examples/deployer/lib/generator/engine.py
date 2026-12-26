@@ -8,10 +8,13 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+from __future__ import annotations
+
 import lib.constant as C
 from lib.utils import (
     apply_node_selector_override,
     generate_unique_id,
+    get_pd_heterogeneous_chip_name,
     load_yaml,
     write_yaml,
     logger,
@@ -19,10 +22,20 @@ from lib.utils import (
     obtain_engine_instance_total,
     obtain_engine_e_instance_total,
     apply_volcano_queue_annotations,
+    get_config_key,
+    apply_template_spec,
+    resolve_workload_image,
+    read_json,
 )
+from lib.container_ipc import apply_k8s_host_ipc, host_ipc_enabled
+from lib.runtime_env import needs_memcache_provider_lock
 from lib.generator import k8s_utils
-from lib.generator.k8s_utils import set_engine_base_name, modify_sp_block_num
+from lib.generator.k8s_utils import set_engine_base_name, modify_sp_block_num, apply_additional_labels_annotations
 from lib.generator.storage import apply_storage_volumes, apply_dshm_size
+from lib.a5_host_nic import (
+    env_file_requests_a5_host_nic_overlay,
+    env_file_requests_a5_ubg_host_network,
+)
 
 
 def _pop_ring_controller_atlas_from_labels(labels):
@@ -31,26 +44,33 @@ def _pop_ring_controller_atlas_from_labels(labels):
 
 
 def _apply_a5_schedule_policy_annotation(template_metadata, hardware_type):
-    policy = C.A5_SCHEDULE_POLICY_BY_ACCELERATOR_TYPE.get(hardware_type)
-    if policy is None:
-        raise ValueError(
-            f"No huawei.com/schedule_policy mapping for A5 hardware_type '{hardware_type}'. "
-            f"Supported accelerator-type values: {list(C.A5_SCHEDULE_POLICY_BY_ACCELERATOR_TYPE.keys())}"
-        )
-    template_metadata.setdefault(C.ANNOTATIONS, {})[C.HUAWEI_SCHEDULE_POLICY_ANNOTATION] = policy
+    template_metadata.setdefault(C.ANNOTATIONS, {})[C.HUAWEI_SCHEDULE_POLICY_ANNOTATION] = C.A5_SCHEDULE_POLICY
     logger.info(
         "Applied A5 annotation %s=%s for hardware_type=%s",
         C.HUAWEI_SCHEDULE_POLICY_ANNOTATION,
-        policy,
+        C.A5_SCHEDULE_POLICY,
         hardware_type,
     )
 
 
-def _append_a5_host_path_volumes(pod_spec, container):
+def _append_a5_host_path_volumes(pod_spec, container, *, host_nic_overlay, auto_gen_hccl_root_info, provider_lock):
+    """Mount the host paths required by this A5 engine."""
     existing_volume_names = {volume[C.NAME] for volume in pod_spec.get(C.VOLUMES, []) if C.NAME in volume}
     existing_mount_names = {mount[C.NAME] for mount in container.get(C.VOLUME_MOUNTS, []) if C.NAME in mount}
-    for volume_def in C.A5_HOST_PATH_VOLUMES:
+    volume_defs = list(C.A5_HOST_PATH_VOLUMES)
+    if provider_lock:
+        volume_defs.append(
+            {C.NAME: "memcache-provider", C.PATH: C.A5_MEMCACHE_PROVIDER_DIR, "type": "DirectoryOrCreate"}
+        )
+    # Opt-in only: UBOE/UBG (AGRC protocol_desc). roce:device does not opt in.
+    # UBOE/UB must not mount hixlep; that path builds endpoints for the wrong cards.
+    if host_nic_overlay:
+        volume_defs = [item for item in volume_defs if item.get(C.NAME) != "hixlep"]
+        volume_defs.extend(C.A5_HOST_PATH_VOLUMES_HOST_NIC)
+    for volume_def in volume_defs:
         volume_name = volume_def[C.NAME]
+        if auto_gen_hccl_root_info and volume_name == "hccl-rootinfo":
+            continue
         if volume_name not in existing_volume_names:
             host_path_source = {C.PATH: volume_def[C.PATH]}
             host_path_type = volume_def.get("type")
@@ -65,43 +85,121 @@ def _append_a5_host_path_volumes(pod_spec, container):
             existing_mount_names.add(volume_name)
 
 
+def update_host_ipc_from_env(env_config_path: str | None) -> None:
+    """Refresh engine mount and IPC settings for each deployment or scaling operation."""
+    k8s_utils.g_host_ipc_enabled = False
+    env_config = read_json(env_config_path) if env_config_path else {}
+    k8s_utils.g_engine_env_config = env_config
+    k8s_utils.g_host_ipc_enabled = host_ipc_enabled(env_config)
+
+
+def update_a5_host_nic_overlay_from_env(env_config_path):
+    """Read env.json and set overlay / UBG hostNetwork flags for YAML generation."""
+    enabled = env_file_requests_a5_host_nic_overlay(env_config_path)
+    ubg = env_file_requests_a5_ubg_host_network(env_config_path)
+    k8s_utils.g_a5_host_nic_overlay = enabled
+    # UBG needs hostNetwork (Docker --net=host). UBOE stays on CNI (!1050).
+    k8s_utils.g_a5_ubg_host_network = bool(enabled and ubg)
+    logger.info(
+        "A5 host-nic overlay (AGRC protocol_desc uboe/ub_ctp/ub_rtp:device): %s, UBG hostNetwork (ub_rtp:device): %s",
+        enabled,
+        k8s_utils.g_a5_ubg_host_network,
+    )
+    return enabled
+
+
 def apply_a5_dns_config(pod_spec, deploy_config):
     """Lower ndots so cluster FQDNs resolve directly without corporate search suffixes."""
     hardware_type = deploy_config.get(C.HARDWARE_TYPE) if deploy_config else None
-    if hardware_type not in C.HARDWARE_TYPE_950I_A5:
+    if hardware_type not in C.HARDWARE_TYPE_A5 and hardware_type not in C.HARDWARE_TYPE_A3:
         return
     pod_spec[C.DNS_CONFIG] = {C.DNS_OPTIONS: [{C.NAME: C.A5_DNS_NDOTS_OPTION, C.VALUE: C.A5_DNS_NDOTS_VALUE}]}
     logger.info(
-        "Applied A5 dnsConfig %s=%s for hardware_type=%s",
+        "Applied dnsConfig %s=%s for hardware_type=%s",
         C.A5_DNS_NDOTS_OPTION,
         C.A5_DNS_NDOTS_VALUE,
         hardware_type,
     )
 
 
-def apply_a5_engine_pod_config(pod_spec, container, deploy_config):
-    """Apply A5-specific pod network and hostPath settings to engine pods."""
+def apply_a5_engine_pod_config(
+    pod_spec,
+    container,
+    deploy_config,
+    *,
+    host_nic_overlay=None,
+    ubg_host_network=None,
+    user_config=None,
+    role=None,
+    env_config=None,
+):
+    """Apply A5-specific pod network and hostPath settings to engine pods.
+
+    Main path (default): base hostPath + dns ndots only — same as before.
+    Opt-in overlay when env.json AGRC protocol_desc is uboe/ub_ctp/ub_rtp:device:
+    extra mounts and privileged.
+    UBOE keeps the CNI address (!1050 / #682). Same-host UBG (ub_rtp:device)
+    additionally sets hostNetwork, matching verified Docker --net=host.
+    """
     hardware_type = deploy_config.get(C.HARDWARE_TYPE) if deploy_config else None
-    if hardware_type not in C.HARDWARE_TYPE_950I_A5:
+    if hardware_type not in C.HARDWARE_TYPE_A5 and hardware_type not in C.HARDWARE_TYPE_A3:
         return
-    _append_a5_host_path_volumes(pod_spec, container)
+    if hardware_type in C.HARDWARE_TYPE_A5:
+        if host_nic_overlay is None:
+            host_nic_overlay = k8s_utils.g_a5_host_nic_overlay
+        if ubg_host_network is None:
+            ubg_host_network = k8s_utils.g_a5_ubg_host_network
+        auto_gen_hccl_root_info = deploy_config.get("auto_gen_hccl_root_info", False)
+        if not isinstance(auto_gen_hccl_root_info, bool):
+            raise ValueError("motor_deploy_config.auto_gen_hccl_root_info must be a boolean")
+        _append_a5_host_path_volumes(
+            pod_spec,
+            container,
+            host_nic_overlay=host_nic_overlay,
+            auto_gen_hccl_root_info=auto_gen_hccl_root_info,
+            provider_lock=needs_memcache_provider_lock(
+                user_config or {},
+                k8s_utils.g_engine_env_config if env_config is None else env_config,
+                role,
+                container_env=container.get(C.ENV, ()),
+            ),
+        )
+        if host_nic_overlay:
+            # Required for Ascend950 TsdOpen/set_device (same as verified Docker --privileged).
+            sec = container.setdefault(C.SECURITY_CONTEXT, {})
+            sec[C.PRIVILEGED] = True
+            sec["allowPrivilegeEscalation"] = True
+            if ubg_host_network:
+                # ub_rtp:device looks up physical cards in the host netns.
+                pod_spec[C.HOST_NETWORK] = True
+                pod_spec[C.DNS_POLICY] = C.DNS_POLICY_CLUSTER_FIRST_WITH_HOST_NET
+                _ensure_a5_ubg_host_nic_env(container)
+                logger.info("Applied A5 UBG hostNetwork (ub_rtp:device)")
+            logger.info("Applied A5 host-nic overlay (AGRC protocol_desc)")
     apply_a5_dns_config(pod_spec, deploy_config)
-    logger.info("Applied A5 engine pod config for hardware_type=%s", hardware_type)
+    logger.info("Applied engine pod config for hardware_type=%s", hardware_type)
 
 
-def _apply_a5_inferservice_id_label(template_metadata, deploy_config, hardware_type):
-    if hardware_type not in ("850-SuperPod-Atlas-8", "950-SuperPod-Atlas-8"):
-        return
-    job_id = deploy_config.get(C.CONFIG_JOB_ID) if deploy_config else None
-    if not job_id:
-        logger.warning("job_id is missing in deploy config, skip applying A5 label %s", C.INFERSERVICE_ID_LABEL)
-        return
-    template_metadata.setdefault(C.LABELS, {})[C.INFERSERVICE_ID_LABEL] = job_id
+def _ensure_a5_ubg_host_nic_env(container):
+    """Inject HCCL_IF_IP from hostIP for UBG hostNetwork. Keep IFNAME from env.json."""
+    env_list = container.setdefault(C.ENV, [])
+    by_name = {item.get(C.NAME): item for item in env_list if isinstance(item, dict)}
+
+    def upsert(name, field_path):
+        item = {C.NAME: name, "valueFrom": {"fieldRef": {"fieldPath": field_path}}}
+        if name in by_name:
+            idx = env_list.index(by_name[name])
+            env_list[idx] = item
+        else:
+            env_list.append(item)
+        by_name[name] = item
+
+    upsert("HCCL_IF_IP", field_path="status.hostIP")
 
 
 def apply_a5_workload(workload, deploy_config):
     hardware_type = deploy_config.get(C.HARDWARE_TYPE) if deploy_config else None
-    if hardware_type not in C.HARDWARE_TYPE_950I_A5:
+    if hardware_type not in C.HARDWARE_TYPE_A5:
         return
     template_section = workload.get(C.SPEC, {}).get(C.TEMPLATE)
     if template_section is not None:
@@ -111,7 +209,6 @@ def apply_a5_workload(workload, deploy_config):
         template_meta = workload.setdefault(C.METADATA, {})
     _pop_ring_controller_atlas_from_labels(template_meta.get(C.LABELS))
     _apply_a5_schedule_policy_annotation(template_meta, hardware_type)
-    _apply_a5_inferservice_id_label(template_meta, deploy_config, hardware_type)
 
 
 def update_engine_base_name(user_config):
@@ -125,6 +222,79 @@ def update_engine_base_name(user_config):
 
 def is_hybrid_deploy(deploy_config):
     return C.HYBRID_INSTANCES_NUM in deploy_config
+
+
+def _node_type_to_role(node_type):
+    return {
+        C.NODE_TYPE_E: C.ROLE_ENCODE,
+        C.NODE_TYPE_P: C.ROLE_PREFILL,
+        C.NODE_TYPE_D: C.ROLE_DECODE,
+        C.NODE_TYPE_U: C.ROLE_UNION,
+    }.get(node_type)
+
+
+def _is_controller_dp_scale_down_enabled(user_config):
+    controller_config = user_config.get(C.MOTOR_CONTROLLER_CONFIG) or {}
+    ft_config = controller_config.get(C.FAULT_TOLERANCE_CONFIG) or {}
+    if not isinstance(ft_config, dict):
+        return False
+    return ft_config.get(C.ENABLE_FAULT_TOLERANCE, True) in (True, 1) and ft_config.get(
+        C.ENABLE_DP_SCALE_DOWN, False
+    ) in (True, 1)
+
+
+def _is_engine_ft_enabled(user_config, role):
+    engine_key = {
+        C.ROLE_ENCODE: C.MOTOR_ENGINE_ENCODE_CONFIG,
+        C.ROLE_PREFILL: C.MOTOR_ENGINE_PREFILL_CONFIG,
+        C.ROLE_DECODE: C.MOTOR_ENGINE_DECODE_CONFIG,
+        C.ROLE_UNION: C.MOTOR_ENGINE_UNION_CONFIG,
+    }.get(role)
+    if not engine_key:
+        return False
+    engine_section = user_config.get(engine_key) or {}
+    native_engine_config = engine_section.get(C.ENGINE_CONFIG)
+    if not isinstance(native_engine_config, dict):
+        return False
+    return any(
+        native_engine_config.get(key) in (True, 1) for key in (C.ENABLE_FAULT_TOLERANCE, C.ENABLE_FAULT_TOLERANCE_KEBAB)
+    )
+
+
+def _apply_engine_scheduling_labels(workload, scheduling_labels):
+    """Write labels to the workload and its Pod template, like additional_labels does.
+
+    The role metadata reaches the PodGroup through InstanceSet, the Pod template reaches the Pods.
+    Volcano merges both, but the PodGroup label is what operators should verify.
+    """
+    for metadata in (
+        workload.setdefault(C.METADATA, {}),
+        workload.setdefault(C.SPEC, {}).setdefault(C.TEMPLATE, {}).setdefault(C.METADATA, {}),
+    ):
+        metadata.setdefault(C.LABELS, {}).update(scheduling_labels)
+
+
+def apply_engine_ft_labels(workload, user_config, role):
+    """Let MindCluster reschedule a failed FT engine Pod instead of failing the whole instance."""
+    if not _is_engine_ft_enabled(user_config, role):
+        return
+    if _is_controller_dp_scale_down_enabled(user_config):
+        _apply_engine_scheduling_labels(
+            workload,
+            {
+                C.FAULT_SCHEDULING_LABEL: C.FAULT_SCHEDULING_EXTERNAL_FORCE_POD_FAILED,
+                C.POD_RESCHEDULING_LABEL: C.POD_RESCHEDULING_ON,
+            },
+        )
+        return
+    ft_config = (user_config.get(C.MOTOR_CONTROLLER_CONFIG) or {}).get(C.FAULT_TOLERANCE_CONFIG) or {}
+    if ft_config.get(C.ENABLE_FAULT_TOLERANCE, True) and ft_config.get("enable_fast_recovery", False):
+        # external-force-pod-failed only reacts to business PodFailed faults; the Volcano plugin skips
+        # hardware faults such as HBM UCE, so Motor's FT controller owns engine recovery end to end.
+        # There is deliberately no delayed-then-evict fallback.
+        _apply_engine_scheduling_labels(
+            workload, {C.FAULT_SCHEDULING_LABEL: C.FAULT_SCHEDULING_EXTERNAL_FORCE_POD_FAILED}
+        )
 
 
 def build_engine_env_items(role, deploy_config, job_name, include_kv_store=False):
@@ -192,7 +362,7 @@ def set_container_npu(container, npu_num, deploy_config=None):
     requests = container[C.RESOURCES].setdefault(C.REQUESTS, {})
     limits = container[C.RESOURCES].setdefault(C.LIMITS, {})
     hardware_type = deploy_config.get(C.HARDWARE_TYPE) if deploy_config else None
-    if hardware_type in C.HARDWARE_TYPE_950I_A5:
+    if hardware_type in C.HARDWARE_TYPE_A5:
         requests.pop(C.ASCEND_910_NPU_NUM, None)
         limits.pop(C.ASCEND_910_NPU_NUM, None)
         requests[C.ASCEND_950_NPU_NUM] = npu_num
@@ -217,70 +387,81 @@ def set_engine_npu(container, deploy_config, node_type):
 
 
 def apply_node_selector_by_hardware(pod_spec, hardware_type):
+    node_selector = pod_spec.setdefault(C.NODE_SELECTOR, {})
     if hardware_type in C.HARDWARE_TYPE_A2 or hardware_type in C.HARDWARE_TYPE_A3:
-        pod_spec[C.NODE_SELECTOR][C.ACCELERATOR] = C.ACCELERATOR_910
-    if hardware_type in C.HARDWARE_TYPE_950I_A5:
-        pod_spec[C.NODE_SELECTOR][C.ACCELERATOR] = C.ACCELERATOR_A5
-    pod_spec[C.NODE_SELECTOR][C.ACCELERATOR_TYPE] = k8s_utils.get_accelerator_type_from_cluster(hardware_type)
-
-
-def apply_pd_heterogeneous_node_selector(pod_spec, deploy_config, node_type):
-    if deploy_config.get(C.ENABLE_PD_HETEROGENEOUS) is not True:
+        # A2 and A3 share the same "accelerator" label, so accelerator-type is
+        # required to tell them apart and prevent cross-product P/D scheduling.
+        node_selector[C.ACCELERATOR] = C.ACCELERATOR_910
+        node_selector[C.ACCELERATOR_TYPE] = k8s_utils.get_accelerator_type_from_cluster(hardware_type)
         return
-    label_key = deploy_config.get(C.PD_HETEROGENEOUS_LABEL_KEY, C.DEFAULT_PD_HETEROGENEOUS_LABEL_KEY)
-    label_value_map = {
-        C.NODE_TYPE_P: deploy_config.get(
-            C.PD_HETEROGENEOUS_PREFILL_LABEL_VALUE, C.DEFAULT_PD_HETEROGENEOUS_PREFILL_VALUE
-        ),
-        C.NODE_TYPE_D: deploy_config.get(
-            C.PD_HETEROGENEOUS_DECODE_LABEL_VALUE, C.DEFAULT_PD_HETEROGENEOUS_DECODE_VALUE
-        ),
-    }
-    if node_type in label_value_map:
-        pod_spec[C.NODE_SELECTOR][label_key] = label_value_map[node_type]
-        logger.info(
-            "Applied PD heterogeneous node selector: node_type=%s, %s=%s",
-            node_type,
-            label_key,
-            label_value_map[node_type],
-        )
-    else:
-        logger.warning(
-            "PD heterogeneous enabled but unexpected node_type=%s, expected one of %s, node selector not applied",
-            node_type,
-            list(label_value_map.keys()),
-        )
+    # A5 uses accelerator=huawei-npu, which no A2/A3 node carries, so it needs
+    # no accelerator-type.
+    node_selector.pop(C.ACCELERATOR_TYPE, None)
+    if hardware_type in C.HARDWARE_TYPE_A5:
+        node_selector[C.ACCELERATOR] = C.ACCELERATOR_A5
+
+
+# Deployment uses short role names. InferServiceSet and RBG also pass the hybrid prefix.
+_ENGINE_NODE_SELECTOR_KEYS = {
+    C.NODE_TYPE_E: C.ENCODE_NODE_SELECTOR,
+    C.NODE_TYPE_P: C.PREFILL_NODE_SELECTOR,
+    C.NODE_TYPE_D: C.DECODE_NODE_SELECTOR,
+    C.NODE_TYPE_U: C.HYBRID_NODE_SELECTOR,
+    C.HYBRID_ENGINE_PREFIX: C.HYBRID_NODE_SELECTOR,
+}
+
+
+def apply_pd_heterogeneous_node_selector(pod_spec, user_config, node_type):
+    chip_name = get_pd_heterogeneous_chip_name(user_config, node_type)
+    if not chip_name:
+        return
+    selector_key = _ENGINE_NODE_SELECTOR_KEYS[node_type]
+    overrides = user_config[C.MOTOR_DEPLOY_CONFIG].get(selector_key)
+    if isinstance(overrides, dict) and overrides.get(C.NPU_CHIP_NAME_LABEL, chip_name) != chip_name:
+        raise ValueError(f"{selector_key}.{C.NPU_CHIP_NAME_LABEL} conflicts with engine chip {chip_name!r}")
+    pod_spec.setdefault(C.NODE_SELECTOR, {})[C.NPU_CHIP_NAME_LABEL] = chip_name
+    logger.info(
+        "Applied engine chip node selector: node_type=%s, %s=%s",
+        node_type,
+        C.NPU_CHIP_NAME_LABEL,
+        chip_name,
+    )
 
 
 # In certain cloud-based multi-tenant environments, machines in the same cluster
 # are often labeled with tenant-specific tags to support tenant-isolated
 # deployment of inference services.
-# Therefore, in addition to NPU node selectors such as
+# Therefore, in addition to hardware node selectors such as
 # "accelerator-type": "module-910b-8", user-defined custom node selectors are
 # also required.
 # These two selector sets are then merged to determine the final scheduling of
 # the inference service.
 def apply_engine_node_selector_overrides(pod_spec, deploy_config, node_type):
-    selector_key = {
-        C.NODE_TYPE_P: C.PREFILL_NODE_SELECTOR,
-        C.NODE_TYPE_D: C.DECODE_NODE_SELECTOR,
-    }.get(node_type)
+    selector_key = _ENGINE_NODE_SELECTOR_KEYS.get(node_type)
     if not selector_key:
         return
     apply_node_selector_override(pod_spec, deploy_config, selector_key)
 
 
-def set_engine_node_selector(deployment_data, deploy_config, node_type):
-    modify_sp_block_num(deployment_data, node_type, deploy_config)
-    hardware_type = deploy_config[C.HARDWARE_TYPE]
-    pod_spec = deployment_data[C.SPEC][C.TEMPLATE][C.SPEC]
-    pod_spec[C.NODE_SELECTOR] = pod_spec.get(C.NODE_SELECTOR, {})
+def build_engine_node_selector(user_config, node_type, template_selector=None):
+    """Apply the configured constraints on top of an optional template selector."""
+    deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
+    pod_spec = {C.NODE_SELECTOR: dict(template_selector or {})}
+    hardware_type = deploy_config.get(C.HARDWARE_TYPE, C.HARDWARE_TYPE_800I_A2)
     apply_node_selector_by_hardware(pod_spec, hardware_type)
-    apply_pd_heterogeneous_node_selector(pod_spec, deploy_config, node_type)
+    apply_pd_heterogeneous_node_selector(pod_spec, user_config, node_type)
     apply_engine_node_selector_overrides(pod_spec, deploy_config, node_type)
+    return pod_spec[C.NODE_SELECTOR]
 
 
-def set_weight_mount(pod_spec, container, weight_mount_path):
+def set_engine_node_selector(deployment_data, user_config, node_type):
+    deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
+    modify_sp_block_num(deployment_data, node_type, deploy_config)
+    pod_spec = deployment_data[C.SPEC][C.TEMPLATE][C.SPEC]
+    pod_spec[C.NODE_SELECTOR] = build_engine_node_selector(user_config, node_type, pod_spec.get(C.NODE_SELECTOR))
+
+
+def set_weight_mount(pod_spec, container, weight_mount_path, read_only=False):
     volume_found = False
     for volume in pod_spec.get(C.VOLUMES, []):
         if volume[C.NAME] == C.WEIGHT_MOUNT:
@@ -293,10 +474,15 @@ def set_weight_mount(pod_spec, container, weight_mount_path):
     for volume_mount in container.get(C.VOLUME_MOUNTS, []):
         if volume_mount[C.NAME] == C.WEIGHT_MOUNT:
             volume_mount[C.MOUNT_PATH] = weight_mount_path
+            if read_only:
+                volume_mount[C.K8S_READ_ONLY] = True
             volume_mount_found = True
             break
     if not volume_mount_found:
-        container.setdefault(C.VOLUME_MOUNTS, []).append({C.NAME: C.WEIGHT_MOUNT, C.MOUNT_PATH: weight_mount_path})
+        mount = {C.NAME: C.WEIGHT_MOUNT, C.MOUNT_PATH: weight_mount_path}
+        if read_only:
+            mount[C.K8S_READ_ONLY] = True
+        container.setdefault(C.VOLUME_MOUNTS, []).append(mount)
 
 
 def set_engine_weight_mount(deployment_data, container, deploy_config):
@@ -307,29 +493,36 @@ def set_engine_weight_mount(deployment_data, container, deploy_config):
 
 def modify_engine_yaml(deployment_data, user_config, index, node_type):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
+    apply_template_spec(deployment_data, user_config.get(get_config_key(node_type), {}))
     container = deployment_data[C.SPEC][C.TEMPLATE][C.SPEC][C.CONTAINERS][0]
 
     if k8s_utils.g_engine_type == C.ENGINE_TYPE_SGLANG:
         container[C.SECURITY_CONTEXT] = {}
         container[C.SECURITY_CONTEXT][C.PRIVILEGED] = True
 
-    container[C.IMAGE] = deploy_config[C.IMAGE_NAME]
+    container[C.IMAGE] = resolve_workload_image(user_config, user_config.get(get_config_key(node_type), {}))
     job_name = f"{deploy_config[C.CONFIG_JOB_ID]}-{node_type}{index}-{generate_unique_id()}"
     set_engine_metadata(deployment_data, deploy_config, index, node_type, job_name)
+    role = _node_type_to_role(node_type)
+    apply_engine_ft_labels(deployment_data, user_config, role)
     container[C.NAME] = k8s_utils.g_engine_base_name
     if C.ENV not in container:
         container[C.ENV] = []
     set_engine_env(container, deploy_config, node_type, job_name)
     set_engine_replicas(deployment_data, deploy_config, node_type)
     set_engine_npu(container, deploy_config, node_type)
-    set_engine_node_selector(deployment_data, deploy_config, node_type)
+    set_engine_node_selector(deployment_data, user_config, node_type)
     set_engine_weight_mount(deployment_data, container, deploy_config)
     engine_pod_spec = deployment_data[C.SPEC][C.TEMPLATE][C.SPEC]
+    k8s_utils.apply_scale_in_drain_grace(engine_pod_spec, user_config)
     apply_storage_volumes(engine_pod_spec, container, user_config)
     apply_dshm_size(engine_pod_spec, user_config)
-    apply_a5_engine_pod_config(engine_pod_spec, container, deploy_config)
+    apply_k8s_host_ipc(engine_pod_spec, k8s_utils.g_host_ipc_enabled)
+    apply_a5_engine_pod_config(engine_pod_spec, container, deploy_config, user_config=user_config, role=role)
     apply_a5_workload(deployment_data, deploy_config)
     modify_log_mount(deployment_data, user_config, deployment_data[C.METADATA][C.NAME])
+    apply_additional_labels_annotations(deployment_data, user_config.get(get_config_key(node_type), {}))
+    k8s_utils.configure_pod_log_identity(engine_pod_spec)
 
 
 def validate_instance_nums(user_config):
@@ -347,8 +540,9 @@ def validate_instance_nums(user_config):
         raise ValueError(f"{C.P_INSTANCES_NUM} must be greater than {C.INSTANCE_NUM_ZERO}")
     if p_total > C.INSTANCE_NUM_MAX:
         raise ValueError(f"{C.P_INSTANCES_NUM} must not exceed {C.INSTANCE_NUM_MAX}")
-    if d_total <= C.INSTANCE_NUM_ZERO:
-        raise ValueError(f"{C.D_INSTANCES_NUM} must be greater than {C.INSTANCE_NUM_ZERO}")
+    min_decode = 0 if deploy_config.get(C.DEPLOY_MODE_CONFIG_KEY) == C.DEPLOY_MODE_RBG else 1
+    if d_total < min_decode:
+        raise ValueError(f"{C.D_INSTANCES_NUM} must be greater than or equal to {min_decode}")
     if d_total > C.INSTANCE_NUM_MAX:
         raise ValueError(f"{C.D_INSTANCES_NUM} must not exceed {C.INSTANCE_NUM_MAX}")
 

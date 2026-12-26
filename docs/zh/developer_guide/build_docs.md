@@ -50,13 +50,13 @@ MindIE Motor/
    - 同级条目顺序即为侧边栏顺序；多级目录使用 YAML 嵌套（见下一节）。
 
 3. **自查链接与锚点**
-   - 站内页面链接建议使用 **相对于 `docs/zh` 的路径**，例如 **`/user_guide/quick_start_motor.md`**（与 MkDocs/Material 的文档根解析一致），或与当前文件相对的 **`deployment/k8s/config_reference.md`**。门禁 **`link-validity-check`** 常以 **`docs/zh`** 为基准校验本地 Markdown 链接，避免出现仓库根路径、`../../../examples/...` 等无法在站点内解析的目标。
+   - 站内页面链接建议使用 **相对于 `docs/zh` 的路径**，例如 **`/user_guide/quick_start.md`**（与 MkDocs/Material 的文档根解析一致），或与当前文件相对的 **`deployment/k8s/config_reference.md`**。门禁 **`link-validity-check`** 常以 **`docs/zh`** 为基准校验本地 Markdown 链接，避免出现仓库根路径、`../../../examples/...` 等无法在站点内解析的目标。
    - 可使用 **`mkdocs serve --strict`** 或 **`mkdocs build --strict`**，将链接失效、缺失锚点等告警暴露出来。
 
 4. **可选：配图与其它静态文件**
    图片等若放在 **`docs/zh`** 下，请使用相对当前 Markdown 的路径引用；若使用 **`docs/mkdocs/hooks/img_width.py`** 支持的 HTML `<img width="...">` 写法，构建时会转为 Material 可用的属性语法。
 
-## 导航配置（`.nav.yaml`）
+## 导航配置（.nav.yaml）
 
 插件 **`mkdocs-awesome-nav`** 读取 **`docs/zh/.nav.yaml`**，顶层一般为：
 
@@ -82,16 +82,51 @@ nav:
 ### 环境要求
 
 - **Python**：建议 **3.11**（与 **`.readthedocs.yaml`** 在线构建一致）。
-- **依赖清单**：**`requirements/mkdocs.txt`**，主要包括 **`mkdocs`**、**`mkdocs-material`**、**`mkdocs-awesome-nav`**、**`mkdocs-glightbox`**、**`mkdocs-git-revision-date-localized-plugin`**、**`mkdocs-minify-plugin`**、**`mkdocs-redirects`**、**`pymdown-extensions`**。
+- **依赖清单**：**`requirements/mkdocs.txt`**，主要包括 **`mkdocs`**、**`mkdocs-material`**、**`mkdocs-awesome-nav`**、**`mkdocs-glightbox`**、**`mkdocs-git-revision-date-localized-plugin`**、**`mkdocs-minify-plugin`**、**`pymdown-extensions`**。
 - **钩子**：根目录 **`docs/mkdocs/hooks/`**（在 **`mkdocs.yml`** 的 **`hooks:`** 中启用）：
     - **`github_admonition.py`**：把 GitHub/Obsidian 风格的 **`>[!NOTE]`** / **`> [!NOTE]`** 引用块转成 pymdown 的 **`!!! note`**，便于 Material 渲染提示框；引用块内若嵌套 **` ``` `** 代码围栏，请避免 **`>` 与围栏之间多空格**，以免闭合围栏错位导致 **`#` 注释行被当成 Markdown 标题**。
     - **`img_width.py`**：把 **`<img src="..." width="...">`** 转为 **`![](){ width="..." }`** 以便控制宽度。
 
 ### 编写提示（易踩坑）
 
-- **围栏代码语言**： fenced 代码块语言标识请使用 Pygments 支持的名称（例如纯文本使用 **`text`**，不要使用 **`Plain Text`**）。
+- **围栏代码语言**：fenced 代码块语言标识请使用 Pygments 支持的名称（例如纯文本使用 **`text`**，不要使用 **`Plain Text`**）。
 - **Material 专有语法**：源码中的 **`!!! note`** 仅在 MkDocs 中渲染；若希望 GitHub 等通用预览也可读，可优先使用 **`>[!NOTE]`** 交给钩子转换（避免仅两个空格之类的「装饰缩进」贴在 **`>[!NOTE]`** 前，否则可能影响解析）。
 - **`extra_css` / `extra_javascript`**：在 **`mkdocs.yml`** 中配置为相对于 **`docs/zh`** 的路径（当前为 **`mkdocs/stylesheets/extra.css`**、**`mkdocs/javascripts/mathjax.js`**），依赖 **`docs/zh/mkdocs`** 指向 **`docs/mkdocs`**。
+
+## MindIE Motor 品牌资源
+
+仓库首页与文档站共用 `docs/zh/assets/mindie-motor-logo.svg`。SVG 内嵌 2171×724 的高清修复 PNG，
+通过 `0 133.487 2171 464.405` 显示窗口去除上下多余留白，保留完整图形与全部字标，
+并维持原始 575:123 构图比例。原始低分辨率附件仍保存在 `mindie-motor-logo.png`，便于追溯。
+不要对 Logo 拉伸、变色或应用暗色反转滤镜。明暗主题均为 Logo 提供白色承托区域。
+
+- **首页标识**：`README.md` 和 `docs/zh/index.md` 使用同一份高清标识，按内容区域的 100% 宽度等比例展示。
+  `README.md` 以完整 Logo 开头，不另加重复的文字标题。
+- **导航标识**：`mkdocs.yml` 的 `theme.logo` 控制全部文档页面及移动端导航。
+  页头在桌面和窄屏均显示完整 Logo，隐藏重复的站点名称文字；滚动后的文章标题仍由主题正常切换。
+  `site_name` 保留用于浏览器标题、无障碍标签等站点元数据。
+- **浏览器图标**：`theme.favicon` 指向 `assets/mindie-motor-favicon.svg`。SVG 内嵌同一张 PNG，
+  与 `mindie-motor-logo.svg` 使用相同的高清 PNG 和显示窗口，以及 `xMidYMid meet`，
+  同时保留图形和后方全部字标，不裁切标识内容，无外部文件请求。
+  更换 Logo 时需同步更新两个 SVG 内嵌资源、PNG 尺寸和显示窗口。
+- **社区入口**：`docs/zh/assets/badges/` 保存社区、许可、文档、Zread 与 DeepWiki 的 SVG 徽章。
+  徽章采用浅紫灰底色 `#F3F1FA` / `#FAF9FD`、细边框 `#E2DDEE`，
+  标签使用灰紫 `#655F76`，目标文字使用品牌蓝紫 `#4833EB`，减少高饱和色块。
+  只修改样式时，保留 `README.md` 中各入口的原始链接目标。
+- **简介架构图**：`README.md` 引用 `docs/zh/imgs/MindIE-Motor-architecture-zh.png`。
+  图片按原图等比例展示，不裁切文字或布局。点击首页架构图可查看大图。
+  更换架构图时替换该 PNG，并同步更新 `README.md` 中的链接。
+- **主题样式**：`docs/mkdocs/stylesheets/brand.css` 维护全站品牌变量与组件样式，
+  `extra.css` 中的公告、代码和终端提示框复用这些变量。警告、错误等提示仍使用对应语义颜色。
+
+品牌主色为电光蓝紫 `#4833EB` 与活力橙 `#FE742C`。浅色页面正文链接使用蓝紫，
+橙色用于强调线与焦点描边；橙色底上的文字使用深色 `#14182B`。
+暗色页面正文链接使用浅紫 `#B9ADFF`，保证阅读对比度。
+
+更新后运行文档构建，并检查首页、普通文章、移动端导航、搜索、明暗主题以及键盘焦点。
+GitCode 项目头像、第三方知识库的站点标识属于平台设置，不由 MkDocs 配置控制；
+需由对应平台的维护者同步更新。Read the Docs 的发布来源与版本由平台配置决定，
+仓库中的 `trigger-readthedocs` 工作流会在符合分支规则的文档变更推送后请求重建。
 
 ## 安装依赖
 
@@ -121,7 +156,7 @@ INFO     -  [12:00:00] Serving on http://127.0.0.1:8000/
 
 Step 3：在浏览器中访问终端给出的地址即可预览文档（若配置了多语言或版本路径，请以实际输出为准）。
 
-> [!NOTE]说明
+> [!NOTE] 说明
 >
 > * **`mkdocs serve`** 默认监听 **`8000`** 端口。若该端口被占用，可通过 **`-a`** 指定其它地址端口，例如 **`mkdocs serve -a 127.0.0.1:8080`**。
 > * 想在本地尽早发现链接/锚点等问题，可加 **`--strict`**：**`mkdocs serve --strict`**。Read the Docs 当前配置为 **`fail_on_warning: false`**（见 **`.readthedocs.yaml`**），但本地仍可主动开启以减少静默错误。
@@ -154,7 +189,7 @@ source .venv_mkdocs/bin/activate
 pip install -r requirements/mkdocs.txt
 ```
 
-### YAML 解析报错或 `!!python/name:` 标签异常
+### YAML 解析报错或 !!python/name: 标签异常
 
 **`mkdocs.yml`** 中 **`pymdownx.superfences`**、**`pymdownx.emoji`** 等扩展使用了 **`!!python/name:`** YAML 标签，与 PyYAML **`safe_load`** 不兼容。**`pre-commit`** 里的 **`check-yaml`** 已对 **`mkdocs.yml`** 做 **`exclude`**（见仓库 **`.pre-commit-config.yaml`**）；本地其它 YAML 校验若报警告，可对 **`mkdocs.yml`** 同样排除。
 
@@ -162,7 +197,7 @@ pip install -r requirements/mkdocs.txt
 
 本仓库导航由 **`docs/zh/.nav.yaml`** 驱动。新增页面后请在该文件中补充条目并核对 YAML 缩进；保存后重新 **`mkdocs serve`** 即可刷新侧边栏。
 
-### `extra.css` / `mathjax.js` 预览 404
+### extra.css / mathjax.js 预览 404
 
 若 **`mkdocs/stylesheets/extra.css`** 或 **`mkdocs/javascripts/mathjax.js`** 请求返回 **404**，请确认 **`docs/zh/mkdocs`** 是否为指向 **`docs/mkdocs`** 的有效符号链接，且 **`mkdocs.yml`** 中的路径相对于 **`docs/zh`** 无误。
 

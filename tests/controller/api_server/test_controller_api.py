@@ -29,8 +29,6 @@ def setup():
 @pytest.fixture
 def client():
     """Create TestClient instance"""
-    from motor.config.controller import ControllerConfig
-
     config = ControllerConfig()
     api_instance = controller_api.ControllerAPI(config)
     return TestClient(api_instance.app)
@@ -38,8 +36,6 @@ def client():
 
 @pytest.fixture
 def api_instance():
-    from motor.config.controller import ControllerConfig
-
     config = ControllerConfig()
     config.standby_config = MagicMock()
     module = {}
@@ -427,8 +423,6 @@ def test_reregister_invalid(mock_reregister_msg, client) -> None:
 
 
 def test_controller_api_thread_start() -> None:
-    from motor.config.controller import ControllerConfig
-
     config = ControllerConfig()
     with patch.object(threading.Thread, "start") as mock_start:
         api = controller_api.ControllerAPI(config, "127.0.0.1", 12345)
@@ -629,8 +623,6 @@ def test_api_access_filter_default_config() -> None:
 
 def test_update_config():
     """Test update_config method updates configuration fields"""
-    from motor.config.controller import ControllerConfig
-
     # Create ControllerAPI instance
     config = ControllerConfig()
     api_instance = controller_api.ControllerAPI(config)
@@ -644,3 +636,101 @@ def test_update_config():
 
     # Verify observability config field was updated
     assert api_instance.enable_observability_api is True
+
+
+def test_pd_switch_route_status_codes(client):
+    from motor.controller.core.pd_switch_manager import PDSwitchBadRequestError, PDSwitchConflictError
+
+    with patch("motor.controller.api_server.controller_api.PDSwitchManager") as mock_mgr_cls:
+        mock_mgr = mock_mgr_cls.return_value
+        mock_mgr.switch_pd_instances.return_value = {
+            "status": "succeeded",
+            "message": "PD switch succeeded: 1/1 instance(s) switched",
+            "instances": [{"job_name": "p-1", "success": True}],
+        }
+        ok = client.post("/controller/pd_switch", json={"p_instances_num": 1, "d_instances_num": 3})
+        assert ok.status_code == 200
+        assert ok.json()["data"]["status"] == "succeeded"
+
+        bad_payload = client.post("/controller/pd_switch", json={"p_instances_num": 0, "d_instances_num": 3})
+        assert bad_payload.status_code == 400
+
+        mock_mgr.switch_pd_instances.side_effect = PDSwitchBadRequestError("not docker-only")
+        assert (
+            client.post("/controller/pd_switch", json={"p_instances_num": 1, "d_instances_num": 3}).status_code == 400
+        )
+
+        mock_mgr.switch_pd_instances.side_effect = PDSwitchConflictError("busy")
+        assert (
+            client.post("/controller/pd_switch", json={"p_instances_num": 1, "d_instances_num": 3}).status_code == 409
+        )
+
+        mock_mgr.switch_pd_instances.side_effect = None
+        mock_mgr.switch_pd_instances.return_value = {
+            "status": "partial_failed",
+            "message": "PD switch partial_failed: 1/2 instance(s) switched",
+            "instances": [
+                {"job_name": "p-1", "success": True, "error": None},
+                {"job_name": "p-0", "success": False, "error": "boom"},
+            ],
+        }
+        partial = client.post("/controller/pd_switch", json={"p_instances_num": 1, "d_instances_num": 3})
+        assert partial.status_code == 500
+        assert partial.json()["data"]["status"] == "partial_failed"
+
+
+@patch("motor.controller.api_server.controller_api.AdoptInstanceMsg")
+@patch("motor.controller.api_server.controller_api.InstanceAssembler")
+def test_adopt_instance_success(mock_assembler, mock_adopt_msg, client) -> None:
+    mock_adopt_msg.return_value = MagicMock(job_name="pd-decode-0")
+    response_model = MagicMock()
+    response_model.model_dump.return_value = {
+        "result": 0,
+        "job_name": "pd-decode-0",
+        "instance_id": 7,
+        "state": "assembling",
+        "endpoints": [{"id": 0, "ip": "10.0.0.21", "business_port": "8000"}],
+    }
+    mock_assembler.return_value.adopt.return_value = response_model
+
+    response = client.post("/controller/adopt_instance", json={"foo": "bar"})
+
+    assert response.status_code == 200
+    assert response.json()["instance_id"] == 7
+    assert response.json()["state"] == "assembling"
+
+
+@patch("motor.controller.api_server.controller_api.AdoptInstanceMsg")
+@patch("motor.controller.api_server.controller_api.InstanceAssembler")
+def test_adopt_instance_conflict_returns_409(mock_assembler, mock_adopt_msg, client) -> None:
+    from motor.controller.core.instance_assembler import AdoptConflict
+
+    mock_adopt_msg.return_value = MagicMock(job_name="pd-decode-0")
+    mock_assembler.return_value.adopt.side_effect = AdoptConflict(
+        "instance_id_conflict", "instance_id 7 already belongs to job pd-prefill-0"
+    )
+
+    response = client.post("/controller/adopt_instance", json={"foo": "bar"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["data"]["error"] == "instance_id_conflict"
+
+
+@patch("motor.controller.api_server.controller_api.AdoptInstanceMsg", side_effect=TypeError("parse error"))
+def test_adopt_instance_invalid_returns_400(mock_adopt_msg, client) -> None:
+    response = client.post("/controller/adopt_instance", json={"foo": "bar"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["data"]["error"] == "invalid_message"
+
+
+@patch("motor.controller.api_server.controller_api.AdoptInstanceMsg")
+@patch("motor.controller.api_server.controller_api.InstanceAssembler")
+def test_adopt_instance_internal_error_does_not_leak_details(mock_assembler, mock_adopt_msg, client) -> None:
+    mock_adopt_msg.return_value = MagicMock(job_name="pd-decode-0")
+    mock_assembler.return_value.adopt.side_effect = RuntimeError("secret internals")
+
+    response = client.post("/controller/adopt_instance", json={"foo": "bar"})
+
+    assert response.status_code == 500
+    assert "secret internals" not in response.text

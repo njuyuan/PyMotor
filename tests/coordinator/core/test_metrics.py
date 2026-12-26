@@ -28,6 +28,7 @@ from motor.coordinator.metrics.metrics_collector import (
     MetricType,
     Metric,
     _filter_kvstore_metrics,
+    _filter_motor_only_metrics,
 )
 from motor.coordinator.api_client.native_engine_api_client import NativeEngineApiClient
 from motor.config.coordinator import CoordinatorConfig
@@ -36,6 +37,7 @@ from motor.coordinator.metrics.metric_computer import (
     MotorMetricComputer,
     _MOTOR_COMPUTED_METRICS,
     _get_defs_by_phase,
+    get_inherited_metric_names,
 )
 
 
@@ -193,7 +195,7 @@ vllm:num_requests_running{engine="0",model_name="/job/model/Qwen2.5-0.5B-Instruc
         metric_gauge.label = ['vllm:num_requests_running{model_name="/job/model/Qwen2.5-0.5B-Instruct"}']
         metric_gauge.value = [1.0]
 
-        return metric_str_gauge.strip(), copy.deepcopy(metric_gauge)
+        return metric_str_gauge.strip() + "\n", copy.deepcopy(metric_gauge)
 
     def load_test_counter_metric(self):
         # metric text
@@ -216,7 +218,7 @@ vllm:request_success_total{engine="0",finished_reason="abort",model_name="/job/m
         ]
         metric_counter.value = [1.0, 2.0, 0.0]
 
-        return metric_str_counter.strip(), copy.deepcopy(metric_counter)
+        return metric_str_counter.strip() + "\n", copy.deepcopy(metric_counter)
 
     def load_test_histogram_metric(self):
         # metric text
@@ -249,7 +251,7 @@ vllm:request_params_n_sum{engine="0",model_name="/job/model/Qwen2.5-0.5B-Instruc
         ]
         metric_histogram.value = [3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0]
 
-        return metric_str_histogram.strip(), copy.deepcopy(metric_histogram)
+        return metric_str_histogram.strip() + "\n", copy.deepcopy(metric_histogram)
 
     def load_test_summary_metric(self):
         metric_str_summary = """
@@ -272,7 +274,7 @@ http_request_size_bytes_sum{handler="/v1/chat/completions"} 268.0"""
         ]
         metric_summary.value = [2.0, 312.0, 1.0, 268.0]
 
-        return metric_str_summary.strip(), copy.deepcopy(metric_summary)
+        return metric_str_summary.strip() + "\n", copy.deepcopy(metric_summary)
 
     def check_metric_value_equel(self, a: list[float], b: list[float]) -> bool:
         if not isinstance(a, list) or not isinstance(b, list):
@@ -518,7 +520,8 @@ c_metric{engine="0"} -1.0"""
         assert role_key in metric_collector._inactive_instance_metrics_aggregate
         inactive_metrics = metric_collector._inactive_instance_metrics_aggregate[role_key]
         assert self.check_metric_value_equel(inactive_metrics[0].value, [0.0] * len(metric_gauge.value))
-        assert self.check_metric_value_equel(inactive_metrics[1].value, metric_counter.value)
+        # request_success_total is restart-compensated, so the history must not keep it as well
+        assert self.check_metric_value_equel(inactive_metrics[1].value, [0.0] * len(metric_counter.value))
         assert self.check_metric_value_equel(inactive_metrics[2].value, metric_histogram.value)
         assert self.check_metric_value_equel(inactive_metrics[3].value, metric_summary.value)
 
@@ -827,7 +830,7 @@ http_request_duration_seconds_created{handler="/v1/chat/completions",method="POS
         metric_str_counter, metric_counter = self.load_test_counter_metric()
         metric_str_histogram, metric_histogram = self.load_test_histogram_metric()
         metric_str_summary, metric_summary = self.load_test_summary_metric()
-        metric_str_mix = "\n".join([metric_str_gauge, metric_str_counter, metric_str_histogram, metric_str_summary])
+        metric_str_mix = "".join([metric_str_gauge, metric_str_counter, metric_str_histogram, metric_str_summary])
         metric_mix = [metric_gauge, metric_counter, metric_histogram, metric_summary]
 
         # check function
@@ -1128,16 +1131,63 @@ def test_filter_kvstore_metrics_mooncake():
         "master_ping_requests_total 5\n"
     )
     out = _filter_kvstore_metrics(raw, "")
-    assert 'kv_store_size{layer="all",stat="total"} 10.0' in out
-    assert 'kv_store_size{layer="all",stat="usage"} 2.0' in out
-    assert 'kv_store_ratio{layer="all",stat="usage_rate"} 0.2' in out
-    assert 'kv_store_ratio{layer="cpu",stat="usage_rate"} 0.125' in out
-    assert 'kv_store_eviction{stat="success"} 12.0' in out
+    assert 'motor:mooncake_size{layer="all",stat="total"} 10.0' in out
+    assert 'motor:mooncake_size{layer="all",stat="usage"} 2.0' in out
+    assert 'motor:mooncake_ratio{layer="all",stat="usage_rate"} 0.2' in out
+    assert 'motor:mooncake_ratio{layer="cpu",stat="usage_rate"} 0.125' in out
+    assert 'motor:mooncake_eviction{stat="success"} 12.0' in out
     assert "master_ping_requests_total" not in out
-    assert 'kv_store_keys 0.0' in out
-    assert "kv_store_query" not in out
+    assert "motor:mooncake_keys 0.0" in out
+    assert "kv_store_" not in out
     assert "hit_rate" not in out
     assert out.count("# HELP ") == 4
+
+
+def test_filter_kvstore_metrics_mooncake_passthrough():
+    raw = (
+        "# HELP master_active_clients Number of active clients\n"
+        "# TYPE master_active_clients gauge\n"
+        "master_active_clients 2\n"
+        "# TYPE master_put_start_failures_total counter\n"
+        "master_put_start_failures_total 3\n"
+        "master_evicted_key_count 7\n"
+        'master_evicted_size_bytes{segment="a"} 4096\n'
+        "# TYPE mem_cache_hit_nums_ counter\n"
+        "mem_cache_hit_nums_ 9\n"
+        "master_ping_requests_total 5\n"
+        "master_allocated_bytes 1073741824\n"
+    )
+    out = _filter_kvstore_metrics(raw, "mooncake")
+    assert "# HELP motor:mooncake_active_clients Number of active clients" in out
+    assert "# TYPE motor:mooncake_active_clients gauge" in out
+    assert "motor:mooncake_active_clients 2" in out
+    # failures_total rule: master_ prefix dropped, TYPE kept
+    assert "# TYPE motor:mooncake_put_start_failures_total counter" in out
+    assert "motor:mooncake_put_start_failures_total 3" in out
+    # explicit rename, trailing underscore dropped, labels kept
+    assert "motor:mooncake_evicted_keys 7" in out
+    assert 'motor:mooncake_evicted_size_bytes{segment="a"} 4096' in out
+    assert "motor:mooncake_mem_cache_hit_nums 9" in out
+    # not in the passthrough set -> dropped; raw names never leak
+    assert "ping_requests" not in out
+    assert "master_" not in out
+    # summary families still emitted
+    assert 'motor:mooncake_size{layer="cpu",stat="usage"} 1.0' in out
+
+
+def test_filter_kvstore_metrics_mooncake_passthrough_absent_names_not_emitted():
+    out = _filter_kvstore_metrics("master_allocated_bytes 1073741824\n", "mooncake")
+    assert "motor:mooncake_size" in out
+    assert "motor:mooncake_active_clients" not in out
+    assert "failures_total" not in out
+    assert "evicted" not in out
+
+
+def test_filter_kvstore_metrics_memcache_keeps_kv_store_prefix():
+    raw = 'memcache_total_capacity_bytes{medium="dram"} 1073741824\n'
+    out = _filter_kvstore_metrics(raw, "memcache")
+    assert 'kv_store_size{layer="cpu",stat="total"} 1.0' in out
+    assert "motor:mooncake_" not in out
 
 
 def test_filter_kvstore_metrics_memcache():
@@ -1180,6 +1230,28 @@ def test_fetch_memcache_metrics_brackets_ipv6_service():
         collector._fetch_kv_store_metrics()
 
     mock_get.assert_called_once_with("http://[2001:db8::10]:50090/metrics", timeout=15)
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_fetch_mooncake_metrics_auto_port_default_50090():
+    """Mooncake backend without explicit metrics_port must fall back to 50090.
+
+    Regression guard: previously the auto-fallback pointed mooncake at the store
+    business port (50088), where no /metrics endpoint exists.
+    """
+    config = CoordinatorConfig()
+    config.prometheus_metrics_config.enable_kv_store_metrics = True
+    config.prometheus_metrics_config.kv_store_backend = "mooncake"
+    config.prometheus_metrics_config.kv_store_service = "kv-store-svc"
+    collector = MetricsCollector(config)
+
+    response = MagicMock()
+    response.status_code = 200
+    response.text = ""
+    with patch("motor.coordinator.metrics.metrics_collector.requests.get", return_value=response) as mock_get:
+        collector._fetch_kv_store_metrics()
+
+    mock_get.assert_called_once_with("http://kv-store-svc:50090/metrics", timeout=15)
 
 
 @patch("threading.Thread.start", MagicMock())
@@ -1231,6 +1303,343 @@ def test_get_metrics_full():
 
 
 @patch("threading.Thread.start", MagicMock())
+def test_get_metrics_includes_endpoint_kv_usage():
+    """collects 中已采集的 vllm:kv_cache_usage_perc 以 motor:endpoint_state 的 stat="kv_usage" 样本输出。
+
+    无需 scheduler 回路：直接复用本进程已抓取的指标，带 instance_id/endpoint_id/role/stat 标签。
+    """
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    kv_usage_metric = Metric()
+    kv_usage_metric.name = "vllm:kv_cache_usage_perc"
+    kv_usage_metric.help = "KV cache usage."
+    kv_usage_metric.type = MetricType.GAUGE
+    kv_usage_metric.label = ['vllm:kv_cache_usage_perc{engine="0"}']
+    kv_usage_metric.value = [0.55]
+
+    collector._last_collects = {
+        1: {"role": "decode", "endpoints": {1: {"metrics": [kv_usage_metric], "pod_ip": "10.0.0.1"}}},
+    }
+    collector._collects_version = 1
+
+    result = collector.get_metrics(metrics_type="full")
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="kv_usage"} 0.55' in result
+
+    # motor: 前缀族在 type=motor 过滤后同样保留。
+    motor_result = collector.get_metrics(metrics_type="motor")
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="kv_usage"} 0.55' in motor_result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_get_metrics_includes_endpoint_running_waiting():
+    """collects 中已采集的 vllm:num_requests_running / vllm:num_requests_waiting
+    以 motor:endpoint_state 的 stat="running" / stat="waiting" 样本输出。
+
+    无需 scheduler 回路：直接复用本进程已抓取的指标，带 instance_id/endpoint_id/role/stat 标签。
+    缺失的指标被跳过，不会输出对应样本。
+    """
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    def _gauge(name: str, value: float) -> Metric:
+        m = Metric()
+        m.name = name
+        m.help = f"{name} gauge"
+        m.type = MetricType.GAUGE
+        m.label = [f'{name}{{engine="0",model_name="glm-5"}}']
+        m.value = [value]
+        return m
+
+    # 端点同时上报 running/waiting，且运行/等待数量按标签值求和。
+    collector._last_collects = {
+        1: {
+            "role": "decode",
+            "endpoints": {
+                1: {
+                    "metrics": [
+                        _gauge("vllm:num_requests_running", 2.0),
+                        _gauge("vllm:num_requests_waiting", 3.0),
+                    ],
+                    "pod_ip": "10.0.0.1",
+                },
+            },
+        },
+    }
+    collector._collects_version = 1
+
+    result = collector.get_metrics(metrics_type="full")
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="running"} 2.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="waiting"} 3.0' in result
+
+    # motor: 前缀族在 type=motor 过滤后同样保留。
+    motor_result = collector.get_metrics(metrics_type="motor")
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="running"} 2.0' in motor_result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="waiting"} 3.0' in motor_result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_get_metrics_skips_missing_running_waiting():
+    """端点未上报 num_requests_running/waiting 时，不输出对应样本、也不报错。"""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    other_metric = Metric()
+    other_metric.name = "vllm:kv_cache_usage_perc"
+    other_metric.help = "KV cache usage."
+    other_metric.type = MetricType.GAUGE
+    other_metric.label = ['vllm:kv_cache_usage_perc{engine="0"}']
+    other_metric.value = [0.55]
+
+    collector._last_collects = {
+        1: {"role": "decode", "endpoints": {1: {"metrics": [other_metric], "pod_ip": "10.0.0.1"}}},
+    }
+    collector._collects_version = 1
+
+    result = collector.get_metrics(metrics_type="full")
+    assert 'stat="running"' not in result
+    assert 'stat="waiting"' not in result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_get_metrics_merges_endpoint_state_family():
+    """sched provider 与 kv usage 样本合并为同一个 motor:endpoint_state 族（单一 HELP/TYPE）。"""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    kv_usage_metric = Metric()
+    kv_usage_metric.name = "vllm:kv_cache_usage_perc"
+    kv_usage_metric.help = "KV cache usage."
+    kv_usage_metric.type = MetricType.GAUGE
+    kv_usage_metric.label = ['vllm:kv_cache_usage_perc{engine="0"}']
+    kv_usage_metric.value = [0.55]
+
+    collector._last_collects = {
+        1: {"role": "decode", "endpoints": {1: {"metrics": [kv_usage_metric], "pod_ip": "10.0.0.1"}}},
+    }
+    collector._collects_version = 1
+
+    sched_metric = Metric(
+        name="motor:endpoint_state",
+        help="Per-endpoint scheduling state (request_count / fresh_load / active_tokens / total_cnt / kv_usage)",
+        type=MetricType.GAUGE,
+        label=[
+            'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="request_count"}',
+            'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="total_cnt"}',
+        ],
+        value=[3.0, 100.0],
+    )
+    collector.set_sched_metrics_provider(lambda: [sched_metric])
+
+    result = collector.get_metrics(metrics_type="full")
+    # 合并后 HELP/TYPE 只出现一次，且各 stat 样本都在同一族内。
+    assert result.count("# HELP motor:endpoint_state") == 1
+    assert result.count("# TYPE motor:endpoint_state") == 1
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="kv_usage"} 0.55' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="request_count"} 3.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="total_cnt"} 100.0' in result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_get_metrics_excludes_endpoint_state_from_reduced_views():
+    """附加 motor: 族只随 full/motor 视图输出；instance/role/dp/node 视图不含 motor:endpoint_state。"""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    kv_usage_metric = Metric()
+    kv_usage_metric.name = "vllm:kv_cache_usage_perc"
+    kv_usage_metric.help = "KV cache usage."
+    kv_usage_metric.type = MetricType.GAUGE
+    kv_usage_metric.label = ['vllm:kv_cache_usage_perc{engine="0"}']
+    kv_usage_metric.value = [0.55]
+
+    collector._last_collects = {
+        1: {"role": "decode", "endpoints": {1: {"metrics": [kv_usage_metric], "pod_ip": "10.0.0.1"}}},
+    }
+    collector._collects_version = 1
+
+    sched_metric = Metric(
+        name="motor:endpoint_state",
+        help="Per-endpoint scheduling state (request_count / fresh_load / active_tokens / total_cnt / kv_usage)",
+        type=MetricType.GAUGE,
+        label=['motor:endpoint_state{instance_id="1",endpoint_id="1",role="decode",stat="request_count"}'],
+        value=[3.0],
+    )
+    collector.set_sched_metrics_provider(lambda: [sched_metric])
+
+    for view in ("instance", "role", "dp", "node"):
+        result = collector.get_metrics(metrics_type=view)
+        assert "motor:endpoint_state" not in result, f"view={view} should not contain motor:endpoint_state"
+
+    assert "motor:endpoint_state" in collector.get_metrics(metrics_type="full")
+    assert "motor:endpoint_state" in collector.get_metrics(metrics_type="motor")
+    # 非法 type 回退 full 语义，附加族仍然输出。
+    assert "motor:endpoint_state" in collector.get_metrics(metrics_type="unknown-view")
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_get_metrics_includes_prefill_kv_hit_rate():
+    """P 实例节点以 motor:endpoint_state 的 kv_hit_tokens/kv_input_tokens/kv_hit_rate 样本输出命中率。
+
+    命中率统计最近 5 分钟窗口增量：命中增量 = 本地 HBM 缓存命中
+    （vllm:prefix_cache_hits_total）+ 外部缓存命中（vllm:external_prefix_cache_hits_total）
+    在窗口内的差值；输入增量 = 累计请求输入长度（vllm:prefix_cache_queries_total）差值。
+    仅对 role="prefill" 的节点统计。
+    """
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    def _counter(name: str, value: float) -> Metric:
+        m = Metric()
+        m.name = name
+        m.help = f"{name} counter"
+        m.type = MetricType.COUNTER
+        m.label = [f'{name}{{engine="0"}}']
+        m.value = [value]
+        return m
+
+    # P 实例（prefill）：本地命中 30 + 外部命中 10 = 窗口命中增量 40 / 输入增量 100 -> 命中率 0.4
+    collector._last_collects = {
+        1: {
+            "role": "prefill",
+            "endpoints": {
+                1: {
+                    "metrics": [
+                        _counter("vllm:prefix_cache_hits_total", 30.0),
+                        _counter("vllm:external_prefix_cache_hits_total", 10.0),
+                        _counter("vllm:prefix_cache_queries_total", 100.0),
+                    ],
+                    "pod_ip": "10.0.0.1",
+                },
+            },
+        },
+        # D 实例（decode）：不应输出命中率样本
+        2: {
+            "role": "decode",
+            "endpoints": {
+                1: {
+                    "metrics": [
+                        _counter("vllm:prefix_cache_hits_total", 10.0),
+                        _counter("vllm:prefix_cache_queries_total", 50.0),
+                    ],
+                    "pod_ip": "10.0.0.2",
+                },
+            },
+        },
+    }
+    collector._collects_version = 1
+    # 预置窗口内基线采样点（60 秒前 hit=0/input=0），本次采样输出窗口增量 delta=(40,100)。
+    collector._kv_hit_window = {(1, 1): [(time.time() - 60, 0.0, 0.0)]}
+
+    result = collector.get_metrics(metrics_type="full")
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_hit_tokens"} 40.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_input_tokens"} 100.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_hit_rate"} 0.4' in result
+    # decode 节点不生成命中率样本。
+    assert 'role="decode",stat="kv_hit_tokens"' not in result
+    assert 'role="decode",stat="kv_hit_rate"' not in result
+    # motor: 前缀族在 type=motor 过滤后同样保留。
+    motor_result = collector.get_metrics(metrics_type="motor")
+    assert 'role="prefill",stat="kv_hit_rate"} 0.4' in motor_result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_get_metrics_prefill_kv_hit_rate_window_expired():
+    """窗口内最早采样点超过 5 分钟被丢弃 → 无基线，窗口增量归零。"""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    def _counter(name: str, value: float) -> Metric:
+        m = Metric()
+        m.name = name
+        m.help = f"{name} counter"
+        m.type = MetricType.COUNTER
+        m.label = [f'{name}{{engine="0"}}']
+        m.value = [value]
+        return m
+
+    collector._last_collects = {
+        1: {
+            "role": "prefill",
+            "endpoints": {
+                1: {
+                    "metrics": [
+                        _counter("vllm:prefix_cache_hits_total", 30.0),
+                        _counter("vllm:external_prefix_cache_hits_total", 10.0),
+                        _counter("vllm:prefix_cache_queries_total", 100.0),
+                    ],
+                    "pod_ip": "10.0.0.1",
+                },
+            },
+        },
+    }
+    collector._collects_version = 1
+    # 基线采样点在 400 秒前，超出 5 分钟窗口，应被丢弃。
+    collector._kv_hit_window = {(1, 1): [(time.time() - 400, 0.0, 0.0)]}
+
+    result = collector.get_metrics(metrics_type="full")
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_hit_tokens"} 0.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_input_tokens"} 0.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_hit_rate"} 0.0' in result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_get_metrics_prefill_kv_hit_rate_engine_restart():
+    """引擎重启（计数回退）→ 窗口清空，增量从当前值重新累计（本次为 0）。"""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    def _counter(name: str, value: float) -> Metric:
+        m = Metric()
+        m.name = name
+        m.help = f"{name} counter"
+        m.type = MetricType.COUNTER
+        m.label = [f'{name}{{engine="0"}}']
+        m.value = [value]
+        return m
+
+    collector._last_collects = {
+        1: {
+            "role": "prefill",
+            "endpoints": {
+                1: {
+                    "metrics": [
+                        _counter("vllm:prefix_cache_hits_total", 30.0),
+                        _counter("vllm:external_prefix_cache_hits_total", 10.0),
+                        _counter("vllm:prefix_cache_queries_total", 100.0),
+                    ],
+                    "pod_ip": "10.0.0.1",
+                },
+            },
+        },
+    }
+    collector._collects_version = 1
+    # 窗口内最近采样值（hit=100/input=200）大于当前值（40/100）→ 判定引擎重启，窗口清空。
+    collector._kv_hit_window = {(1, 1): [(time.time() - 60, 100.0, 200.0)]}
+
+    result = collector.get_metrics(metrics_type="full")
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_hit_tokens"} 0.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_input_tokens"} 0.0' in result
+    assert 'motor:endpoint_state{instance_id="1",endpoint_id="1",role="prefill",stat="kv_hit_rate"} 0.0' in result
+    _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
 def test_get_metrics_instance():
     _cleanup_singletons()
     config = CoordinatorConfig()
@@ -1269,12 +1678,16 @@ def test_get_metrics_role_all():
 
     collector._last_collects = {
         0: {"role": "prefill", "endpoints": {0: {"metrics": [metric], "pod_ip": "10.0.0.1"}}},
+        1: {"role": "decode", "endpoints": {0: {"metrics": [metric], "pod_ip": "10.0.0.2"}}},
     }
     collector._collects_version = 1
 
     result = collector.get_metrics(metrics_type="role")
     assert isinstance(result, str)
     assert "prefill" in result
+    assert "decode" in result
+    assert result.endswith("\n")
+    assert "\n#" in result
     _cleanup_singletons()
 
 
@@ -1307,7 +1720,10 @@ def test_get_metrics_role_filtered():
     result = collector.get_metrics(metrics_type="role", role="prefill")
     assert isinstance(result, str)
     assert "prefill" in result
-    assert "decode" not in result
+    # role 过滤作用于引擎指标族（label 前置 role="prefill"）；motor:endpoint_state
+    # 附加样本（running/waiting 等）按设计跨角色全量输出，不参与 role 过滤。
+    assert 'vllm:num_requests_running{role="prefill",model="qwen"}' in result
+    assert 'vllm:num_requests_running{role="decode",model="qwen"}' not in result
     _cleanup_singletons()
 
 
@@ -1694,7 +2110,7 @@ def test_counter_rate_first_collection_creates_state():
     _effective, tps = computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=raw,
         ins_id=1,
         now=now,
@@ -1718,7 +2134,7 @@ def test_counter_rate_steady_state():
     _effective, tps1 = computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=1000.0,
         ins_id=1,
         now=t0,
@@ -1728,7 +2144,7 @@ def test_counter_rate_steady_state():
     _effective, tps2 = computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=1500.0,
         ins_id=1,
         now=t0 + dt,
@@ -1745,7 +2161,7 @@ def test_counter_rate_restart_by_instance_id():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=10000.0,
         ins_id=1,
         now=t0,
@@ -1753,7 +2169,7 @@ def test_counter_rate_restart_by_instance_id():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=11000.0,
         ins_id=1,
         now=t0 + dt,
@@ -1763,7 +2179,7 @@ def test_counter_rate_restart_by_instance_id():
     _effective, tps_restart = computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=50.0,
         ins_id=12,
         now=t0 + dt * 2,
@@ -1778,7 +2194,7 @@ def test_counter_rate_restart_by_instance_id():
     _effective, tps_post = computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=500.0,
         ins_id=12,
         now=t0 + dt * 3,
@@ -1795,7 +2211,7 @@ def test_counter_rate_restart_by_counter_drop():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=10000.0,
         ins_id=1,
         now=t0,
@@ -1804,7 +2220,7 @@ def test_counter_rate_restart_by_counter_drop():
     _effective, tps = computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=500.0,
         ins_id=1,
         now=t0 + dt,
@@ -1822,7 +2238,7 @@ def test_counter_rate_multiple_dp_ranks_independent():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=1000.0,
         ins_id=1,
         now=t0,
@@ -1830,7 +2246,7 @@ def test_counter_rate_multiple_dp_ranks_independent():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=1,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=2000.0,
         ins_id=1,
         now=t0,
@@ -1850,7 +2266,7 @@ def test_counter_rate_both_prompt_and_generation():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:prompt_tokens_total",
+        series="vllm:prompt_tokens_total",
         raw_counter=5000.0,
         ins_id=1,
         now=t0,
@@ -1858,7 +2274,7 @@ def test_counter_rate_both_prompt_and_generation():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=3000.0,
         ins_id=1,
         now=t0,
@@ -1877,7 +2293,7 @@ def test_counter_rate_negative_clamped_to_zero():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=1000.0,
         ins_id=1,
         now=t0,
@@ -1885,7 +2301,7 @@ def test_counter_rate_negative_clamped_to_zero():
     _effective, tps = computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=950.0,
         ins_id=1,
         now=t0 + dt,
@@ -2035,7 +2451,7 @@ def test_effective_counter_inherited_after_restart():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=10000.0,
         ins_id=5,
         now=t0,
@@ -2046,7 +2462,7 @@ def test_effective_counter_inherited_after_restart():
     computer._compute_effective_and_rate(
         job_name="job-1",
         dp_rank=0,
-        src_name="vllm:generation_tokens_total",
+        series="vllm:generation_tokens_total",
         raw_counter=50.0,
         ins_id=12,
         now=t0 + dt,
@@ -2118,6 +2534,44 @@ def test_raw_counter_corrected_after_restart():
     assert collects3[12]["endpoints"][0]["metrics"][0].value[0] == pytest.approx(11050.0)
 
 
+def test_plain_counter_survives_restart_per_label():
+    """request_success_total keeps each label's total across an instance restart."""
+    computer = MotorMetricComputer()
+
+    def _collects(ins_id, values):
+        metric = Metric(
+            name="vllm:request_success_total",
+            help="test",
+            type=MetricType.COUNTER,
+            label=[
+                'vllm:request_success_total{finished_reason="length"}',
+                'vllm:request_success_total{finished_reason="stop"}',
+            ],
+            value=list(values),
+        )
+        return {
+            ins_id: {
+                "role": "decode",
+                "job_name": "decode-0",
+                "endpoints": {0: {"metrics": [metric], "pod_ip": "10.0.0.1"}},
+            },
+        }
+
+    first = _collects(5, [1000.0, 0.0])
+    computer.compute_pre_aggregation(first)
+    assert first[5]["endpoints"][0]["metrics"][0].value == [1000.0, 0.0]
+
+    # Restart: new instance_id, engine counters start over.
+    after = _collects(12, [5.0, 0.0])
+    computer.compute_pre_aggregation(after)
+    # "length" resumes from 1000; "stop" never fired and must stay 0.
+    assert after[12]["endpoints"][0]["metrics"][0].value == [pytest.approx(1005.0), 0.0]
+
+
+def test_inherited_names_cover_plain_counters():
+    assert "vllm:request_success_total" in get_inherited_metric_names()
+
+
 def test_computed_registry_contains_tps_metrics():
     """TPS metrics are present in the built-in registry."""
     names = {d.name for d in _MOTOR_COMPUTED_METRICS}
@@ -2136,12 +2590,12 @@ def test_computed_registry_pre_aggregation_defs():
 
 
 def test_computed_registry_post_aggregation_defs():
-    """Post-aggregation phase contains worker_count definitions."""
+    """Post-aggregation phase contains worker_count / pd_ratio definitions."""
     defs = _get_defs_by_phase("post_aggregation")
     assert len(defs) >= 4
     for d in defs:
         assert d.phase == "post_aggregation"
-        assert d.compute_type == "worker_count"
+        assert d.compute_type in {"worker_count", "pd_ratio"}
 
 
 # ---------------------------------------------------------------------------
@@ -2221,3 +2675,153 @@ def test_dp_view_includes_tps_with_labels():
     assert 'dp_rank="0"' in result
     assert 'role="decode"' in result
     _cleanup_singletons()
+
+
+@patch("threading.Thread.start", MagicMock())
+def test_collect_metrics_survives_planner_exception():
+    """CapacityPlanner failure is contained: collection loop lives, last output kept."""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    # Seed a known-good planner output, then make update_planner blow up.
+    collector._motor_computer._planner_output = {"prefill_replicas_required": 3.0}
+    collector._get_available_instances = MagicMock(return_value=({}, {}))
+    collector._fetch_instance_metrics = MagicMock(return_value={})
+    collector._parse_metrics = MagicMock(return_value=True)
+    collector._motor_computer.update_planner = MagicMock(side_effect=RuntimeError("planner boom"))
+
+    with patch("motor.coordinator.metrics.metrics_collector.logger") as mock_logger:
+        collects = collector._collect_metrics()
+        mock_logger.error.assert_called_once()
+
+    # The collection cycle completes normally and the cached output survives.
+    assert collects == {}
+    assert collector._motor_computer._planner_output == {"prefill_replicas_required": 3.0}
+    _cleanup_singletons()
+
+
+# ---------------------------------------------------------------------------
+# Tests for /metrics?type=motor (only Motor's own metrics)
+# ---------------------------------------------------------------------------
+
+
+def test_motor_metrics_only_disabled_by_default():
+    """Without type=motor, /metrics returns all families (engine + motor)."""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    engine_metric = Metric(
+        name="vllm:num_requests_running",
+        help="Number of requests running.",
+        type=MetricType.GAUGE,
+        label=['vllm:num_requests_running{model="qwen"}'],
+        value=[5.0],
+    )
+    motor_metric = Metric(
+        name="motor:active_prefill_workers",
+        help="Number of active prefill instances",
+        type=MetricType.GAUGE,
+        label=["motor:active_prefill_workers"],
+        value=[1.0],
+    )
+    collector._last_collects = {
+        0: {
+            "role": "prefill",
+            "endpoints": {
+                0: {"metrics": [engine_metric], "pod_ip": "10.0.0.1"},
+                1: {"metrics": [motor_metric], "pod_ip": "10.0.0.2"},
+            },
+        },
+    }
+    collector._collects_version = 1
+
+    result = collector.get_metrics(metrics_type="full")
+    assert "vllm:num_requests_running" in result
+    assert "motor:active_prefill_workers" in result
+    _cleanup_singletons()
+
+
+def test_motor_metrics_only_keeps_motor_families():
+    """With type=motor, /metrics returns only motor: families."""
+    _cleanup_singletons()
+    config = CoordinatorConfig()
+    collector = MetricsCollector(config)
+
+    engine_metric = Metric(
+        name="vllm:num_requests_running",
+        help="Number of requests running.",
+        type=MetricType.GAUGE,
+        label=['vllm:num_requests_running{model="qwen"}'],
+        value=[5.0],
+    )
+    motor_metric = Metric(
+        name="motor:active_prefill_workers",
+        help="Number of active prefill instances",
+        type=MetricType.GAUGE,
+        label=["motor:active_prefill_workers"],
+        value=[1.0],
+    )
+    collector._last_collects = {
+        0: {
+            "role": "prefill",
+            "endpoints": {
+                0: {"metrics": [engine_metric], "pod_ip": "10.0.0.1"},
+                1: {"metrics": [motor_metric], "pod_ip": "10.0.0.2"},
+            },
+        },
+    }
+    collector._collects_version = 1
+
+    result = collector.get_metrics(metrics_type="motor")
+    assert "motor:active_prefill_workers" in result
+    assert "vllm:num_requests_running" not in result
+    _cleanup_singletons()
+
+
+def test_filter_motor_only_metrics_utility():
+    """_filter_motor_only_metrics drops non-motor families from Prometheus text."""
+    text = (
+        "# HELP vllm:num_requests_running Number of requests running.\n"
+        "# TYPE vllm:num_requests_running gauge\n"
+        'vllm:num_requests_running{model="qwen"} 5.0\n'
+        "# HELP motor:active_prefill_workers Number of active prefill instances\n"
+        "# TYPE motor:active_prefill_workers gauge\n"
+        "motor:active_prefill_workers 1.0\n"
+    )
+    filtered = _filter_motor_only_metrics(text)
+    assert "motor:active_prefill_workers" in filtered
+    assert "vllm:num_requests_running" not in filtered
+
+
+def test_filter_motor_only_metrics_empty():
+    """Empty / non-motor-only text degrade gracefully."""
+    assert _filter_motor_only_metrics("") == ""
+    assert _filter_motor_only_metrics("# HELP vllm:x a\n# TYPE vllm:x gauge\nvllm:x 1.0\n") == ""
+
+
+@pytest.mark.parametrize(("explicit_enable", "expected_warning"), [(False, False), (True, True)])
+@patch("threading.Thread.start", MagicMock())
+def test_fetch_kv_metrics_without_endpoint(explicit_enable, expected_warning):
+    """HA has no derivable host: auto mode stays quiet, explicit opt-in still warns."""
+    config = CoordinatorConfig()
+    config.prometheus_metrics_config.enable_kv_store_metrics = explicit_enable
+    config.prometheus_metrics_config.kv_store_backend = "mooncake"
+    config.prometheus_metrics_config.kv_store_service = ""
+    config.prometheus_metrics_config.kv_store_metrics_endpoint = ""
+    collector = MetricsCollector(config)
+    rate_limited_logger = collector._rl  # pylint: disable=protected-access
+
+    with (
+        patch.object(rate_limited_logger, "error_window") as mock_err,
+        patch("motor.coordinator.metrics.metrics_collector.requests.get") as mock_get,
+    ):
+        collector._fetch_kv_store_metrics()
+
+    mock_get.assert_not_called()
+    if expected_warning:
+        mock_err.assert_called_once()
+        assert mock_err.call_args[0][0] == "kv_store_metrics.no_endpoint"
+    else:
+        mock_err.assert_not_called()

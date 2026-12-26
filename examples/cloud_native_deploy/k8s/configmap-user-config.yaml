@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: mindie-pymotor-user-config
+  name: mindie-motor-user-config
   namespace: mindie
 data:
   user_config.json: |
@@ -24,9 +24,11 @@ data:
         "coordinator_infer_node_port": "-",
         "controller_node_selector": {},
         "coordinator_node_selector": {},
+        "encode_node_selector": {},
         "prefill_node_selector": {
           "node-role.kubernetes.io/prefill": "true"
         },
+        "hybrid_node_selector": {},
         "decode_node_selector": {
           "node-role.kubernetes.io/decode": "true"
         },

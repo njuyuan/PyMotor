@@ -15,13 +15,125 @@ import time
 
 import pytest
 
-from motor.config.coordinator import CoordinatorConfig
+from motor.config.coordinator import CoordinatorConfig, SchedulerConfig, SchedulerType, _merge_kv_store_metrics_config
+from motor.config.config_utils import resolve_render_enabled
+
+
+@pytest.mark.parametrize(
+    ("detectors", "expected"),
+    [
+        ({}, False),
+        ({"token_repeat": {"enabled": False}}, False),
+        ({"token_repeat": {"enabled": True}}, True),
+        ({"future_detector": {"enabled": True}}, True),
+    ],
+)
+def test_runtime_guard_is_derived_from_decode_config(tmp_path, detectors, expected):
+    config_path = tmp_path / "user_config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "motor_coordinator_config": {},
+                "motor_engine_prefill_config": {
+                    "engine_config": {
+                        "additional_config": {"runtime_config": {"detector": {"token_repeat": {"enabled": True}}}}
+                    }
+                },
+                "motor_engine_decode_config": {
+                    "engine_config": {"additional_config": {"runtime_config": {"detector": detectors}}}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = CoordinatorConfig.from_json(str(config_path))
+    assert config.runtime_guard_enabled is expected
+    assert "runtime_guard_enabled" not in config.to_dict()
+
+
+def test_runtime_guard_accepts_json_encoded_additional_config_and_requires_restart(tmp_path):
+    config_path = tmp_path / "user_config.json"
+    additional = {"runtime_config": {"detector": {"logits_finite": {"enabled": True}}}}
+    data = {
+        "motor_coordinator_config": {},
+        "motor_engine_decode_config": {"engine_config": {"additional-config": json.dumps(additional)}},
+    }
+    config_path.write_text(json.dumps(data), encoding="utf-8")
+    config = CoordinatorConfig.from_json(str(config_path))
+    assert config.runtime_guard_enabled is True
+    additional["runtime_config"]["detector"]["logits_finite"]["enabled"] = False
+    data["motor_engine_decode_config"]["engine_config"]["additional-config"] = json.dumps(additional)
+    config_path.write_text(json.dumps(data), encoding="utf-8")
+    config.last_modified = 0
+    assert config.reload()
+    assert config.runtime_guard_enabled is True
+    assert CoordinatorConfig.from_json(str(config_path)).runtime_guard_enabled is False
+
+
+def test_standalone_coordinator_config_needs_no_engine_or_controller_sections(tmp_path):
+    """A single-model standalone file loads without control-plane sections."""
+    config_path = tmp_path / "standalone.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "motor_coordinator_config": {
+                    "aigw": {"id": "test-model", "p_max_seqlen": 4096, "d_max_seqlen": 4096},
+                    "scheduler_config": {"scheduler_type": "load_balance"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config = CoordinatorConfig.from_json(str(config_path))
+
+    assert config.get_aigw_models()["id"] == "test-model"
+
+
+def test_native_count_limits_load_from_user_config(tmp_path):
+    path = tmp_path / "user_config.json"
+    limits = {"max_inflight": 3, "timeout_seconds": 1.5}
+    path.write_text(json.dumps({"motor_coordinator_config": {"count_tokens_config": limits}}), encoding="utf-8")
+    config = CoordinatorConfig.from_json(str(path))
+    assert config.count_tokens_config.max_inflight == 3
+    assert config.count_tokens_config.timeout_seconds == 1.5
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("max_inflight", 0),
+        ("max_inflight", True),
+        ("max_inflight", 1.5),
+        ("timeout_seconds", 0),
+        ("timeout_seconds", float("nan")),
+        ("timeout_seconds", float("inf")),
+    ],
+)
+def test_reject_invalid_native_count_limits(key, value):
+    config = CoordinatorConfig()
+    setattr(config.count_tokens_config, key, value)
+    with pytest.raises(ValueError, match=f"count_tokens_config[.]{key}"):
+        config.validate_config()
+
+
+def test_controller_integration_enabled_is_ignored_when_present(tmp_path):
+    """Legacy standalone configs may still carry the removed key; it is ignored."""
+    config_path = tmp_path / "legacy-standalone.json"
+    config_path.write_text(
+        json.dumps({"motor_coordinator_config": {"controller_integration_enabled": False}}),
+        encoding="utf-8",
+    )
+
+    config = CoordinatorConfig.from_json(str(config_path))
+
+    assert not hasattr(config, "controller_integration_enabled")
 
 
 @pytest.fixture
 def _temp_json_file():
     """Fixture for temporary JSON file that gets cleaned up."""
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.coordinator.json', delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".coordinator.json", delete=False) as f:
         _fpath = f.name
 
     yield _fpath
@@ -57,6 +169,7 @@ COMPLETE_CONFIG = {
         "max_retry": 5,
         "retry_delay": 0.2,
         "first_token_timeout": 600,
+        "decode_first_token_timeout": 480,
         "infer_timeout": 3600,
     },
     "tls_config": {},
@@ -67,6 +180,7 @@ COMPLETE_CONFIG = {
         "read_timeout": 15,
         "write_timeout": 15,
         "keep_alive_timeout": 60,
+        "engine_client_keepalive_expiry": 3.0,
     },
     "api_key_config": {
         "enable_api_key": True,
@@ -113,14 +227,271 @@ def test_default_config_initialization():
     assert config.exception_config.reschedule_enabled is False
     assert not hasattr(config.exception_config, "recompute_enabled")
     assert config.exception_config.first_token_timeout == 600
+    assert config.exception_config.decode_first_token_timeout == 480
     assert not hasattr(config.scheduler_config, "deploy_mode")
-    assert config.scheduler_config.scheduler_type.value == "load_balance"
+    assert config.scheduler_config.prefill_scheduler_type.value == "load_balance"
+    assert config.scheduler_config.decode_scheduler_type.value == "load_balance"
     assert config.timeout_config.request_timeout == 30
+    assert config.timeout_config.engine_client_keepalive_expiry == 3.0
     assert config.api_key_config.enable_api_key is False
     assert config.mgmt_api_key_config.enable_api_key is False
     assert config.rate_limit_config.enable_rate_limit is False
     assert config.api_config.coordinator_api_infer_port == 1025
     assert config.api_config.coordinator_api_mgmt_port == 1026
+    assert config.render_config.enable_token_only_decode is False
+    assert config.render_config.backend == "rust"
+    assert config.render_config.launch_args == {}
+    assert config.token_obfuscation_config.enable is False
+    assert config.token_obfuscation_config.vocab_size == 0
+    assert config.token_obfuscation_config.seed_content == ""
+    assert config.token_obfuscation_config.token_white_list == []
+
+
+def test_token_obfuscation_requires_vocab_size_or_model_dir() -> None:
+    """Unset vocab_size is read from config.json; without a model directory it must be given."""
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.enable = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.token_white_list = [151643]
+
+    with pytest.raises(ValueError, match="vocab_size must be explicitly configured or resolvable"):
+        config.validate_config()
+
+
+def test_token_obfuscation_vocab_size_optional_with_model_dir() -> None:
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.enable = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.token_white_list = [151643]
+    config.engine_model_paths = ["/data/weights/model-obf"]
+
+    config.validate_config()
+
+
+def test_token_obfuscation_vocab_size_rejects_multiple_model_dirs() -> None:
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.enable = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.token_white_list = [151643]
+    config.engine_model_paths = ["/data/weights/a-obf", "/data/weights/b-obf"]
+
+    with pytest.raises(ValueError, match="vocab_size must be explicitly configured or resolvable"):
+        config.validate_config()
+
+    config.token_obfuscation_config.model_path = "/data/weights/a-obf"
+    config.validate_config()
+
+
+def test_token_obfuscation_requires_explicit_white_list() -> None:
+    """The white list is model-specific, so it must not be preset in code."""
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.enable = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.vocab_size = 151936
+
+    with pytest.raises(ValueError, match="token_white_list must be explicitly configured"):
+        config.validate_config()
+
+    config.token_obfuscation_config.token_white_list = [151643, 198]
+    config.validate_config()
+
+
+def test_token_obfuscation_rejects_white_list_out_of_vocab() -> None:
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.enable = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.vocab_size = 100
+    config.token_obfuscation_config.token_white_list = [99]
+    config.validate_config()
+
+    config.token_obfuscation_config.token_white_list = [100]
+    with pytest.raises(ValueError, match="integer token ids within vocab_size"):
+        config.validate_config()
+
+
+def test_token_obfuscation_requires_render() -> None:
+    config = CoordinatorConfig()
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.enable = True
+
+    with pytest.raises(ValueError, match="requires render_config.enable=true"):
+        config.validate_config()
+
+
+@pytest.mark.parametrize("image_obfuscation", [False, True])
+def test_obfuscation_requires_token_only_decode(image_obfuscation: bool) -> None:
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.token_obfuscation_config.enable = True
+    if image_obfuscation:
+        config.token_obfuscation_config.image_config.enable = True
+
+    with pytest.raises(ValueError, match="requires render_config.enable_token_only_decode=true"):
+        config.validate_config()
+
+
+def test_token_obfuscation_requires_explicit_seed() -> None:
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.enable = True
+
+    with pytest.raises(ValueError, match="seed_content must be explicitly configured"):
+        config.validate_config()
+
+
+def test_image_obfuscation_ignored_when_master_switch_off() -> None:
+    """image_config is nested under token_obfuscation_config; outer enable=false skips it."""
+    config = CoordinatorConfig()
+    config.token_obfuscation_config.enable = False
+    config.token_obfuscation_config.image_config.enable = True
+
+    config.validate_config()
+
+
+def test_image_obfuscation_requires_render() -> None:
+    """Image permutation runs on the Render payload, so Render must be enabled."""
+    config = CoordinatorConfig()
+    config.token_obfuscation_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.image_config.enable = True
+
+    with pytest.raises(ValueError, match="image_config requires render_config.enable=true"):
+        config.validate_config()
+
+
+def test_image_obfuscation_requires_explicit_seed() -> None:
+    """Image client permutes the same seed, so an empty seed must be rejected too."""
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.token_obfuscation_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.image_config.enable = True
+
+    with pytest.raises(ValueError, match="seed_content must be explicitly configured"):
+        config.validate_config()
+
+
+def test_image_obfuscation_requires_geometry_or_model_dir() -> None:
+    """Unset geometry is read from the served weights directory; without one it must be given."""
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.token_obfuscation_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.image_config.enable = True
+
+    with pytest.raises(ValueError, match=r"image_config requires explicit geometry \(patch_size"):
+        config.validate_config()
+
+
+def test_image_obfuscation_geometry_optional_with_model_dir() -> None:
+    """A served model directory makes the geometry optional (resolved from the model files)."""
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.token_obfuscation_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.vocab_size = 151936
+    config.token_obfuscation_config.token_white_list = [151643]
+    config.token_obfuscation_config.image_config.enable = True
+    config.engine_model_paths = ["/data/weights/model-obf"]
+
+    config.validate_config()
+
+
+def test_image_obfuscation_model_path_makes_geometry_optional() -> None:
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.token_obfuscation_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.vocab_size = 151936
+    config.token_obfuscation_config.token_white_list = [151643]
+    config.token_obfuscation_config.image_config.enable = True
+    config.token_obfuscation_config.image_config.model_path = "/data/weights/model-obf"
+
+    config.validate_config()
+
+
+def test_image_obfuscation_explicit_geometry_wins_over_model_dir() -> None:
+    """Explicitly configured fields stay untouched, so no model directory is required."""
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.token_obfuscation_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.vocab_size = 151936
+    config.token_obfuscation_config.token_white_list = [151643]
+    image_config = config.token_obfuscation_config.image_config
+    image_config.enable = True
+    image_config.patch_size = 16
+    image_config.merge_size = 2
+    image_config.temporal_patch_size = 2
+    image_config.longest_edge = 16777216
+    image_config.shortest_edge = 65536
+
+    config.validate_config()
+
+
+def test_image_obfuscation_rejects_inverted_edge_range() -> None:
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.token_obfuscation_config.enable = True
+    config.render_config.backend = "python"
+    config.render_config.enable_token_only_decode = True
+    config.token_obfuscation_config.seed_content = "seed"
+    config.token_obfuscation_config.vocab_size = 151936
+    config.token_obfuscation_config.token_white_list = [151643]
+    image_config = config.token_obfuscation_config.image_config
+    image_config.enable = True
+    image_config.patch_size = 16
+    image_config.merge_size = 2
+    image_config.temporal_patch_size = 2
+    image_config.shortest_edge = 16777216
+    image_config.longest_edge = 65536
+
+    with pytest.raises(ValueError, match="longest_edge must be greater than or equal to shortest_edge"):
+        config.validate_config()
+
+
+def test_from_json_collects_engine_model_paths(_temp_json_file) -> None:
+    """Engine sections expose the served weights directory for data-obfuscation auto-reading."""
+    raw = {
+        "motor_coordinator_config": {"scheduler_config": {"deploy_mode": "single_node"}},
+        "motor_engine_prefill_config": {"engine_config": {"model": "/data/weights/shared-obf"}},
+        "motor_engine_decode_config": {"engine_config": {"model": "/data/weights/shared-obf"}},
+        "motor_engine_union_config": {"model_config": {"model_path": "/data/weights/legacy-obf"}},
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(raw, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.engine_model_paths == ["/data/weights/shared-obf", "/data/weights/legacy-obf"]
 
 
 def test_from_json_success(_temp_json_file):
@@ -147,7 +518,7 @@ def test_from_json_success(_temp_json_file):
         },
     }
 
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(test_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -169,7 +540,7 @@ def test_from_json_migrates_deprecated_recompute_config(_temp_json_file, caplog)
             "recompute_max_retry": 9,
         }
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(test_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -187,7 +558,7 @@ def test_new_reschedule_config_takes_precedence_over_deprecated_alias(_temp_json
             "reschedule_config": {"enable": True},
         }
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(test_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -219,7 +590,7 @@ def test_from_json_maps_hybrid_instances(_temp_json_file):
             "engine_config": {"max_model_len": 2048},
         },
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -356,7 +727,7 @@ def test_from_json_maps_pd_fallback_switch_from_scheduler_config(_temp_json_file
             }
         },
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -364,9 +735,66 @@ def test_from_json_maps_pd_fallback_switch_from_scheduler_config(_temp_json_file
     assert config.scheduler_config.enable_pd_separation_fallback_to_hybrid is False
 
 
+@pytest.mark.parametrize(
+    ("role", "section", "expected"),
+    [
+        ("prefill", {"engine_config": {"pipeline_parallel_size": 2}}, False),
+        ("decode", {"engine_config": {"pipeline-parallel-size": 2}}, False),
+        ("prefill", {"model_config": {"parallel_config": {"pp_size": 2}}}, False),
+        ("decode", {"engine_config": {"additional_config": {"recompute_scheduler_enable": True}}}, False),
+        (
+            "decode",
+            {"engine_config": {"additional-config": {"scheduler_config": {"recompute_scheduler_enable": "True"}}}},
+            False,
+        ),
+        (
+            "decode",
+            {"engine_config": {"additional_config": '{"scheduler_config": {"recompute_scheduler_enable": true}}'}},
+            False,
+        ),
+        ("decode", {"engine_config": {"additional_config": {"recompute_scheduler_enable": "False"}}}, True),
+        (
+            "decode",
+            {"engine_config": {"additional_config": {"scheduler_config": {"recompute_scheduler_enable": False}}}},
+            True,
+        ),
+        ("prefill", {"engine_config": {"additional_config": {"recompute_scheduler_enable": True}}}, True),
+        ("union", {"engine_config": {"pipeline_parallel_size": 2}}, True),
+        ("decode", {"engine_config": {"pipeline_parallel_size": 1}}, True),
+        ("decode", {}, True),
+    ],
+)
+def test_pd_fallback_is_disabled_for_incompatible_engine_features(tmp_path, role, section, expected):
+    """PP on either PD leg or Decode recompute must override even an explicit opt-in."""
+    scheduler = {"enable_pd_separation_fallback_to_hybrid": True}
+    data = {"motor_coordinator_config": {"scheduler_config": scheduler}, f"motor_engine_{role}_config": section}
+    path = tmp_path / "user_config.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    config = CoordinatorConfig.from_json(str(path))
+
+    assert config.scheduler_config.enable_pd_separation_fallback_to_hybrid is expected
+    assert json.loads(path.read_text(encoding="utf-8")) == data
+
+
+def test_pd_fallback_guard_is_reapplied_on_reload(tmp_path):
+    path = tmp_path / "user_config.json"
+    data = {"motor_coordinator_config": {}, "motor_engine_prefill_config": {"engine_config": {}}}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    config = CoordinatorConfig.from_json(str(path))
+    assert config.scheduler_config.enable_pd_separation_fallback_to_hybrid
+
+    for pp_size in (2, 1):
+        data["motor_engine_prefill_config"]["engine_config"]["pipeline_parallel_size"] = pp_size
+        path.write_text(json.dumps(data), encoding="utf-8")
+        config.last_modified = 0
+        assert config.reload()
+        assert config.scheduler_config.enable_pd_separation_fallback_to_hybrid is (pp_size == 1)
+
+
 def test_from_json_with_invalid_json(_temp_json_file):
     """Test loading configuration from invalid JSON file"""
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         f.write("invalid json content")
 
     # Should use default configuration instead of raising exception
@@ -504,6 +932,106 @@ def test_precision_detection_config_validation_non_positive_probe_timeout():
         c.validate_config()
 
 
+def test_circuit_config_defaults():
+    """Absent ``circuit_config`` keeps the historical enable/3/30s/300s behavior."""
+    config = CoordinatorConfig()
+    assert config.circuit_config.enable is True
+    assert config.circuit_config.failure_threshold == 3
+    assert config.circuit_config.base_timeout_s == 30.0
+    assert config.circuit_config.max_timeout_s == 300.0
+
+
+def test_from_json_loads_circuit_config_top_level(_temp_json_file):
+    """``circuit_config`` merges from flat coordinator JSON."""
+    test_config = {
+        "circuit_config": {
+            "enable": False,
+            "failure_threshold": 5,
+            "base_timeout_s": 10.0,
+            "max_timeout_s": 120.0,
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.circuit_config.enable is False
+    assert config.circuit_config.failure_threshold == 5
+    assert config.circuit_config.base_timeout_s == 10.0
+    assert config.circuit_config.max_timeout_s == 120.0
+
+
+def test_from_json_loads_circuit_config_motor_coordinator_wrapper(_temp_json_file):
+    """``circuit_config`` loads from ``motor_coordinator_config`` user config shape."""
+    wrapped = {
+        "motor_coordinator_config": {
+            "circuit_config": {
+                "enable": False,
+                "failure_threshold": 5,
+                "base_timeout_s": 10.0,
+                "max_timeout_s": 120.0,
+            }
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(wrapped, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.circuit_config.enable is False
+    assert config.circuit_config.failure_threshold == 5
+    assert config.circuit_config.base_timeout_s == 10.0
+    assert config.circuit_config.max_timeout_s == 120.0
+
+
+def test_from_json_absent_circuit_config_keeps_defaults(_temp_json_file):
+    """A user config without ``circuit_config`` leaves defaults untouched."""
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump({"motor_coordinator_config": {"exception_config": {"max_retry": 2}}}, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.circuit_config.enable is True
+    assert config.circuit_config.failure_threshold == 3
+    assert config.circuit_config.base_timeout_s == 30.0
+    assert config.circuit_config.max_timeout_s == 300.0
+
+
+def test_circuit_config_validation_non_positive_failure_threshold():
+    with pytest.raises(ValueError, match="circuit_config.failure_threshold"):
+        c = CoordinatorConfig()
+        c.circuit_config.failure_threshold = 0
+        c.validate_config()
+
+
+def test_circuit_config_validation_non_positive_base_timeout():
+    with pytest.raises(ValueError, match="circuit_config.base_timeout_s"):
+        c = CoordinatorConfig()
+        c.circuit_config.base_timeout_s = 0
+        c.validate_config()
+
+
+def test_circuit_config_validation_non_positive_max_timeout():
+    with pytest.raises(ValueError, match="circuit_config.max_timeout_s"):
+        c = CoordinatorConfig()
+        c.circuit_config.max_timeout_s = 0
+        c.validate_config()
+
+
+def test_circuit_config_validation_base_exceeds_max():
+    with pytest.raises(ValueError, match="circuit_config.base_timeout_s must be <= "):
+        c = CoordinatorConfig()
+        c.circuit_config.base_timeout_s = 300.0
+        c.circuit_config.max_timeout_s = 30.0
+        c.validate_config()
+
+
+def test_circuit_config_validation_base_equals_max_ok():
+    """base == max is a valid configuration (no doubling possible)."""
+    c = CoordinatorConfig()
+    c.circuit_config.base_timeout_s = 60.0
+    c.circuit_config.max_timeout_s = 60.0
+    c.validate_config()
+
+
 def test_config_validation_success():
     """Test successful configuration validation"""
     config = CoordinatorConfig()
@@ -524,14 +1052,18 @@ def test_config_validation_rejects_enabled_management_auth_without_key_file():
     [
         ("log_max_line_length", -1, "log_max_line_length must be greater than 0"),
         ("max_retry", -1, "max_retry cannot be negative"),
+        ("max_retry", "abc", "max_retry must be a number, got str"),
+        ("max_retry", True, "max_retry must be a number, got bool"),
         ("retry_delay", -0.1, "retry_delay must be greater than 0"),
         ("first_token_timeout", -1, "first_token_timeout must be greater than 0"),
+        ("decode_first_token_timeout", 0, "decode_first_token_timeout must be greater than 0"),
         ("infer_timeout", 0, "infer_timeout must be greater than 0"),
         ("request_timeout", -1, "request_timeout must be greater than 0"),
         ("connection_timeout", 0, "connection_timeout must be greater than 0"),
         ("read_timeout", -1, "read_timeout must be greater than 0"),
         ("write_timeout", 0, "write_timeout must be greater than 0"),
         ("keep_alive_timeout", -1, "keep_alive_timeout must be greater than 0"),
+        ("engine_client_keepalive_expiry", 0, "engine_client_keepalive_expiry must be greater than 0"),
         ("coordinator_api_infer_port", 0, "coordinator_api_infer_port must be in range 1-65535"),
         ("coordinator_api_mgmt_port", 65536, "coordinator_api_mgmt_port must be in range 1-65535"),
         ("max_requests", -1, "max_requests must be greater than 0"),
@@ -550,9 +1082,22 @@ def test_config_validation_errors(param, value, expected_error):
         config = CoordinatorConfig()
         if param in ["log_max_line_length"]:
             setattr(config.logging_config, param, value)
-        elif param in ["max_retry", "retry_delay", "first_token_timeout", "infer_timeout"]:
+        elif param in [
+            "max_retry",
+            "retry_delay",
+            "first_token_timeout",
+            "decode_first_token_timeout",
+            "infer_timeout",
+        ]:
             setattr(config.exception_config, param, value)
-        elif param in ["request_timeout", "connection_timeout", "read_timeout", "write_timeout", "keep_alive_timeout"]:
+        elif param in [
+            "request_timeout",
+            "connection_timeout",
+            "read_timeout",
+            "write_timeout",
+            "keep_alive_timeout",
+            "engine_client_keepalive_expiry",
+        ]:
             setattr(config.timeout_config, param, value)
         elif param in ["coordinator_api_infer_port", "coordinator_api_mgmt_port"]:
             setattr(config.api_config, param, value)
@@ -637,41 +1182,48 @@ def test_config_validation_multiple_errors():
 def test_to_dict():
     """Test configuration serialization to dict"""
     config = CoordinatorConfig()
+    config.engine_model_paths = ["/data/weights/model-obf"]
     config_dict = config.to_dict()
+
+    # Internal fields derived from the engine sections stay out of the public configuration
+    assert "engine_model_paths" not in config_dict
+    assert "config_path" not in config_dict
 
     # Check that all config sections are present
     expected_keys = [
-        'logging_config',
-        'prometheus_metrics_config',
-        'exception_config',
-        'scheduler_config',
-        'inference_workers_config',
-        'infer_tls_config',
-        'mgmt_tls_config',
-        'etcd_tls_config',
-        'timeout_config',
-        'api_key_config',
-        'mgmt_api_key_config',
-        'rate_limit_config',
-        'standby_config',
-        'etcd_config',
-        'aigw_model',
-        'api_config',
+        "logging_config",
+        "prometheus_metrics_config",
+        "exception_config",
+        "scheduler_config",
+        "inference_workers_config",
+        "infer_tls_config",
+        "mgmt_tls_config",
+        "etcd_tls_config",
+        "timeout_config",
+        "api_key_config",
+        "mgmt_api_key_config",
+        "rate_limit_config",
+        "standby_config",
+        "etcd_config",
+        "aigw_model",
+        "api_config",
     ]
 
     for key in expected_keys:
         assert key in config_dict
 
     # Check that internal fields are not present
-    assert 'config_path' not in config_dict
-    assert 'last_modified' not in config_dict
+    assert "config_path" not in config_dict
+    assert "last_modified" not in config_dict
 
     # Check enum serialization
-    assert 'deploy_mode' not in config_dict['scheduler_config']
-    assert config_dict['scheduler_config']['scheduler_type'] == 'load_balance'
-    assert config_dict['exception_config']['reschedule_config']['enable'] is False
-    assert 'recompute_enabled' not in config_dict['exception_config']
-    assert 'recompute_max_retry' not in config_dict['exception_config']
+    assert "deploy_mode" not in config_dict["scheduler_config"]
+    assert "scheduler_type" not in config_dict["scheduler_config"]
+    assert config_dict["scheduler_config"]["prefill_scheduler_type"] == "load_balance"
+    assert config_dict["scheduler_config"]["decode_scheduler_type"] == "load_balance"
+    assert config_dict["exception_config"]["reschedule_config"]["enable"] is False
+    assert "recompute_enabled" not in config_dict["exception_config"]
+    assert "recompute_max_retry" not in config_dict["exception_config"]
 
 
 def test_save_to_json(_temp_json_file):
@@ -684,12 +1236,12 @@ def test_save_to_json(_temp_json_file):
     assert success is True
 
     # Verify saved content
-    with open(_temp_json_file, 'r', encoding="utf-8") as f:
+    with open(_temp_json_file, "r", encoding="utf-8") as f:
         saved_data = json.load(f)
 
-    assert saved_data['logging_config']['log_level'] == 'DEBUG'
-    assert saved_data['exception_config']['max_retry'] == 10
-    assert 'deploy_mode' not in saved_data['scheduler_config']
+    assert saved_data["logging_config"]["log_level"] == "DEBUG"
+    assert saved_data["exception_config"]["max_retry"] == 10
+    assert "deploy_mode" not in saved_data["scheduler_config"]
 
 
 def test_save_to_json_invalid_path():
@@ -743,7 +1295,7 @@ def test_config_summary_includes_hybrid_fields(_temp_json_file):
             "engine_config": {"max_model_len": 2048},
         },
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -783,7 +1335,7 @@ def test_config_summary_pd_disaggregation_fields(_temp_json_file):
             "engine_config": {"max_model_len": 2048},
         },
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -813,7 +1365,7 @@ def test_reload_config(_temp_json_file):
     """Test configuration reload functionality"""
     # Create initial config
     initial_config = {"exception_config": {"max_retry": 5}}
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(initial_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -821,7 +1373,7 @@ def test_reload_config(_temp_json_file):
 
     # Modify config file
     updated_config = {"exception_config": {"max_retry": 10}}
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(updated_config, f)
 
     # Force update file modification time
@@ -837,7 +1389,7 @@ def test_reload_config(_temp_json_file):
 def test_reload_config_file_not_modified(_temp_json_file):
     """Test reload when config file is not modified"""
     initial_config = {"exception_config": {"max_retry": 5}}
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(initial_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -877,7 +1429,7 @@ def test_from_json_maps_union_kv_events_to_prefill_kv_event_config(_temp_json_fi
         },
         "kv_conductor_config": {"http_server_port": 14444},
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -917,7 +1469,7 @@ def test_from_json_prefill_kv_event_prefers_prefill_over_union(_temp_json_file):
         },
         "kv_conductor_config": {"http_server_port": 13333},
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -940,7 +1492,7 @@ def test_from_json_union_without_kv_events_skips_auto_merge(_temp_json_file):
             },
         },
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -965,7 +1517,7 @@ def test_from_json_maps_prefill_kv_events_regression(_temp_json_file):
         },
         "kv_conductor_config": {"http_server_port": 15555},
     }
-    with open(_temp_json_file, 'w', encoding="utf-8") as f:
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
         json.dump(user_config, f)
 
     config = CoordinatorConfig.from_json(_temp_json_file)
@@ -991,6 +1543,7 @@ def test_from_json_loads_nested_kv_affinity(_temp_json_file):
                 "w_npu": 1.0,
                 "w_cpu": 0.5,
                 "w_disk": 0.25,
+                "hit_rate_threshold": 0.3,
             },
         }
     }
@@ -1007,6 +1560,7 @@ def test_from_json_loads_nested_kv_affinity(_temp_json_file):
     assert affinity.w_npu == 1.0
     assert affinity.w_cpu == 0.5
     assert affinity.w_disk == 0.25
+    assert affinity.hit_rate_threshold == 0.3
 
 
 def test_from_json_migrates_legacy_flat_kv_affinity_keys(_temp_json_file, caplog):
@@ -1049,6 +1603,72 @@ def test_from_json_nested_kv_affinity_wins_over_legacy_flat(_temp_json_file):
     affinity = config.scheduler_config.kv_affinity
     assert affinity.mode == "unified"
     assert affinity.load_weight == 1.5
+
+
+def test_from_json_migrates_legacy_dynamic_bucket_keys(_temp_json_file, caplog):
+    test_config = {
+        "scheduler_config": {
+            "dynamic_bucket_short_median": 2048,
+            "dynamic_bucket_long_median": 8192,
+            "dynamic_bucket_border": 4096,
+            "dynamic_bucket_length_scale": 2.0,
+            "dynamic_bucket_load_scale": 8.0,
+            "dynamic_bucket_short_bucket_count": 1,
+            "dynamic_bucket_long_bucket_count": 2,
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    scheduler = config.scheduler_config
+    assert scheduler.dynamic_bucket_boundaries == [4096]
+    assert scheduler.dynamic_bucket_medians == [2048, 8192]
+    assert scheduler.dynamic_bucket_counts == [1, 2]
+    assert scheduler.dynamic_bucket_legacy_layout is True
+    assert scheduler.dynamic_bucket_length_scales == [2.0, 2.0]
+    assert scheduler.dynamic_bucket_load_scales == [8.0, 8.0]
+    assert "dynamic_bucket_* flat keys are deprecated" in caplog.text
+
+
+def test_from_json_new_dynamic_bucket_layout_wins_over_legacy_keys(_temp_json_file, caplog):
+    test_config = {
+        "scheduler_config": {
+            "dynamic_bucket_boundaries": [1024, 2048],
+            "dynamic_bucket_medians": [512, 1536, 4096],
+            "dynamic_bucket_border": 4096,
+            "dynamic_bucket_short_median": 2048,
+            "dynamic_bucket_long_median": 8192,
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    scheduler = config.scheduler_config
+    assert scheduler.dynamic_bucket_boundaries == [1024, 2048]
+    assert scheduler.dynamic_bucket_medians == [512, 1536, 4096]
+    assert scheduler.dynamic_bucket_legacy_layout is False
+    assert "legacy dynamic_bucket keys" in caplog.text
+    assert "are ignored" in caplog.text
+
+
+def test_kv_affinity_hit_rate_threshold_default_and_validation():
+    """hit_rate_threshold defaults to 0 and must stay in [0, 1]."""
+    config = CoordinatorConfig()
+    assert config.scheduler_config.kv_affinity.hit_rate_threshold == 0.0
+    config.validate_config()
+
+    config.scheduler_config.kv_affinity.hit_rate_threshold = 1.0
+    config.validate_config()
+
+    config.scheduler_config.kv_affinity.hit_rate_threshold = -0.1
+    with pytest.raises(ValueError, match="kv_affinity.hit_rate_threshold cannot be negative"):
+        config.validate_config()
+
+    config.scheduler_config.kv_affinity.hit_rate_threshold = 1.1
+    with pytest.raises(ValueError, match="kv_affinity.hit_rate_threshold must be in \\[0, 1\\]"):
+        config.validate_config()
 
 
 def test_invalid_context_budget_mode_is_rejected():
@@ -1107,3 +1727,484 @@ def test_context_budget_reuses_engine_model_config_without_kv_events(_temp_json_
     assert config.scheduler_config.kv_conductor_config.conductor_service == "manual-conductor"
     assert config.aigw_model["p_max_seqlen"] == 8192
     assert config.aigw_model["d_max_seqlen"] == 4096
+
+
+def test_render_config_reuses_engine_model_metadata_without_kv_events(_temp_json_file):
+    user_config = {
+        "motor_coordinator_config": {
+            "render_config": {
+                "enable": True,
+                "enable_token_only_decode": True,
+                "backend": "python",
+                "endpoint": {"host": "127.0.0.1", "port": 8200},
+                "timeout_ms": 1500,
+                "image_name": "vllm-render-cpu:test",
+                "launch_args": {"renderer_num_workers": 7, "tool_call_parser": "hermes"},
+            },
+        },
+        "motor_engine_union_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "served_model_name": "qwen",
+                "model": "/mnt/weight/qwen",
+                "max_model_len": 4096,
+            },
+        },
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.render_config.enable is True
+    assert config.render_config.enable_token_only_decode is True
+    assert config.render_config.launch_args == {"renderer_num_workers": 7, "tool_call_parser": "hermes"}
+    assert config.scheduler_config.kv_conductor_config.model_path == "/mnt/weight/qwen"
+
+
+@pytest.mark.parametrize(
+    ("render_config", "scheduler_config", "engines", "expected"),
+    [
+        (None, {"prefill_scheduler_type": "kv_cache_affinity"}, {"prefill": "vllm"}, True),
+        ({"enable": False}, {"prefill_scheduler_type": "kv_cache_affinity"}, {"union": "vllm"}, False),
+        (None, {"prefill_scheduler_type": "load_balance"}, {"union": "vllm"}, False),
+        (None, {"scheduler_type": "KV_CACHE_AFFINITY"}, {"union": "vllm"}, True),
+        (None, {"prefill_scheduler_type": "Kv_Cache_Affinity"}, {"prefill": "vllm", "decode": "vllm"}, True),
+        (None, {"prefill_scheduler_type": "kv_cache_affinity"}, {"prefill": "sglang"}, False),
+        (None, {"prefill_scheduler_type": "kv_cache_affinity"}, {"union": "mindie-llm"}, False),
+        (None, {"prefill_scheduler_type": "kv_cache_affinity"}, {"union": "mindie-server"}, False),
+        (None, {"prefill_scheduler_type": "kv_cache_affinity"}, {"prefill": "vllm", "decode": "sglang"}, False),
+        (None, {"prefill_scheduler_type": "kv_cache_affinity"}, {}, False),
+        ({"enable": True}, {"prefill_scheduler_type": "load_balance"}, {}, True),
+    ],
+)
+def test_render_enable_defaults_to_prefill_kv_affinity(
+    _temp_json_file,
+    render_config,
+    scheduler_config,
+    engines,
+    expected,
+):
+    coordinator_config = {"scheduler_config": scheduler_config}
+    if render_config is not None:
+        coordinator_config["render_config"] = render_config
+    user_config = {"motor_coordinator_config": coordinator_config}
+    user_config.update({f"motor_engine_{role}_config": {"engine_type": engine} for role, engine in engines.items()})
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.render_config.enable is expected
+    assert resolve_render_enabled(user_config) is expected
+
+
+def test_invalid_render_timeout_is_rejected():
+    config = CoordinatorConfig()
+    config.render_config.timeout_ms = 0
+
+    with pytest.raises(ValueError, match="render_config.timeout_ms"):
+        config.validate_config()
+
+
+@pytest.mark.parametrize(
+    ("field_name", "error"),
+    [
+        ("enable", "render_config.enable must be a bool"),
+        ("enable_token_only_decode", "render_config.enable_token_only_decode must be a bool"),
+    ],
+)
+def test_invalid_render_boolean_is_rejected(field_name, error):
+    config = CoordinatorConfig()
+    setattr(config.render_config, field_name, "true")
+
+    with pytest.raises(ValueError, match=error):
+        config.validate_config()
+
+
+def test_invalid_render_launch_args_are_rejected():
+    config = CoordinatorConfig()
+    config.render_config.launch_args = []
+
+    with pytest.raises(ValueError, match="render_config.launch_args"):
+        config.validate_config()
+
+
+def test_from_json_loads_dp_stats_window(_temp_json_file):
+    test_config = {
+        "scheduler_config": {
+            "scheduler_type": "load_balance",
+            "dp_stats_window": 120,
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.scheduler_config.dp_stats_window == 120
+
+
+def test_coordinator_config_accepts_nested_scheduler_config_kwargs():
+    """Kwargs construction must work; a leaked object.__new__ on the class breaks it."""
+    assert CoordinatorConfig.__dict__.get("__new__") is not object.__new__
+    config = CoordinatorConfig(
+        scheduler_config=SchedulerConfig(
+            prefill_scheduler_type=SchedulerType.LOAD_BALANCE,
+            decode_scheduler_type=SchedulerType.LOAD_BALANCE,
+            dp_stats_window=30,
+        )
+    )
+    assert config.scheduler_config.scheduler_type == SchedulerType.LOAD_BALANCE
+    assert config.scheduler_config.dp_stats_window == 30
+
+
+def test_capacity_planning_validation_default_passes():
+    config = CoordinatorConfig()
+    config.validate_config()
+
+
+def test_capacity_planning_validation_fraction_fields():
+    for field in ("target_utilization", "kv_target_utilization", "ema_alpha", "pd_ratio_smooth_alpha"):
+        config = CoordinatorConfig()
+        setattr(config.prometheus_metrics_config.capacity_planning, field, 1.5)
+        with pytest.raises(ValueError, match=f"capacity_planning.{field}"):
+            config.validate_config()
+
+
+def test_capacity_planning_validation_decay_range():
+    config = CoordinatorConfig()
+    config.prometheus_metrics_config.capacity_planning.capacity_decay = 1.0
+    with pytest.raises(ValueError, match="capacity_planning.capacity_decay"):
+        config.validate_config()
+
+
+def test_capacity_planning_validation_negative_prior():
+    config = CoordinatorConfig()
+    config.prometheus_metrics_config.capacity_planning.decode_tps_capacity_prior = -1.0
+    with pytest.raises(ValueError, match="capacity_planning.decode_tps_capacity_prior"):
+        config.validate_config()
+
+
+def test_capacity_planning_validation_window_cycles():
+    config = CoordinatorConfig()
+    config.prometheus_metrics_config.capacity_planning.capacity_window_cycles = 0
+    with pytest.raises(ValueError, match="capacity_planning.capacity_window_cycles"):
+        config.validate_config()
+
+
+def test_capacity_planning_validation_pd_ratio_bounds():
+    config = CoordinatorConfig()
+    config.prometheus_metrics_config.capacity_planning.pd_ratio_min = 5.0
+    config.prometheus_metrics_config.capacity_planning.pd_ratio_max = 2.0
+    with pytest.raises(ValueError, match="pd_ratio_min <= pd_ratio_max"):
+        config.validate_config()
+
+
+def test_from_json_loads_distinct_prefill_and_decode_scheduler_types(_temp_json_file):
+    test_config = {
+        "scheduler_config": {
+            "prefill_scheduler_type": "kv_cache_affinity",
+            "decode_scheduler_type": "round_robin",
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.scheduler_config.prefill_scheduler_type.value == "kv_cache_affinity"
+    assert config.scheduler_config.decode_scheduler_type.value == "round_robin"
+    assert config.scheduler_config.type_for_role("prefill").value == "kv_cache_affinity"
+    assert config.scheduler_config.type_for_role("decode").value == "round_robin"
+    assert config.scheduler_config.type_for_role("union").value == "kv_cache_affinity"
+    assert config.scheduler_config.uses_kv_cache_affinity() is True
+
+
+def test_from_json_loads_prefill_dynamic_bucket(_temp_json_file):
+    test_config = {
+        "scheduler_config": {
+            "prefill_scheduler_type": "dynamic_bucket",
+            "decode_scheduler_type": "round_robin",
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    assert config.scheduler_config.prefill_scheduler_type.value == "dynamic_bucket"
+    assert config.scheduler_config.decode_scheduler_type.value == "round_robin"
+    assert config.scheduler_config.type_for_role("prefill").value == "dynamic_bucket"
+    assert config.scheduler_config.uses_dynamic_bucket() is True
+
+
+def test_from_json_loads_multi_bucket_layout(_temp_json_file):
+    test_config = {
+        "scheduler_config": {
+            "decode_scheduler_type": "dynamic_bucket",
+            "dynamic_bucket_boundaries": [32768, 65536, 131072],
+            "dynamic_bucket_medians": [16384, 49152, 98304, 163840],
+            "dynamic_bucket_counts": [2, 2, 4, 8],
+            "dynamic_bucket_length_scales": [1.0, 0.5, 1.5, 1.0],
+            "dynamic_bucket_load_scales": [4.0, 3.0, 2.0, 1.0],
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+    scheduler_config = config.scheduler_config
+    assert scheduler_config.dynamic_bucket_boundaries == [32768, 65536, 131072]
+    assert scheduler_config.dynamic_bucket_medians == [16384, 49152, 98304, 163840]
+    assert scheduler_config.dynamic_bucket_counts == [2, 2, 4, 8]
+    assert scheduler_config.dynamic_bucket_length_scales == [1.0, 0.5, 1.5, 1.0]
+    assert scheduler_config.dynamic_bucket_load_scales == [4.0, 3.0, 2.0, 1.0]
+    assert scheduler_config.uses_dynamic_bucket() is True
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"dynamic_bucket_boundaries": [32768, 32768]}, "greater than the previous boundary"),
+        ({"dynamic_bucket_boundaries": [0]}, "greater than the previous boundary"),
+        (
+            {"dynamic_bucket_boundaries": [32768], "dynamic_bucket_medians": [16384]},
+            "one integer per bucket",
+        ),
+        (
+            {"dynamic_bucket_boundaries": [32768], "dynamic_bucket_medians": [16384, 32768]},
+            "greater than the bucket lower bound",
+        ),
+        (
+            {"dynamic_bucket_boundaries": [32768], "dynamic_bucket_counts": [1]},
+            "one integer per bucket",
+        ),
+        (
+            {"dynamic_bucket_boundaries": [32768], "dynamic_bucket_counts": [1, -1]},
+            "non-negative integer",
+        ),
+        ({"dynamic_bucket_boundaries": [], "dynamic_bucket_counts": [1, 1]}, "must not be empty"),
+        ({"dynamic_bucket_boundaries": [], "dynamic_bucket_medians": [16384, 98304]}, "must not be empty"),
+        (
+            {"dynamic_bucket_boundaries": [32768], "dynamic_bucket_length_scales": [1.0]},
+            "one number per bucket",
+        ),
+        (
+            {"dynamic_bucket_boundaries": [32768], "dynamic_bucket_load_scales": [4.0, 0.0]},
+            "finite and greater than 0",
+        ),
+        (
+            {"dynamic_bucket_boundaries": [32768], "dynamic_bucket_load_scales": "4.0"},
+            "must be a list of numbers",
+        ),
+    ],
+)
+def test_multi_bucket_config_validation(overrides, match):
+    config = CoordinatorConfig()
+    for name, value in overrides.items():
+        setattr(config.scheduler_config, name, value)
+
+    with pytest.raises(ValueError, match=match):
+        config.validate_config()
+
+
+def test_legacy_dynamic_bucket_derives_tokenizer_model_path(_temp_json_file):
+    user_config = {
+        "motor_coordinator_config": {"scheduler_config": {"scheduler_type": "dynamic_bucket"}},
+        "motor_engine_prefill_config": {
+            "engine_type": "vllm",
+            "engine_config": {"model": "/mnt/weight/qwen3_8B"},
+        },
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(user_config, f)
+
+    config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.scheduler_config.prefill_scheduler_type.value == "dynamic_bucket"
+    assert config.scheduler_config.decode_scheduler_type.value == "dynamic_bucket"
+    assert config.scheduler_config.kv_conductor_config.model_path == "/mnt/weight/qwen3_8B"
+
+
+def test_from_json_migrates_legacy_scheduler_type(_temp_json_file, caplog):
+    test_config = {"scheduler_config": {"scheduler_type": "round_robin"}}
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    with caplog.at_level("WARNING"):
+        config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.scheduler_config.prefill_scheduler_type.value == "round_robin"
+    assert config.scheduler_config.decode_scheduler_type.value == "round_robin"
+    assert "scheduler_config.scheduler_type is deprecated" in caplog.text
+
+
+def test_from_json_decode_kv_cache_affinity_is_ignored_for_decode(_temp_json_file, caplog):
+    test_config = {
+        "scheduler_config": {
+            "prefill_scheduler_type": "load_balance",
+            "decode_scheduler_type": "kv_cache_affinity",
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    with caplog.at_level("WARNING"):
+        config = CoordinatorConfig.from_json(_temp_json_file)
+
+    assert config.scheduler_config.decode_scheduler_type.value == "kv_cache_affinity"
+    assert config.scheduler_config.uses_kv_cache_affinity() is False
+    assert "decode_scheduler_type=kv_cache_affinity" in caplog.text
+
+
+def test_agent_status_config_defaults_off() -> None:
+    """Phase 4 channel is disabled by default: zero baseline behavior change."""
+    config = CoordinatorConfig()
+    assert config.agent_status_config.enabled is False
+    assert config.agent_status_config.session_ttl_s == 3600
+    assert config.agent_status_config.max_sessions == 65536
+    assert config.agent_status_config.central_lifecycle is False
+    assert "/agent-status" in config.api_key_config.skip_paths
+    assert "/agent-status" in config.rate_limit_config.skip_paths
+
+
+def test_agent_status_config_rejects_non_positive_limits() -> None:
+    config = CoordinatorConfig()
+    config.agent_status_config.session_ttl_s = 0
+    with pytest.raises(ValueError, match="agent_status_config.session_ttl_s must be positive"):
+        config.validate_config()
+
+    config = CoordinatorConfig()
+    config.agent_status_config.max_sessions = -1
+    with pytest.raises(ValueError, match="agent_status_config.max_sessions must be positive"):
+        config.validate_config()
+
+
+def test_agent_status_require_infer_auth_removes_skip_paths():
+    """Review 194528088: hardened posture — when require_infer_auth is set,
+    /agent-status must inherit the inference API-key and rate-limit gates.
+    """
+    config = CoordinatorConfig()
+    assert "/agent-status" in config.api_key_config.skip_paths
+    assert "/agent-status" in config.rate_limit_config.skip_paths
+
+    config.agent_status_config.require_infer_auth = True
+    config.validate_config()
+    assert "/agent-status" not in config.api_key_config.skip_paths
+    assert "/agent-status" not in config.rate_limit_config.skip_paths
+
+
+def test_kvc_lifecycle_config_defaults_off() -> None:
+    """KVC-L0 is opt-in: default config must not change baseline behavior."""
+    config = CoordinatorConfig()
+    assert config.kvc_lifecycle_config.enabled is False
+    assert config.kvc_lifecycle_config.manage_timeout_s == 5.0
+    assert config.kvc_lifecycle_config.queue_size == 1024
+    assert config.kvc_lifecycle_config.idle_offload_s == 0
+    assert config.kvc_lifecycle_config.idle_evict_s == 0
+    assert config.kvc_lifecycle_config.offload_kv_usage_high_water == 0.0
+    assert config.kvc_lifecycle_config.prefetch_enabled is True
+    assert config.kvc_lifecycle_config.metrics_shm_name == "motor_kvc_metrics"
+
+
+def test_kvc_lifecycle_config_rejects_invalid_values() -> None:
+    config = CoordinatorConfig()
+    config.kvc_lifecycle_config.manage_timeout_s = -1
+    with pytest.raises(ValueError, match="kvc_lifecycle_config.manage_timeout_s must be positive"):
+        config.validate_config()
+
+    config = CoordinatorConfig()
+    config.kvc_lifecycle_config.idle_offload_s = -1
+    with pytest.raises(ValueError, match="kvc_lifecycle_config.idle_offload_s cannot be negative"):
+        config.validate_config()
+
+    config = CoordinatorConfig()
+    config.kvc_lifecycle_config.idle_offload_s = 60
+    config.kvc_lifecycle_config.idle_evict_s = 30
+    with pytest.raises(ValueError, match="kvc_lifecycle_config.idle_evict_s must be >= idle_offload_s"):
+        config.validate_config()
+
+    config = CoordinatorConfig()
+    config.kvc_lifecycle_config.offload_kv_usage_high_water = 1.5
+    with pytest.raises(ValueError, match="offload_kv_usage_high_water must be in"):
+        config.validate_config()
+
+
+# ===================================================================
+# kv-store metrics auto-enable: only when a scrape target exists
+# ===================================================================
+
+
+def test_kv_metrics_auto_disabled_without_scrape_target(monkeypatch):
+    """An HA master address has no single host; do not enable metrics without an endpoint."""
+    monkeypatch.delenv("KVS_MASTER_SERVICE", raising=False)
+    monkeypatch.delenv("KV_STORE_METRICS_URL", raising=False)
+    monkeypatch.delenv("KV_STORE_METRICS_PORT", raising=False)
+    cfg = {}
+    _merge_kv_store_metrics_config(
+        cfg,
+        {"kv_cache_store_config": {"backend": "mooncake", "master_server_address": "etcd://a:2379;b:2379"}},
+    )
+    assert cfg["prometheus_metrics_config"]["enable_kv_store_metrics"] is False
+
+
+def test_kv_metrics_auto_enabled_with_scrape_target(monkeypatch):
+    """Either the service host or an explicit metrics endpoint is enough to auto-enable."""
+    monkeypatch.setenv("KVS_MASTER_SERVICE", "kvs-master")
+    cfg = {}
+    _merge_kv_store_metrics_config(cfg, {"kv_cache_store_config": {"backend": "mooncake"}})
+    assert cfg["prometheus_metrics_config"]["enable_kv_store_metrics"] is True
+
+    monkeypatch.delenv("KVS_MASTER_SERVICE")
+    cfg = {"prometheus_metrics_config": {"kv_store_metrics_endpoint": "http://vip:50090/metrics"}}
+    _merge_kv_store_metrics_config(
+        cfg,
+        {"kv_cache_store_config": {"backend": "mooncake", "master_server_address": "etcd://a:2379;b:2379"}},
+    )
+    assert cfg["prometheus_metrics_config"]["enable_kv_store_metrics"] is True
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_render_local_model_fields_roundtrip(tmp_path, wrapped):
+    render = {"enable": True, "launch_args": {"model": str(tmp_path), "served_model_name": ["qwen", "alias"]}}
+    data = {"render_config": render}
+    if wrapped:
+        data = {"motor_coordinator_config": data}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    config = CoordinatorConfig.from_json(str(path))
+    assert config.render_config.launch_args["model"] == str(tmp_path)
+    assert config.to_dict()["render_config"]["launch_args"]["served_model_name"] == ["qwen", "alias"]
+
+
+@pytest.mark.parametrize(("field", "value"), [("model", []), ("served_model_name", [1])])
+def test_render_preserves_model_launch_args_without_interpreting(field, value):
+    config = CoordinatorConfig()
+    config.render_config.launch_args = {field: value}
+    config.validate_config()
+    assert config.render_config.launch_args == {field: value}
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+def test_render_backend_roundtrip(tmp_path, backend):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"render_config": {"enable": True, "backend": backend}}), encoding="utf-8")
+    config = CoordinatorConfig.from_json(str(path))
+    assert config.render_config.backend == backend
+    assert config.to_dict()["render_config"]["backend"] == backend
+
+
+@pytest.mark.parametrize("backend", ["other", None, True, []])
+def test_render_rejects_invalid_backend(backend):
+    config = CoordinatorConfig()
+    config.render_config.backend = backend
+    with pytest.raises(ValueError, match="render_config.backend"):
+        config.validate_config()
+
+
+def test_rust_render_rejects_token_only_decode():
+    config = CoordinatorConfig()
+    config.render_config.enable = True
+    config.render_config.enable_token_only_decode = True
+    with pytest.raises(ValueError, match="Rust Render has no Derender"):
+        config.validate_config()
+    config.render_config.backend = "python"
+    config.validate_config()

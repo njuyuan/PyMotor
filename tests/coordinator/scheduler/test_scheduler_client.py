@@ -11,26 +11,42 @@
 """Tests for AsyncSchedulerClient and _SchedulerInstanceCache."""
 
 import asyncio
+import os
+import time
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
-from motor.common.resources.instance import Instance, PDRole
-from motor.common.resources.endpoint import Endpoint, Workload, WorkloadAction, EndpointStatus
-from motor.coordinator.domain import InstanceReadiness, UpdateWorkloadParams
+from motor.common.resources.http_msg_spec import EventType
+from motor.common.resources.instance import Instance, InsStatus, PDRole, ParallelConfig
+from motor.common.resources.endpoint import Endpoint, Workload, EndpointStatus, WorkloadAction
+from motor.config.coordinator import CoordinatorConfig
+from motor.coordinator.domain import InstanceReadiness
+from motor.coordinator.domain.instance_manager import InstanceManager
+from motor.coordinator.domain.scheduling import UpdateWorkloadParams
+from motor.coordinator.domain.scheduling_constraint import SchedulingConstraint
+from motor.coordinator.domain.agent_hint import PriorityControl, PriorityHint
 from motor.coordinator.models.request import RequestInfo
 from motor.coordinator.scheduler.runtime.zmq_protocol import (
+    CANDIDATE_POLICY_LOAD_BALANCE,
+    SchedulerRequestType,
     SchedulerResponse,
     SchedulerResponseType,
 )
 from motor.coordinator.scheduler.runtime.scheduler_client import (
     AsyncSchedulerClient,
     SchedulerClientConfig,
-    SchedulerRequestFailureReason,
-    SchedulerRequestResult,
     _SchedulerInstanceCache,
     _collect_active_endpoints_from_cache,
 )
+from motor.coordinator.scheduler.runtime.workload_shm.native import (
+    STATUS_BLOCKED,
+    STATUS_OK,
+    NativeWorkloadShmUnavailable,
+    load_native_library,
+)
+from motor.coordinator.scheduler.runtime.workload_shm.reader import WorkloadSharedMemoryReader
+from motor.coordinator.scheduler.runtime.workload_shm.writer import WorkloadSharedMemoryOwner
 
 
 # ========================================================================
@@ -65,6 +81,7 @@ def _make_instance(
     role: str = "prefill",
     endpoints: dict | None = None,
     engine_type: str | None = None,
+    dispatch_capabilities: list[str] | None = None,
 ) -> Instance:
     """Create a real Instance (used by _SchedulerInstanceCache tests)."""
     if endpoints is None:
@@ -74,6 +91,7 @@ def _make_instance(
         job_name="test-job",
         model_name="test-model",
         engine_type=engine_type,
+        dispatch_capabilities=dispatch_capabilities or [],
         id=instance_id,
         role=role,
         endpoints=endpoints,
@@ -307,6 +325,7 @@ class TestAsyncSchedulerClient:
             "motor.coordinator.scheduler.runtime.scheduler_client._SchedulerInstanceCache",
         )
         self.mock_cache = Mock()
+        self.mock_cache.is_recovery_paused.return_value = False
         self.mock_cache.replace_all = AsyncMock()
         self.mock_cache.get_instances.return_value = []
         self.mock_cache_cls = patcher_cache.start()
@@ -327,6 +346,12 @@ class TestAsyncSchedulerClient:
         patcher_transport.stop()
         patcher_cache.stop()
 
+    def test_arbitration_context_uses_role_scheduler_type(self):
+        self.client._prefill_scheduler_type = "kv_cache_affinity"
+        self.client._decode_scheduler_type = "load_balance"
+        assert self.client._arbitration_context(PDRole.ROLE_P).is_load_balance_scheduler is False
+        assert self.client._arbitration_context(PDRole.ROLE_D).is_load_balance_scheduler is True
+
     # -- helpers ------------------------------------------------------------
 
     def _setup_default_send_request(self):
@@ -343,6 +368,23 @@ class TestAsyncSchedulerClient:
         self.mock_transport.send_request = AsyncMock(return_value=resp)
 
     # -- test_connect_success -----------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_claim_sample_sends_per_decode_admission_request(self):
+        self.mock_transport.connected = True
+        self._mock_send_request(SchedulerResponseType.SUCCESS, {"confirmed": True})
+
+        claimed = await self.client.claim_sample(7, 123.0, 30.0)
+
+        assert claimed is True
+        request = self.mock_transport.send_request.await_args.args[0]
+        assert request.request_type == SchedulerRequestType.CONFIRM_SAMPLE
+        assert request.data == {
+            "p_instance_id": None,
+            "d_instance_id": 7,
+            "now": 123.0,
+            "interval_seconds": 30.0,
+        }
 
     @pytest.mark.asyncio
     async def test_connect_success(self):
@@ -444,162 +486,71 @@ class TestAsyncSchedulerClient:
 
         assert [(instance.id, endpoint.id) for instance, endpoint, _ in candidates] == [(2, 2)]
 
-    # -- test_select_and_allocate -------------------------------------------
-
     @pytest.mark.asyncio
-    async def test_select_and_allocate(self):
-        """select_and_allocate returns (Instance, Endpoint, Workload) or None."""
-        mock_inst = Mock(spec=Instance)
-        mock_inst.id = 1
-        mock_ep = Mock(spec=Endpoint)
-        mock_ep.id = 10
+    async def test_select_endpoint_candidates_filters_required_dispatch_capability(self):
+        """Decode co-location must preserve LB while excluding unsupported instances."""
+        self.client._scheduler_type = "load_balance"
+        unsupported = _make_instance(
+            instance_id=1,
+            role="decode",
+            endpoints={"pod1": {1: _make_endpoint(endpoint_id=1, active_tokens=0)}},
+            engine_type="vllm",
+        )
+        eligible_busy = _make_instance(
+            instance_id=2,
+            role="decode",
+            endpoints={"pod2": {2: _make_endpoint(endpoint_id=2, active_tokens=5)}},
+            engine_type="vllm",
+            dispatch_capabilities=["decode_colocation"],
+        )
+        eligible_idle = _make_instance(
+            instance_id=3,
+            role="decode",
+            endpoints={"pod3": {3: _make_endpoint(endpoint_id=3, active_tokens=1)}},
+            engine_type="vllm",
+            dispatch_capabilities=["decode_colocation"],
+        )
+        self.mock_cache.get_instances.return_value = [unsupported, eligible_busy, eligible_idle]
+        req_info = Mock(spec=RequestInfo)
+        req_info.req_id = "req-capability-filter"
+        req_info.req_len = 10
 
-        # Setup transport to return success for ALLOCATE_ONLY
-        inst_dict = _build_instance_dict(instance_id=1)
-        ep_dict = _make_endpoint(endpoint_id=10).model_dump(mode="json")
-        self._mock_send_request(
-            SchedulerResponseType.SUCCESS,
-            {"instance": inst_dict, "endpoint": ep_dict},
+        candidates, _ = await self.client._select_endpoint_candidates_with_policy(
+            req_info,
+            PDRole.ROLE_D,
+            required_engine_type="vllm",
+            required_dispatch_capability="decode_colocation",
         )
 
-        mock_req_info = Mock(spec=RequestInfo)
-        mock_req_info.req_id = "req-alloc"
-        mock_req_info.req_len = 200
-
-        result = await self.client.select_and_allocate(
-            PDRole.ROLE_P,
-            mock_req_info,
-        )
-
-        # Without cached instances or a successful GET_AVAILABLE_INSTANCES, selection may be None.
-        assert result is None or (isinstance(result, tuple) and len(result) == 3)
+        assert [(instance.id, endpoint.id) for instance, endpoint, _ in candidates] == [(3, 3)]
 
     @pytest.mark.asyncio
-    async def test_select_and_allocate_no_selection(self):
-        """select_and_allocate returns None when no instance/endpoint available."""
-        # Setup no instances in cache and transport returns empty
-        self.mock_cache.get_instances.return_value = []
-        self._mock_send_request(SchedulerResponseType.SUCCESS, {"instances": []})
-
-        mock_req_info = Mock(spec=RequestInfo)
-        mock_req_info.req_id = "req-none"
-        mock_req_info.req_len = 100
-
-        result = await self.client.select_and_allocate(
-            PDRole.ROLE_P,
-            mock_req_info,
+    async def test_dynamic_bucket_falls_back_to_load_balance_when_length_is_unavailable(self, caplog):
+        self.client._scheduler_type = "dynamic_bucket"
+        instance = _make_instance(
+            instance_id=1,
+            role="decode",
+            endpoints={"pod1": {1: _make_endpoint(endpoint_id=1, active_tokens=3)}},
         )
-        assert result is None
+        self.mock_cache.get_instances.return_value = [instance]
+        req_info = Mock(spec=RequestInfo)
+        req_info.req_id = "req-no-length"
 
-    @pytest.mark.asyncio
-    async def test_select_and_allocate_transport_failure(self):
-        """select_and_allocate returns None when transport.send_request fails."""
-        mock_inst = Mock(spec=Instance)
-        mock_inst.id = 1
-        mock_ep = Mock(spec=Endpoint)
-        mock_ep.id = 10
-
-        with patch.object(
-            self.client,
-            "_select_endpoint_candidates_with_policy",
-            return_value=([(mock_inst, mock_ep, 0.0)], "round_robin"),
+        with (
+            patch(
+                "motor.coordinator.scheduler.runtime.builtin_endpoint_policy.get_request_token_length",
+                return_value=None,
+            ),
+            caplog.at_level("WARNING"),
         ):
-            self.mock_transport.send_request = AsyncMock(return_value=None)
-
-            mock_req_info = Mock(spec=RequestInfo)
-            mock_req_info.req_id = "req-fail"
-            mock_req_info.req_len = 100
-            mock_req_info.kv_affinity_debug = None
-
-            result = await self.client.select_and_allocate(
-                PDRole.ROLE_P,
-                mock_req_info,
+            candidates, policy = await self.client._select_endpoint_candidates_with_policy(
+                req_info,
+                PDRole.ROLE_D,
             )
-            assert result is None
 
-    # -- test_update_workload -----------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_update_workload(self):
-        """update_workload returns True on success."""
-        self._mock_send_request(
-            SchedulerResponseType.SUCCESS,
-            {"success": True},
-        )
-
-        params = UpdateWorkloadParams(
-            instance_id=1,
-            endpoint_id=10,
-            role=PDRole.ROLE_P,
-            req_id="req-upd",
-            workload_action=WorkloadAction.ALLOCATION,
-            workload_change=Workload(active_tokens=5.0),
-            operation_id="op-update-workload",
-        )
-
-        result = await self.client.update_workload(params)
-        assert result is True
-        sent_request = self.mock_transport.send_request.await_args.args[0]
-        assert sent_request.data["operation_id"] == "op-update-workload"
-
-    # -- test_update_workload_transport_failure -----------------------------
-
-    @pytest.mark.asyncio
-    async def test_update_workload_transport_failure(self):
-        """update_workload returns False when transport returns None."""
-        self.mock_transport.send_request = AsyncMock(return_value=None)
-
-        params = UpdateWorkloadParams(
-            instance_id=1,
-            endpoint_id=10,
-            role=PDRole.ROLE_P,
-            req_id="req-fail",
-            workload_action=WorkloadAction.ALLOCATION,
-            workload_change=Workload(),
-        )
-
-        result = await self.client.update_workload(params)
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_update_workload_response_error(self):
-        """update_workload returns False when scheduler returns error response."""
-        self._mock_send_request(
-            SchedulerResponseType.ERROR,
-            error="Internal server error",
-        )
-
-        params = UpdateWorkloadParams(
-            instance_id=1,
-            endpoint_id=10,
-            role=PDRole.ROLE_P,
-            req_id="req-err",
-            workload_action=WorkloadAction.RELEASE_TOKENS,
-            workload_change=Workload(active_tokens=1.0),
-        )
-
-        result = await self.client.update_workload(params)
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_update_workload_success_false(self):
-        """update_workload returns False when scheduler returns success=False."""
-        self._mock_send_request(
-            SchedulerResponseType.SUCCESS,
-            {"success": False},
-        )
-
-        params = UpdateWorkloadParams(
-            instance_id=1,
-            endpoint_id=10,
-            role=PDRole.ROLE_P,
-            req_id="req-bad",
-            workload_action=WorkloadAction.RELEASE_TOKENS,
-            workload_change=Workload(),
-        )
-
-        result = await self.client.update_workload(params)
-        assert result is False
+        assert [(candidate.id, endpoint.id) for candidate, endpoint, _ in candidates] == [(1, 1)]
+        assert policy == CANDIDATE_POLICY_LOAD_BALANCE
+        assert "dynamic_bucket unavailable req_id=req-no-length, falling back to load_balance" in caplog.text
 
     # -- test_get_available_instances ---------------------------------------
 
@@ -668,6 +619,24 @@ class TestAsyncSchedulerClient:
 
         result = await self.client.get_available_instances(PDRole.ROLE_P)
         assert result == {}
+
+    @pytest.mark.asyncio
+    async def test_get_instance_status_returns_authoritative_payload(self):
+        payload = {"count": 1, "instances": [{"id": 1, "healthy": False}]}
+        self._mock_send_request(SchedulerResponseType.SUCCESS, payload)
+
+        result = await self.client.get_instance_status()
+
+        assert result == payload
+        request = self.mock_transport.send_request.await_args.args[0]
+        assert request.request_type == SchedulerRequestType.GET_INSTANCE_STATUS
+        assert request.data == {}
+
+    @pytest.mark.asyncio
+    async def test_get_instance_status_returns_none_on_transport_failure(self):
+        self.mock_transport.send_request = AsyncMock(return_value=None)
+
+        assert await self.client.get_instance_status() is None
 
     @pytest.mark.asyncio
     async def test_get_available_instance_roles_uses_cache_without_transport(self):
@@ -796,35 +765,6 @@ class TestAsyncSchedulerClient:
         assert decouple == {}
         assert encode == {}
 
-    # -- test_refresh_instances ---------------------------------------------
-
-    @pytest.mark.asyncio
-    async def test_refresh_instances(self):
-        """refresh_instances sends REFRESH_INSTANCES request without error."""
-        self._mock_send_request(
-            SchedulerResponseType.SUCCESS,
-            {"message": "Refreshed 1 instances"},
-        )
-
-        mock_inst = Mock(spec=Instance)
-        mock_inst.model_dump = Mock(return_value={"id": 1, "role": "prefill"})
-
-        result = await self.client.refresh_instances("ADDED", [mock_inst])
-        assert result is True
-        self.mock_transport.send_request.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_refresh_instances_error_response(self):
-        """refresh_instances reports a rejected Scheduler update."""
-        self._mock_send_request(
-            SchedulerResponseType.ERROR,
-            error="Refresh failed",
-        )
-
-        result = await self.client.refresh_instances("REMOVED", [])
-        assert result is False
-        self.mock_transport.send_request.assert_awaited_once()
-
     # -- test_on_instance_change_notify ------------------------------------
 
     @pytest.mark.asyncio
@@ -875,25 +815,130 @@ class TestAsyncSchedulerClient:
     # -- test_select_endpoint_candidates_by_load_balance --------------------
 
     def test_select_endpoint_candidates_by_load_balance(self):
-        """_select_endpoint_candidates_by_load_balance returns lowest-workload endpoint."""
+        """Load balance returns lowest-workload endpoint."""
         client = self.client
-        client._client_index = 0
-        client._client_count = 1
+        client._scheduler_type = "load_balance"
 
         ep1 = _make_endpoint(endpoint_id=1, active_tokens=10.0)
         ep2 = _make_endpoint(endpoint_id=2, active_tokens=5.0)
         inst1 = _make_instance(instance_id=1, role="prefill", endpoints={"pod1": {1: ep1}})
         inst2 = _make_instance(instance_id=2, role="prefill", endpoints={"pod2": {2: ep2}})
 
-        result = client._select_endpoint_candidates_by_load_balance(
+        result, policy = client._select_endpoint_candidates_from_list_with_policy(
             [inst1, inst2],
             PDRole.ROLE_P,
+            Mock(req_id="req-prefill"),
             top_k=1,
         )
+        assert policy == CANDIDATE_POLICY_LOAD_BALANCE
         assert len(result) == 1
         selected_instance, selected_endpoint, _score = result[0]
         assert selected_instance.id == 2
         assert selected_endpoint.id == 2
+
+    def test_select_endpoint_candidates_by_load_balance_d_role_applies_kv_usage_penalty(self):
+        """For ROLE_D, the KV usage penalty can outweigh a lower endpoint workload score."""
+        client = self.client
+        client._scheduler_type = "load_balance"
+
+        # inst1: lowest endpoint workload (5.0) but highest KV usage (0.95) plus heavy instance
+        # pressure (gathered 20.0); inst2: higher endpoint workload (10.0), near-empty KV cache.
+        # The penalty term kv_usage * instance_score / endpoint_count flips the pick to inst2.
+        ep1 = _make_endpoint(endpoint_id=1, active_tokens=5.0)
+        ep2 = _make_endpoint(endpoint_id=2, active_tokens=10.0)
+        inst1 = _make_instance(instance_id=1, role="decode", endpoints={"pod1": {1: ep1}})
+        inst2 = _make_instance(instance_id=2, role="decode", endpoints={"pod2": {2: ep2}})
+        inst1.gathered_workload.active_tokens = 20.0
+
+        with patch(
+            "motor.coordinator.scheduler.runtime.builtin_endpoint_policy.get_endpoint_kv_cache_usage",
+            side_effect=lambda instance, endpoint: {(1, 1): 0.95, (2, 2): 0.4}.get((instance.id, endpoint.id)),
+        ):
+            result, policy = client._select_endpoint_candidates_from_list_with_policy(
+                [inst1, inst2],
+                PDRole.ROLE_D,
+                Mock(req_id="req-decode"),
+                top_k=1,
+            )
+        assert policy == CANDIDATE_POLICY_LOAD_BALANCE
+        assert len(result) == 1
+        selected_instance, selected_endpoint, _score = result[0]
+        assert selected_instance.id == 2
+        assert selected_endpoint.id == 2
+
+    def test_select_endpoint_candidates_by_load_balance_logs_all_candidates(self, monkeypatch, caplog):
+        """快路径 load_balance：开启开关后打印每个候选端点，并带上 req_id 关联。"""
+        client = self.client
+        client._scheduler_type = "load_balance"
+
+        ep1 = _make_endpoint(endpoint_id=1, active_tokens=10.0)
+        ep2 = _make_endpoint(endpoint_id=2, active_tokens=5.0)
+        inst1 = _make_instance(instance_id=1, role="prefill", endpoints={"pod1": {1: ep1}})
+        inst2 = _make_instance(instance_id=2, role="prefill", endpoints={"pod2": {2: ep2}})
+
+        monkeypatch.setenv("KV_AFFINITY_LOG_ALL_CANDIDATES", "1")
+        with caplog.at_level("INFO", logger="motor.coordinator.scheduler.allocate_arbitration"):
+            client._select_endpoint_candidates_from_list_with_policy(
+                [inst1, inst2], PDRole.ROLE_P, Mock(req_id="req-fast"), top_k=1
+            )
+        messages = [rec.getMessage() for rec in caplog.records if "load_balance all_candidates" in rec.getMessage()]
+        assert len(messages) == 2
+        assert any("req_id=req-fast" in m and "point=1-1" in m for m in messages)
+        assert any("point=2-2" in m for m in messages)
+
+    @pytest.mark.asyncio
+    async def test_get_available_instances_registers_kv_usage_reader(self):
+        """After a refresh carrying kv_usage_shm_name, the module-level reader is registered.
+
+        The scheduling hot path reads usage via get_endpoint_kv_cache_usage (module cache fed
+        on demand from shared memory), so the client must register the reader it attached --
+        otherwise the KV usage penalty would silently see no data.
+        """
+        from multiprocessing import shared_memory
+
+        from motor.coordinator.scheduler.runtime import kv_usage
+
+        # macOS POSIX shm 名上限 31 字符，测试名保持短前缀 + 短随机后缀。
+        name = f"tku_{time.monotonic_ns() % 1_000_000_000}"
+        shm = shared_memory.SharedMemory(name=name, create=True, size=kv_usage.kv_usage_shm_total_size(16))
+        writer = kv_usage.KvUsageShmWriter(shm, max_entries=16)
+        try:
+            writer.write_snapshot({(1, 1): 0.42})
+            data = {"instances": [], "kv_usage_shm_name": writer.shm_name}
+            self._mock_send_request(SchedulerResponseType.SUCCESS, data)
+
+            result = await self.client.get_available_instances(PDRole.ROLE_P)
+
+            assert result == {}
+            assert self.client._kv_usage_reader is not None
+            # 公开访问器与实际 attach 的 shm 名一致。
+            assert self.client.kv_usage_shm_name == writer.shm_name
+            assert (
+                kv_usage.get_endpoint_kv_cache_usage(
+                    _make_instance(instance_id=1, role="decode"),
+                    _make_endpoint(endpoint_id=1),
+                )
+                == 0.42
+            )
+        finally:
+            kv_usage.set_kv_usage_reader(None)
+            kv_usage.clear_kv_usage_cache()
+            if self.client._kv_usage_reader:
+                self.client._kv_usage_reader.detach()
+            writer.release()
+            shm.close()
+            shm.unlink()
+
+    @pytest.mark.asyncio
+    async def test_get_available_instances_records_sched_metrics_shm_name(self):
+        """After a refresh carrying sched_metrics_shm_name, the public accessor exposes it."""
+        name = f"tsc_{time.monotonic_ns() % 1_000_000_000}"
+        data = {"instances": [], "sched_metrics_shm_name": name}
+        self._mock_send_request(SchedulerResponseType.SUCCESS, data)
+
+        await self.client.get_available_instances(PDRole.ROLE_P)
+
+        assert self.client.sched_metrics_shm_name == name
 
     # -- test_transport_timeout ---------------------------------------------
 
@@ -904,53 +949,6 @@ class TestAsyncSchedulerClient:
 
         result = await self.client.get_available_instances(PDRole.ROLE_P)
         assert result == {}
-
-    @pytest.mark.asyncio
-    async def test_transport_timeout_in_update_workload(self):
-        """When transport returns None (timeout), update_workload returns False."""
-        self.mock_transport.send_request = AsyncMock(return_value=None)
-
-        params = UpdateWorkloadParams(
-            instance_id=1,
-            endpoint_id=1,
-            role=PDRole.ROLE_P,
-            req_id="req-timeout",
-            workload_action=WorkloadAction.ALLOCATION,
-            workload_change=Workload(),
-        )
-
-        result = await self.client.update_workload(params)
-        assert result is False
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        "reason",
-        [
-            SchedulerRequestFailureReason.TIMEOUT,
-            SchedulerRequestFailureReason.CANCELLED,
-            SchedulerRequestFailureReason.DISCONNECTED,
-        ],
-    )
-    async def test_update_workload_logs_classified_no_response_reason(self, reason, caplog):
-        """update_workload logs the specific scheduler transport failure reason."""
-        self.client._send_request_result = AsyncMock(
-            return_value=SchedulerRequestResult(failure_reason=reason, error="classified-error")
-        )
-
-        params = UpdateWorkloadParams(
-            instance_id=1,
-            endpoint_id=1,
-            role=PDRole.ROLE_P,
-            req_id=f"req-{reason.value}",
-            workload_action=WorkloadAction.RELEASE_TOKENS,
-            workload_change=Workload(),
-        )
-
-        result = await self.client.update_workload(params)
-
-        assert result is False
-        assert f"reason={reason.value}" in caplog.text
-        assert "classified-error" in caplog.text
 
     # -- test_client_not_connected_operations --------------------------------
 
@@ -964,29 +962,712 @@ class TestAsyncSchedulerClient:
         assert result == {}
 
     @pytest.mark.asyncio
-    async def test_client_not_connected_update_workload(self):
-        """When not connected, update_workload returns False gracefully."""
-        self.mock_transport.connected = False
-        self.mock_transport.send_request = AsyncMock(return_value=None)
-
-        params = UpdateWorkloadParams(
-            instance_id=1,
-            endpoint_id=1,
-            role=PDRole.ROLE_P,
-            req_id="req-nc",
-            workload_action=WorkloadAction.ALLOCATION,
-            workload_change=Workload(),
+    async def test_update_workload_rejects_allocation_without_cas(self):
+        """Release-only gate must fire before cas_sub_floor0, even with a stub native handle."""
+        native = Mock()
+        reader = Mock()
+        reader.native = native
+        reader.entry_meta.return_value = {"generation": 0, "active_tokens": 5.0}
+        self.client._workload_reader = reader
+        ok = await self.client.update_workload(
+            UpdateWorkloadParams(
+                instance_id=1,
+                endpoint_id=10,
+                role=PDRole.ROLE_P,
+                req_id="req-alloc",
+                workload_action=WorkloadAction.ALLOCATION,
+                workload_change=Workload(active_tokens=4.0),
+            )
         )
+        assert ok is False
+        native.cas_sub_floor0.assert_not_called()
 
-        result = await self.client.update_workload(params)
-        assert result is False
+
+def _cas_shm_name(tag: str) -> str:
+    return f"mw{os.getpid()}{tag}"[:24]
+
+
+def _make_cas_instance(instance_id: int, endpoint_id: int) -> Instance:
+    inst = Instance(
+        job_name=f"p-{instance_id}",
+        model_name="test_model",
+        id=instance_id,
+        role=PDRole.ROLE_P,
+        status=InsStatus.ACTIVE,
+        parallel_config=ParallelConfig(dp_size=1),
+    )
+    inst.add_endpoints(
+        f"pod-{instance_id}",
+        {
+            0: Endpoint(
+                id=endpoint_id,
+                ip=f"10.0.0.{instance_id}",
+                business_port="8080",
+                status=EndpointStatus.NORMAL,
+                workload=Workload(),
+            )
+        },
+    )
+    return inst
+
+
+def _seed_shm_tokens(writer: WorkloadSharedMemoryOwner, instance_id: int, endpoint_id: int, tokens: float) -> None:
+    """CAS-seed SHM after snapshot. ADD clears IM, so fixture tokens never reach a new pair."""
+    header = writer.native.read_header()
+    for slot in range(int(header.get("entry_count", 0) or 0)):
+        entry = writer.native.load_entry(slot)
+        if int(entry["instance_id"]) == instance_id and int(entry["endpoint_id"]) == endpoint_id:
+            status, actual = writer.native.cas_add(instance_id, endpoint_id, int(entry["generation"]), 0.0, tokens)
+            assert status == STATUS_OK
+            assert actual == tokens
+            return
+    raise AssertionError(f"missing slot for ({instance_id}, {endpoint_id})")
+
+
+@pytest.fixture
+def native_lib():
+    try:
+        return load_native_library()
+    except NativeWorkloadShmUnavailable as e:
+        pytest.skip(f"native workload-shm library not built: {e}")
+        return None
+
+
+async def _client_with_shm(im: InstanceManager, name: str) -> tuple[AsyncSchedulerClient, WorkloadSharedMemoryOwner]:
+    writer = WorkloadSharedMemoryOwner(im, max_entries=8, shm_name=name)
+    writer.write_snapshot()
+    client = AsyncSchedulerClient(
+        SchedulerClientConfig(scheduler_type="load_balance", endpoint_instance_score_weight=0.0)
+    )
+    cache = _SchedulerInstanceCache()
+    instances = list(im.get_available_instances(PDRole.ROLE_P).values())
+    await cache.replace_all(PDRole.ROLE_P, instances)
+    client._cache = cache
+    reader = WorkloadSharedMemoryReader(name)
+    reader.attach()
+    client._workload_reader = reader
+    return client, writer
+
+
+class TestDpStatsSnapshot:
+    """Per-worker periodic dp_stats dump. Does not need native SHM."""
+
+    def test_snapshot_skips_invalid_slots_and_missing_reader(self):
+        from motor.coordinator.scheduler.runtime.workload_shm.layout import FLAG_VALID
+
+        client = AsyncSchedulerClient(SchedulerClientConfig())
+        assert client._snapshot_dp_stats() == []
+
+        native = Mock()
+        native.read_header.return_value = {"entry_count": 3}
+        native.load_entries.return_value = [
+            {"instance_id": 2, "endpoint_id": 1, "flags": FLAG_VALID, "active_tokens": 4.0},
+            {"instance_id": 1, "endpoint_id": 10, "flags": 0, "active_tokens": 99.0},
+            {"instance_id": 1, "endpoint_id": 0, "flags": FLAG_VALID, "active_tokens": 1.5},
+        ]
+        client._workload_reader = Mock(native=native)
+        assert client._snapshot_dp_stats() == [(2, 1, 4.0), (1, 0, 1.5)]
+
+    def test_snapshot_read_failure_returns_empty(self):
+        client = AsyncSchedulerClient(SchedulerClientConfig())
+        native = Mock()
+        native.read_header.side_effect = RuntimeError("shm gone")
+        client._workload_reader = Mock(native=native)
+        assert client._snapshot_dp_stats() == []
 
     @pytest.mark.asyncio
-    async def test_client_not_connected_refresh_instances(self):
-        """When not connected, refresh_instances reports that no update was accepted."""
-        self.mock_transport.connected = False
-        self.mock_transport.send_request = AsyncMock(return_value=None)
+    async def test_loop_emits_after_each_window(self):
+        client = AsyncSchedulerClient(SchedulerClientConfig(dp_stats_window=60, log_dp_stats=True))
+        client._snapshot_dp_stats = Mock(return_value=[(1, 10, 5.0), (1, 11, 0.0)])
+        client._dp_stats.record(1, 10)
+        client._dp_stats.record(1, 10)
+        sleeps: list[float] = []
 
-        result = await self.client.refresh_instances("ADDED", [])
-        assert result is False
-        self.mock_transport.send_request.assert_awaited_once()
+        async def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            if len(sleeps) >= 2:
+                raise asyncio.CancelledError
+
+        with (
+            patch("motor.coordinator.scheduler.runtime.scheduler_client.asyncio.sleep", fake_sleep),
+            patch("motor.coordinator.scheduler.runtime.dp_stats.logger.info") as mock_log,
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await client._dp_stats_loop()
+
+        assert sleeps[0] == 60
+        assert mock_log.call_count == 1
+        first = mock_log.call_args_list[0].args
+        assert first[0] == "dp_stats instance=%s dp_rank=%s requests=%d active_tokens=%s worker=%s"
+        assert (first[1], first[2], first[3], first[4]) == ("1", "10", 2, 5.0)
+
+    @pytest.mark.asyncio
+    async def test_connect_starts_task_only_when_enabled(self):
+        disabled = AsyncSchedulerClient(SchedulerClientConfig(log_dp_stats=False))
+        disabled._transport = AsyncMock()
+        disabled._transport.connected = True
+        disabled._transport.connect = AsyncMock(return_value=True)
+        disabled._push_subscriber = None
+        disabled._init_cache = AsyncMock()
+        assert await disabled.connect() is True
+        assert disabled._dp_stats_task is None
+
+        enabled = AsyncSchedulerClient(SchedulerClientConfig(log_dp_stats=True, dp_stats_window=60))
+        enabled._transport = AsyncMock()
+        enabled._transport.connected = True
+        enabled._transport.connect = AsyncMock(return_value=True)
+        enabled._push_subscriber = None
+        enabled._init_cache = AsyncMock()
+        enabled._transport.disconnect = AsyncMock()
+        try:
+            assert await enabled.connect() is True
+            assert enabled._dp_stats_task is not None
+            assert not enabled._dp_stats_task.done()
+        finally:
+            await enabled.disconnect()
+            assert enabled._dp_stats_task is None
+
+        zero_window = AsyncSchedulerClient(SchedulerClientConfig(log_dp_stats=True, dp_stats_window=0))
+        zero_window._transport = AsyncMock()
+        zero_window._transport.connected = True
+        zero_window._transport.connect = AsyncMock(return_value=True)
+        zero_window._push_subscriber = None
+        zero_window._init_cache = AsyncMock()
+        assert await zero_window.connect() is True
+        assert zero_window._dp_stats_task is None
+
+
+class TestSelectAndAllocateCas:
+    """Local scoring + schema-4 CAS. Does not mock send_request."""
+
+    def test_dp_stats_window_follows_config(self):
+        client = AsyncSchedulerClient(
+            SchedulerClientConfig(
+                scheduler_type=CANDIDATE_POLICY_LOAD_BALANCE,
+                dp_stats_window=12,
+            )
+        )
+        assert client._dp_stats._window_sec == 12
+        assert client._log_dp_stats is False
+
+    @pytest.mark.asyncio
+    async def test_strict_probe_endpoint_does_not_fall_back(self, native_lib):
+        del native_lib
+        im = InstanceManager(CoordinatorConfig())
+        instance = _make_cas_instance(1, 10)
+        instance.endpoints["pod-1"][11] = _make_endpoint(endpoint_id=11)
+        await im.refresh_instances(EventType.ADD, [instance])
+        client, writer = await _client_with_shm(im, _cas_shm_name("strict"))
+        client.get_available_instances = AsyncMock(return_value={1: instance})
+        try:
+            constraint = SchedulingConstraint(
+                pinned_instances={PDRole.ROLE_P.value: 1},
+                pinned_endpoints={PDRole.ROLE_P.value: 11},
+                reason="precision_probe",
+            )
+            req = RequestInfo(
+                req_id="strict",
+                req_data={},
+                req_len=4,
+                api="completions",
+                token_ids=[1],
+                scheduling_constraint=constraint,
+            )
+            result = await client.select_and_allocate(PDRole.ROLE_P, req, target_instance_id=1)
+            assert result is not None and result[1].id == 11
+            missing = constraint.model_copy(update={"pinned_endpoints": {PDRole.ROLE_P.value: 99}})
+            req.scheduling_constraint = missing
+            assert await client.select_and_allocate(PDRole.ROLE_P, req, target_instance_id=1) is None
+        finally:
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_select_and_allocate_cas_commits_lowest_load(self, native_lib):
+        """Read SHM, score with LoadBalance, CAS-add, return (Instance, Endpoint, Workload)."""
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(
+            EventType.ADD,
+            [_make_cas_instance(1, 10), _make_cas_instance(2, 20)],
+        )
+        name = _cas_shm_name("al")
+        client, writer = await _client_with_shm(im, name)
+        _seed_shm_tokens(writer, 1, 10, 1.0)
+        _seed_shm_tokens(writer, 2, 20, 50.0)
+        try:
+            req = RequestInfo(req_id="req-cas", req_data={}, req_len=8, api="completions", token_ids=[1, 2, 3, 4])
+            result = await client.select_and_allocate(PDRole.ROLE_P, req)
+            assert result is not None
+            instance, endpoint, committed = result
+            assert instance.id == 1
+            assert endpoint.id == 10
+            assert committed.active_tokens == pytest.approx(4.0)
+            meta = client._workload_reader.entry_meta(1, 10)
+            assert meta is not None
+            assert meta["active_tokens"] == pytest.approx(5.0)
+            assert client._dp_stats._counter[("1", "10")] == 1
+        finally:
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_select_and_allocate_fast_path_refreshes_once(self, native_lib):
+        """First CAS attempt must not redo the refresh candidate selection already did."""
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(EventType.ADD, [_make_cas_instance(1, 10)])
+        name = _cas_shm_name("frf")
+        client, writer = await _client_with_shm(im, name)
+        _seed_shm_tokens(writer, 1, 10, 1.0)
+        orig_refresh = client._refresh_cache_from_workload_reader
+        calls = {"n": 0}
+
+        async def counting_refresh(*args, **kwargs):
+            calls["n"] += 1
+            return await orig_refresh(*args, **kwargs)
+
+        client._refresh_cache_from_workload_reader = counting_refresh
+        try:
+            req = RequestInfo(req_id="req-frf", req_data={}, req_len=4, api="completions", token_ids=[1, 2, 3, 4])
+            result = await client.select_and_allocate(PDRole.ROLE_P, req)
+            assert result is not None
+            assert calls["n"] == 1
+        finally:
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_select_and_allocate_changed_reloads_and_rescores(self, native_lib):
+        """Stale expected (CHANGED) must re-score on the fresh vector, not blindly add on the old winner."""
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(
+            EventType.ADD,
+            [_make_cas_instance(1, 10), _make_cas_instance(2, 20)],
+        )
+        name = _cas_shm_name("ch")
+        client, writer = await _client_with_shm(im, name)
+        _seed_shm_tokens(writer, 1, 10, 1.0)
+        _seed_shm_tokens(writer, 2, 20, 8.0)
+        native = client._workload_reader.native
+        orig = native.cas_add
+        calls = {"n": 0}
+
+        def wrapped(iid, eid, gen, expected, delta, slot=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                orig(iid, eid, gen, expected, 80.0, slot=slot)
+            return orig(iid, eid, gen, expected, delta, slot=slot)
+
+        native.cas_add = wrapped
+        try:
+            req = RequestInfo(req_id="req-changed", req_data={}, req_len=4, api="completions", token_ids=[1, 2, 3, 4])
+            result = await client.select_and_allocate(PDRole.ROLE_P, req)
+            assert result is not None
+            instance, endpoint, _committed = result
+            assert instance.id == 2
+            assert endpoint.id == 20
+            assert calls["n"] >= 2
+        finally:
+            native.cas_add = orig
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_select_and_allocate_blocked_excludes_pair_and_switches_candidate(self, native_lib):
+        """CAS BLOCKED on the proposed pair must exclude it from the LB re-scan and pick the other
+        healthy pair, instead of re-selecting it until the retry budget is exhausted.
+        """
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(
+            EventType.ADD,
+            [_make_cas_instance(1, 10), _make_cas_instance(2, 20)],
+        )
+        name = _cas_shm_name("blk")
+        client, writer = await _client_with_shm(im, name)
+        _seed_shm_tokens(writer, 1, 10, 1.0)  # globally lowest -> proposed
+        _seed_shm_tokens(writer, 2, 20, 8.0)
+        native = client._workload_reader.native
+        orig = native.cas_add
+        calls = {"n": 0}
+
+        def wrapped(iid, eid, gen, expected, delta, slot=None):
+            calls["n"] += 1
+            if (iid, eid) == (1, 10):
+                return (STATUS_BLOCKED, expected)
+            return orig(iid, eid, gen, expected, delta, slot=slot)
+
+        native.cas_add = wrapped
+        try:
+            req = RequestInfo(req_id="req-blocked", req_data={}, req_len=4, api="completions", token_ids=[1, 2, 3, 4])
+            result = await client.select_and_allocate(PDRole.ROLE_P, req)
+            assert result is not None
+            instance, endpoint, _committed = result
+            assert (instance.id, endpoint.id) == (2, 20)
+            # Must switch on the second attempt, not exhaust retries re-selecting the excluded pair.
+            assert calls["n"] == 2
+        finally:
+            native.cas_add = orig
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_select_and_allocate_load_balance_concurrent_burst_spreads(self, native_lib):
+        """Two equal-load endpoints must not both receive a concurrent allocate.
+
+        Fast-path used to CAS the same proposal with a live SHM expected, so the second
+        add succeeded on the winner. Decision-time expected + global re-pick sends the
+        CHANGED retry to the other endpoint.
+        """
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(
+            EventType.ADD,
+            [_make_cas_instance(1, 10), _make_cas_instance(2, 20)],
+        )
+        name = _cas_shm_name("spr")
+        client, writer = await _client_with_shm(im, name)
+        try:
+            reqs = [
+                RequestInfo(
+                    req_id=f"req-spread-{index}",
+                    req_data={},
+                    req_len=4,
+                    api="completions",
+                    token_ids=[1, 2, 3, 4],
+                )
+                for index in range(2)
+            ]
+            results = await asyncio.gather(*(client.select_and_allocate(PDRole.ROLE_P, req) for req in reqs))
+            assert all(result is not None for result in results)
+            pairs = {(instance.id, endpoint.id) for instance, endpoint, _committed in results}
+            assert pairs == {(1, 10), (2, 20)}
+        finally:
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_select_and_allocate_without_shm_returns_none(self):
+        """Missing native attach fails closed (A7): no silent Python ledger."""
+        client = AsyncSchedulerClient(SchedulerClientConfig(scheduler_type="load_balance"))
+        req = RequestInfo(req_id="req-none", req_data={}, req_len=4, api="completions", token_ids=[1])
+        assert await client.select_and_allocate(PDRole.ROLE_P, req) is None
+
+    @pytest.mark.asyncio
+    async def test_update_workload_cas_sub_floor0(self, native_lib):
+        """Release path CAS-sub on the same slot allocate just filled."""
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(EventType.ADD, [_make_cas_instance(1, 10)])
+        name = _cas_shm_name("rl")
+        client, writer = await _client_with_shm(im, name)
+        _seed_shm_tokens(writer, 1, 10, 1.0)
+        try:
+            req = RequestInfo(req_id="req-rel", req_data={}, req_len=4, api="completions", token_ids=[1, 2, 3, 4])
+            result = await client.select_and_allocate(PDRole.ROLE_P, req)
+            assert result is not None
+            instance, endpoint, committed = result
+            ok = await client.update_workload(
+                UpdateWorkloadParams(
+                    instance_id=instance.id,
+                    endpoint_id=endpoint.id,
+                    role=PDRole.ROLE_P,
+                    req_id="req-rel",
+                    workload_action=WorkloadAction.RELEASE_TOKENS,
+                    workload_change=Workload(active_tokens=-committed.active_tokens),
+                )
+            )
+            assert ok is True
+            meta = client._workload_reader.entry_meta(instance.id, endpoint.id)
+            assert meta is not None
+            assert meta["active_tokens"] == pytest.approx(1.0)
+        finally:
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_update_workload_cas_success_survives_cache_patch_failure(self, native_lib):
+        """A cache-patch error after cas_sub_floor0 commits must not fail the release (would
+        cause the caller to retry and subtract the same delta twice).
+        """
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(EventType.ADD, [_make_cas_instance(1, 10)])
+        name = _cas_shm_name("rlp")
+        client, writer = await _client_with_shm(im, name)
+        _seed_shm_tokens(writer, 1, 10, 1.0)
+        try:
+            req = RequestInfo(req_id="req-relp", req_data={}, req_len=4, api="completions", token_ids=[1, 2, 3, 4])
+            result = await client.select_and_allocate(PDRole.ROLE_P, req)
+            assert result is not None
+            instance, endpoint, committed = result
+            native = client._workload_reader.native
+            orig_cas_sub = native.cas_sub_floor0
+            calls = {"n": 0}
+
+            def counting_cas_sub(*args, **kwargs):
+                calls["n"] += 1
+                return orig_cas_sub(*args, **kwargs)
+
+            native.cas_sub_floor0 = counting_cas_sub
+            client._cache.patch_workload_from_shm = Mock(side_effect=RuntimeError("cache patch boom"))
+            try:
+                ok = await client.update_workload(
+                    UpdateWorkloadParams(
+                        instance_id=instance.id,
+                        endpoint_id=endpoint.id,
+                        role=PDRole.ROLE_P,
+                        req_id="req-relp",
+                        workload_action=WorkloadAction.RELEASE_TOKENS,
+                        workload_change=Workload(active_tokens=-committed.active_tokens),
+                    )
+                )
+                assert ok is True
+                assert calls["n"] == 1
+                meta = client._workload_reader.entry_meta(instance.id, endpoint.id)
+                assert meta is not None
+                assert meta["active_tokens"] == pytest.approx(1.0)
+            finally:
+                native.cas_sub_floor0 = orig_cas_sub
+        finally:
+            client._workload_reader.detach()
+            writer.release()
+
+    @pytest.mark.asyncio
+    async def test_update_workload_rejects_non_release_action(self, native_lib):
+        """update_workload is release-only; ALLOCATION must not subtract."""
+        del native_lib
+        config = CoordinatorConfig()
+        im = InstanceManager(config)
+        await im.refresh_instances(EventType.ADD, [_make_cas_instance(1, 10)])
+        name = _cas_shm_name("aloc")
+        client, writer = await _client_with_shm(im, name)
+        try:
+            req = RequestInfo(req_id="req-aloc", req_data={}, req_len=4, api="completions", token_ids=[1, 2, 3, 4])
+            result = await client.select_and_allocate(PDRole.ROLE_P, req)
+            assert result is not None
+            instance, endpoint, committed = result
+            before = client._workload_reader.entry_meta(instance.id, endpoint.id)["active_tokens"]
+            ok = await client.update_workload(
+                UpdateWorkloadParams(
+                    instance_id=instance.id,
+                    endpoint_id=endpoint.id,
+                    role=PDRole.ROLE_P,
+                    req_id="req-aloc",
+                    workload_action=WorkloadAction.ALLOCATION,
+                    workload_change=Workload(active_tokens=committed.active_tokens),
+                )
+            )
+            assert ok is False
+            meta = client._workload_reader.entry_meta(instance.id, endpoint.id)
+            assert meta is not None
+            assert meta["active_tokens"] == pytest.approx(before)
+        finally:
+            client._workload_reader.detach()
+            writer.release()
+
+
+# ========================================================================
+# Phase 3: soft-priority load gate (Agent Hint `priority`)
+# ========================================================================
+
+
+class TestPriorityLoadGate:
+    """Tests for AsyncSchedulerClient._apply_priority_load_gate."""
+
+    # pylint: disable=attribute-defined-outside-init
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        patcher_transport = patch(
+            "motor.coordinator.scheduler.runtime.scheduler_client._SchedulerTransport",
+        )
+        self.mock_transport_cls = patcher_transport.start()
+        patcher_cache = patch(
+            "motor.coordinator.scheduler.runtime.scheduler_client._SchedulerInstanceCache",
+        )
+        self.mock_cache_cls = patcher_cache.start()
+        yield
+        patcher_transport.stop()
+        patcher_cache.stop()
+
+    def _make_client(self, threshold: int, admission_level: int = 3) -> AsyncSchedulerClient:
+        return AsyncSchedulerClient(
+            SchedulerClientConfig(
+                priority_load_threshold=threshold,
+                priority_admission_level=admission_level,
+            )
+        )
+
+    @staticmethod
+    def _make_req_info(priority: int | None) -> RequestInfo:
+        req_info = RequestInfo(req_id="req-1", req_data={}, api="/v1/chat/completions", req_len=10)
+        if priority is not None:
+            req_info.agent_hint_info.priority_control = PriorityControl(priority=priority)
+        return req_info
+
+    @staticmethod
+    def _instance(instance_id: int, active_tokens: float) -> Instance:
+        endpoint = _make_endpoint(endpoint_id=1, active_tokens=active_tokens)
+        return Instance(
+            job_name="job",
+            model_name="m",
+            id=instance_id,
+            role="union",
+            endpoints={"pod1": {1: endpoint}},
+        )
+
+    def test_gate_disabled_returns_instances_unchanged(self):
+        client = self._make_client(threshold=0)
+        instances = [self._instance(1, 10**9)]
+        assert client._apply_priority_load_gate(instances, self._make_req_info(None), PDRole.ROLE_U) is instances
+
+    def test_gate_filters_overloaded_instances_for_normal_requests(self):
+        client = self._make_client(threshold=1000)
+        light = self._instance(1, 100)
+        heavy = self._instance(2, 5000)
+        kept = client._apply_priority_load_gate([light, heavy], self._make_req_info(None), PDRole.ROLE_U)
+        assert [inst.id for inst in kept] == [1]
+
+    def test_gate_bypassed_for_high_priority_requests(self):
+        client = self._make_client(threshold=1000, admission_level=3)
+        heavy = self._instance(2, 5000)
+        assert client._apply_priority_load_gate([heavy], self._make_req_info(3), PDRole.ROLE_U) == [heavy]
+        # boundary: exactly the admission level also bypasses
+        assert client._apply_priority_load_gate([heavy], self._make_req_info(3), PDRole.ROLE_U) == [heavy]
+
+    def test_gate_keeps_instance_with_any_under_threshold_endpoint(self):
+        """DP instances with mixed endpoints stay eligible when one endpoint is light."""
+        client = self._make_client(threshold=1000)
+        endpoint_light = _make_endpoint(endpoint_id=1, active_tokens=10)
+        endpoint_heavy = _make_endpoint(endpoint_id=2, active_tokens=5000)
+        mixed = Instance(
+            job_name="job",
+            model_name="m",
+            id=3,
+            role="union",
+            endpoints={"pod1": {1: endpoint_light, 2: endpoint_heavy}},
+        )
+        kept = client._apply_priority_load_gate([mixed], self._make_req_info(None), PDRole.ROLE_U)
+        assert [inst.id for inst in kept] == [3]
+
+    def test_gate_never_empties_pool(self):
+        """When every instance is overloaded the unfiltered pool is returned (availability first)."""
+        client = self._make_client(threshold=1000)
+        heavy1 = self._instance(1, 5000)
+        heavy2 = self._instance(2, 9000)
+        kept = client._apply_priority_load_gate([heavy1, heavy2], self._make_req_info(None), PDRole.ROLE_U)
+        assert [inst.id for inst in kept] == [1, 2]
+
+    def test_gate_without_priority_hint_treated_as_normal(self):
+        client = self._make_client(threshold=1000)
+        light = self._instance(1, 10)
+        heavy = self._instance(2, 5000)
+        kept = client._apply_priority_load_gate([light, heavy], self._make_req_info(None), PDRole.ROLE_U)
+        assert [inst.id for inst in kept] == [1]
+
+
+class TestPriorityLoadGateStrictBypass:
+    """WP-E2: trusted strict_priority bypasses the soft-load gate entirely."""
+
+    # pylint: disable=attribute-defined-outside-init
+    @pytest.fixture(autouse=True)
+    def setup(self):
+        patcher_transport = patch(
+            "motor.coordinator.scheduler.runtime.scheduler_client._SchedulerTransport",
+        )
+        self.mock_transport_cls = patcher_transport.start()
+        patcher_cache = patch(
+            "motor.coordinator.scheduler.runtime.scheduler_client._SchedulerInstanceCache",
+        )
+        self.mock_cache_cls = patcher_cache.start()
+        yield
+        patcher_transport.stop()
+        patcher_cache.stop()
+
+    def _make_req_info(self, strict_level):
+        req_info = RequestInfo(req_id="req-strict", req_data={}, api="/v1/chat/completions", req_len=10)
+        if strict_level is not None:
+            req_info.agent_hint_info.strict_priority = PriorityHint(level=strict_level, reason="critical_path")
+            req_info.agent_hint_info.strict_priority_trusted = True
+        return req_info
+
+    @staticmethod
+    def _instance(instance_id: int, active_tokens: float) -> Instance:
+        endpoint = _make_endpoint(endpoint_id=1, active_tokens=active_tokens)
+        return Instance(
+            job_name="job",
+            model_name="m",
+            id=instance_id,
+            role="union",
+            endpoints={"pod1": {1: endpoint}},
+        )
+
+    def test_strict_bypasses_gate(self):
+        """A trusted strict request keeps overloaded instances (gate bypass)."""
+        client = AsyncSchedulerClient(SchedulerClientConfig(priority_load_threshold=1, priority_admission_level=3))
+        light = self._instance(1, 0)
+        heavy = self._instance(2, 10**9)
+        kept = client._apply_priority_load_gate([light, heavy], self._make_req_info(3), PDRole.ROLE_U)
+        assert kept == [light, heavy]
+
+    def test_untrusted_strict_does_not_bypass(self):
+        """strict stripped at entry (None) -> normal gating filters the overloaded one."""
+        client = AsyncSchedulerClient(SchedulerClientConfig(priority_load_threshold=1, priority_admission_level=3))
+        light = self._instance(1, 0)
+        heavy = self._instance(2, 10**9)
+        kept = client._apply_priority_load_gate([light, heavy], self._make_req_info(None), PDRole.ROLE_U)
+        assert kept == [light]
+
+
+# ========================================================================
+# Phase 2 review 194976698: default affinity path eligible set must apply the
+# same engine/dispatch filter as the pinned path and the balanced placement.
+# ========================================================================
+
+
+class TestAffinityEligibleInstanceIds:
+    """AsyncSchedulerClient._affinity_eligible_instance_ids."""
+
+    @staticmethod
+    def _client() -> AsyncSchedulerClient:
+        return AsyncSchedulerClient(SchedulerClientConfig())
+
+    def test_applies_engine_and_dispatch_filters(self):
+        client = self._client()
+        compatible = _make_instance(
+            instance_id=1,
+            role="union",
+            engine_type="vllm",
+            dispatch_capabilities=["decode_colocation"],
+        )
+        wrong_engine = _make_instance(instance_id=2, role="union", engine_type="sglang")
+        missing_capability = _make_instance(instance_id=3, role="union", engine_type="vllm")
+        pool = {1: compatible, 2: wrong_engine, 3: missing_capability}
+
+        # An old-engine pin must not stay eligible (it would 503 on the pinned path).
+        assert client._affinity_eligible_instance_ids(pool, "vllm", "decode_colocation") == {1}
+
+    def test_excludes_circuit_broken_instances(self):
+        client = self._client()
+        first = _make_instance(instance_id=1, role="union", engine_type="vllm")
+        second = _make_instance(instance_id=2, role="union", engine_type="vllm")
+        client._cb_blocked_instances = {1}
+
+        assert client._affinity_eligible_instance_ids({1: first, 2: second}, "vllm", None) == {2}
+
+    def test_no_filters_keeps_whole_pool(self):
+        client = self._client()
+        pool = {
+            1: _make_instance(instance_id=1, role="union", engine_type="vllm"),
+            2: _make_instance(instance_id=2, role="union", engine_type="sglang"),
+        }
+        assert client._affinity_eligible_instance_ids(pool, None, None) == {1, 2}

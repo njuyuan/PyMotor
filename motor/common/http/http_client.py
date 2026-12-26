@@ -39,6 +39,8 @@ def _normalize_address(address: str) -> str:
 logger = get_logger(__name__)
 
 Canceller = Callable[[str], None]
+# uvicorn/vLLM defaults to a 5s server keep-alive timeout, so retire idle client connections earlier.
+CLIENT_KEEPALIVE_EXPIRY = 3.0
 
 
 def _extract_error_message(response: Any, fallback: str) -> str:
@@ -69,6 +71,16 @@ def _extract_error_message(response: Any, fallback: str) -> str:
 class ConnectionMode(Enum):
     SHORT = "short"
     LONG = "long"
+
+
+class HttpStatusError(RuntimeError):
+    """HTTP error response that preserves the status code for callers that
+    need to distinguish failure classes (e.g. optional-API 404 vs server 5xx).
+    """
+
+    def __init__(self, status_code: int, message: str) -> None:
+        self.status_code = status_code
+        super().__init__(message)
 
 
 class SafeHTTPSClient:
@@ -232,7 +244,7 @@ class SafeHTTPSClient:
             # e.response may be None when the error was raised without a
             # response (e.g. by a caller); guard both access paths.
             response = e.response
-            status = getattr(response, "status_code", "unknown")
+            status = getattr(response, "status_code", None)
             body_text = getattr(response, "text", "") if response is not None else ""
             # Error bodies may be JSON or MessagePack maps with an "error"
             # key (e.g. kv-conductor's 4xx/5xx responses); surface the
@@ -243,10 +255,14 @@ class SafeHTTPSClient:
                 "Possible causes: 1) peer rejected request "
                 "2) peer service down 3) auth failure.",
                 url,
-                status,
+                status if status is not None else "unknown",
                 error_message or body_text,
             )
-            raise RuntimeError(f"http response error {status}, {error_message or body_text}") from e
+            status_text = status if status is not None else "unknown"
+            message = "http response error %s, %s" % (status_text, error_message or body_text)
+            if isinstance(status, int):
+                raise HttpStatusError(status, message) from e
+            raise RuntimeError(message) from e
         except Exception as e:
             logger.debug(
                 "HTTP request send failed. url=%s, error=%s. "
@@ -282,7 +298,12 @@ class AsyncSafeHTTPSClient:
     """Async HTTP client factory for HTTPClientPool to create httpx.AsyncClient."""
 
     @staticmethod
-    def create_client(address: str, tls_config: TLSConfig | None = None, **client_kwargs):
+    def create_client(
+        address: str,
+        tls_config: TLSConfig | None = None,
+        keepalive_expiry: float = CLIENT_KEEPALIVE_EXPIRY,
+        **client_kwargs,
+    ):
         verify = True
 
         normalized = _normalize_address(address)
@@ -296,6 +317,7 @@ class AsyncSafeHTTPSClient:
             client_kwargs['limits'] = httpx.Limits(
                 max_connections=None,
                 max_keepalive_connections=None,
+                keepalive_expiry=keepalive_expiry,
             )
 
         logger.debug(
@@ -408,6 +430,16 @@ class HTTPClientPool(ThreadSafeSingleton):
     ) -> set[str]:
         """Return pool_key set for given endpoints and TLS config (for cleanup)."""
         return {self._get_pool_key(ip, str(port), tls_config) for ip, port in endpoints}
+
+    async def cancel_requests_for_endpoints(
+        self, endpoints: list[tuple[str, str]], tls_config: TLSConfig | None = None
+    ) -> None:
+        """Cancel in-flight requests while retaining clients for recovery."""
+        keys = self.get_pool_keys_for_endpoints(endpoints, tls_config)
+        with self._lock:
+            clients = [client for key, client in self._client_pool.items() if key in keys]
+        for client in clients:
+            await client.cancel_all()
 
     async def cleanup_unused_clients(
         self,

@@ -13,13 +13,13 @@ import signal
 import subprocess
 import threading
 import time
-from http import HTTPStatus
 
 import requests
 
 from motor.common.http.http_client import SafeHTTPSClient
 from motor.common.logger import get_logger
 from motor.common.utils.net import format_address
+from motor.node_manager.core.services.native_engine.health_check.base import EngineHealthCheck
 from motor.node_manager.core.services.native_engine.models import CommandSpec, ProbeSpec, RuntimeProcess, RuntimeState
 
 logger = get_logger(__name__)
@@ -28,10 +28,18 @@ logger = get_logger(__name__)
 class ProcessSupervisor:
     """Own native engine process groups and their node-local runtime state."""
 
-    def __init__(self, stop_grace_seconds: float = 10.0) -> None:
+    def __init__(self, health_check: EngineHealthCheck, stop_grace_seconds: float = 10.0) -> None:
+        self.health_check = health_check
         self._processes: dict[int, RuntimeProcess] = {}
         self._lock = threading.Lock()
         self._stop_grace_seconds = stop_grace_seconds
+
+    def runtime_state(self, endpoint_id: int, host: str, port: int, instance_id: int) -> RuntimeState:
+        """Only a ready process needs a generation check. Startup waits use state() alone."""
+        state = self.state(endpoint_id, host, port)
+        if state == RuntimeState.READY and not self.health_check.check_generation(endpoint_id, host, port, instance_id):
+            return RuntimeState.UNHEALTHY
+        return state
 
     def start(self, endpoint_id: int, command: CommandSpec, probe: ProbeSpec) -> bool:
         """Start one endpoint atomically; return False when it is already running."""
@@ -136,7 +144,7 @@ class ProcessSupervisor:
             ) as client:
                 for attempt in range(1, runtime.probe.max_attempts + 1):
                     try:
-                        response = client.do_get(runtime.probe.path)
+                        ready = self.health_check.check_heartbeat(client, runtime.probe)
                         break
                     except Exception as err:
                         if not self._is_timeout_error(err) or attempt == runtime.probe.max_attempts:
@@ -147,11 +155,8 @@ class ProcessSupervisor:
                             attempt,
                             runtime.probe.max_attempts,
                         )
-            if runtime.probe.path == "/snapshot/health":
-                if response.status_code == HTTPStatus.ACCEPTED:
-                    return self._commit_state(endpoint_id, runtime, RuntimeState.RUNNING)
-                if response.status_code != HTTPStatus.OK:
-                    raise RuntimeError("Unexpected snapshot health status: %s" % response.status_code)
+            if not ready:
+                return self._commit_state(endpoint_id, runtime, RuntimeState.RUNNING)
             return self._commit_state(endpoint_id, runtime, RuntimeState.READY, ready=True)
         except Exception as err:
             elapsed = time.monotonic() - runtime.started_at
@@ -182,6 +187,7 @@ class ProcessSupervisor:
                 runtime.state = RuntimeState.STOPPED
                 dead.append((runtime.process.pid, endpoint_id))
                 dead_runtimes.append(runtime)
+                self.health_check.on_endpoint_removed(endpoint_id)
                 self._processes.pop(endpoint_id, None)
 
         # The launcher may exit before its workers. Clean the cached process group
@@ -191,6 +197,7 @@ class ProcessSupervisor:
         return dead
 
     def stop_all(self) -> list[int]:
+        self.health_check.stop()
         with self._lock:
             runtimes = list(self._processes.values())
             for runtime in runtimes:
@@ -207,10 +214,52 @@ class ProcessSupervisor:
             if runtime is not None:
                 runtime.state = RuntimeState.STOPPING
         if runtime is None:
+            # A rollback may follow PID collection for the same endpoint.
+            self.health_check.stop(endpoint_id)
             return None
         stopped = self._stop_runtimes([runtime])[0]
+        self.health_check.stop(endpoint_id)
         self._remove_stopped([runtime])
         return stopped
+
+    def kill_workers(self, endpoint_ids: list[int] | None = None) -> dict[str, list[int]]:
+        """SIGKILL ``VLLM::Worker`` children only; leave API/EngineCore alive.
+
+        Used by Controller user-recover first shrink: empty a problem Pod by
+        killing workers so FT ``scale_down`` can retire ranks without
+        ``/scale_elastic_ep``. Never calls ``_kill_group`` on the endpoint.
+        """
+        with self._lock:
+            if endpoint_ids:
+                wanted = {int(endpoint_id) for endpoint_id in endpoint_ids}
+                targets = [runtime for endpoint_id, runtime in self._processes.items() if endpoint_id in wanted]
+            else:
+                targets = list(self._processes.values())
+
+        killed: list[int] = []
+        for runtime in targets:
+            for pid in self._find_worker_pids(runtime):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    killed.append(pid)
+                    logger.info(
+                        "Killed VLLM::Worker pid=%s for endpoint %s",
+                        pid,
+                        runtime.endpoint_id,
+                    )
+                except ProcessLookupError:
+                    pass
+                except (OSError, PermissionError) as err:
+                    logger.warning(
+                        "Failed to kill worker pid=%s endpoint=%s: %s",
+                        pid,
+                        runtime.endpoint_id,
+                        err,
+                    )
+        return {
+            "endpoint_ids": [runtime.endpoint_id for runtime in targets],
+            "killed_pids": killed,
+        }
 
     def _stop_runtimes(self, runtimes: list[RuntimeProcess]) -> list[int]:
         for runtime in runtimes:
@@ -313,3 +362,70 @@ class ProcessSupervisor:
             logger.warning("Failed to inspect engine process group %s: %s", runtime.process_group_id, err)
             return True
         return True
+
+    @staticmethod
+    def _find_worker_pids(runtime: RuntimeProcess) -> list[int]:
+        """Return PIDs in the endpoint process group whose cmdline is a Worker."""
+        if os.name != "posix":
+            return []
+        pgid = runtime.process_group_id
+        if pgid is None:
+            return []
+        leader_pid = runtime.process.pid
+        workers: list[int] = []
+        try:
+            proc_entries = os.listdir("/proc")
+        except OSError as err:
+            logger.warning("Cannot list /proc to find workers: %s", err)
+            return []
+        for name in proc_entries:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == leader_pid:
+                continue
+            if ProcessSupervisor._proc_pgrp(pid) != pgid:
+                continue
+            if not ProcessSupervisor._proc_cmdline_is_worker(pid):
+                continue
+            workers.append(pid)
+        return workers
+
+    @staticmethod
+    def _proc_pgrp(pid: int) -> int | None:
+        """Read process group id from ``/proc/<pid>/stat``."""
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            return None
+        close = text.rfind(")")
+        if close < 0:
+            return None
+        fields = text[close + 2 :].split()
+        # After ``(comm)``: state ppid pgrp ...
+        if len(fields) < 3:
+            return None
+        try:
+            return int(fields[2])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _proc_cmdline_is_worker(pid: int) -> bool:
+        """True when cmdline/comm looks like a vLLM Worker process title."""
+        markers = ("VLLM::Worker", "Worker_TP", "Worker_PP", "Worker_DP")
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as handle:
+                raw = handle.read().replace(b"\x00", b" ")
+            cmdline = raw.decode("utf-8", errors="replace")
+        except OSError:
+            cmdline = ""
+        if any(marker in cmdline for marker in markers):
+            return True
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8") as handle:
+                comm = handle.read().strip()
+        except OSError:
+            return False
+        return any(marker in comm for marker in markers)

@@ -18,10 +18,15 @@
 
 //! vLLM-native event types, parsing, and application logic.
 //!
-//! Handles the msgspec ``array_like`` wire format with tag-based dispatch,
+//! Handles msgspec map and legacy array events with tag-based dispatch,
 //! attention-group filtering, and two-phase offload/pool insertion.
 //! Attention-kind filtering policy: see `THIRD_PARTY_NOTICES.md`.
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
 use serde::Deserialize;
 
 use crate::backend::MatchMode;
@@ -32,27 +37,34 @@ use crate::protocols::*;
 
 use super::flex_hash::FlexHash;
 use super::helpers::{resolve_medium, resolve_workers};
+use super::identity_event::{IdentityRemovedEvent, IdentityStoredEvent, WireField};
+
+/// Minimum interval between repeated `block_size_mismatch` WARN lines for the
+/// same `(backend_id, event_block_size, registered_block_size)` key.
+const BLOCK_SIZE_MISMATCH_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+struct BlockSizeMismatchWarnState {
+    last_warn: Instant,
+    /// Events dropped since the last WARN (excluding the one that triggers
+    /// the next WARN).
+    suppressed: u64,
+}
+
+type BlockSizeMismatchKey = (String, u32, u32);
+type BlockSizeMismatchWarnMap = Mutex<HashMap<BlockSizeMismatchKey, BlockSizeMismatchWarnState>>;
+
+fn block_size_mismatch_warn_map() -> &'static BlockSizeMismatchWarnMap {
+    static MAP: OnceLock<BlockSizeMismatchWarnMap> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 // ---------------------------------------------------------------------------
 // vLLM-native event types (msgspec KVEventBatch wire format)
 // ---------------------------------------------------------------------------
 
-/// A vLLM msgspec-tagged union event, sent as arrays:
-/// ``["BlockStored", block_hashes, parent_hash?, token_ids, block_size, ...]``
-/// because ``KVEventBatch`` uses ``array_like=True`` which propagates to
-/// child structs.
-///
-/// Field order (same as vLLM's ``BlockStored`` struct definition):
-///
-/// ```text
-/// [tag, block_hashes, parent_block_hash?, token_ids, block_size,
-///  lora_id?, medium?, lora_name?, extra_keys?, group_idx?,
-///  kv_cache_spec_kind?, kv_cache_spec_sliding_window?]
-/// ```
-///
-/// Optional fields are OMITTED when null (msgspec ``omit_defaults=True``),
-/// so array length varies. This deserializer collects remaining
-/// elements as ``rmpv::Value`` and matches them by type + order.
+/// A vLLM msgspec-tagged event, encoded as a map with a `type` field.
+/// The batch's `array_like=True` does not propagate to nested event structs.
+/// Legacy tagged arrays are also accepted, using type + order matching.
 #[derive(Debug)]
 pub(crate) struct VllmEventMap {
     event_type: String,
@@ -69,6 +81,8 @@ pub(crate) struct VllmEventMap {
     kv_cache_spec_kind: Option<String>,
     #[allow(dead_code)]
     kv_cache_spec_sliding_window: Option<u32>,
+    identity_stored: Option<IdentityStoredEvent>,
+    identity_removed: Option<IdentityRemovedEvent>,
 }
 
 impl VllmEventMap {
@@ -85,6 +99,8 @@ impl VllmEventMap {
             lora_name: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
+            identity_stored: None,
+            identity_removed: None,
         }
     }
 
@@ -106,11 +122,20 @@ impl VllmEventMap {
             lora_name: None,
             kv_cache_spec_kind: None,
             kv_cache_spec_sliding_window: None,
+            identity_stored: None,
+            identity_removed: None,
         }
     }
 }
 
-/// Deserializes the **array format** from vLLM's msgspec ``array_like`` encoding.
+/// Deserializes a vLLM msgspec KV event, tolerating both the tagged-array
+/// (``array_like``) and tagged-map wire shapes.
+///
+/// msgspec's ``tag=True`` emits an event as either ``["BlockStored", ...]``
+/// or ``{"type": "BlockStored", ...}`` depending on whether ``array_like``
+/// was also enabled on the concrete event struct. The outer ``KVEventBatch``
+/// is always an array; the inner event shape varies across vLLM versions, so
+/// both forms are decoded here.
 impl<'de> Deserialize<'de> for VllmEventMap {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -121,7 +146,7 @@ impl<'de> Deserialize<'de> for VllmEventMap {
             type Value = VllmEventMap;
 
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a sequence representing a vLLM KV cache event")
+                f.write_str("a tagged sequence or map representing a vLLM KV cache event")
             }
 
             fn visit_seq<A>(self, mut seq: A) -> Result<VllmEventMap, A::Error>
@@ -146,8 +171,26 @@ impl<'de> Deserialize<'de> for VllmEventMap {
                     _ => Ok(VllmEventMap::empty(event_type)),
                 }
             }
+
+            fn visit_map<A>(self, mut map: A) -> Result<VllmEventMap, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut event_type: Option<String> = None;
+                let mut fields: Vec<(String, rmpv::Value)> = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value: rmpv::Value = map.next_value()?;
+                    if key == "type" {
+                        event_type = value.as_str().map(|s| s.to_string());
+                    } else {
+                        fields.push((key, value));
+                    }
+                }
+                let event_type = event_type.unwrap_or_default();
+                parse_vllm_event_map(event_type, &fields).map_err(serde::de::Error::custom)
+            }
         }
-        deserializer.deserialize_seq(VllmEventVisitor)
+        deserializer.deserialize_any(VllmEventVisitor)
     }
 }
 
@@ -200,6 +243,43 @@ fn u32_from_rmpv(v: &rmpv::Value) -> Option<u32> {
     v.as_u64().and_then(|n| u32::try_from(n).ok())
 }
 
+fn rmpv_type_name(v: &rmpv::Value) -> &'static str {
+    match v {
+        rmpv::Value::Nil => "nil",
+        rmpv::Value::Boolean(_) => "bool",
+        rmpv::Value::Integer(_) => "integer",
+        rmpv::Value::F32(_) => "f32",
+        rmpv::Value::F64(_) => "f64",
+        rmpv::Value::String(_) => "string",
+        rmpv::Value::Binary(_) => "binary",
+        rmpv::Value::Array(_) => "array",
+        rmpv::Value::Map(_) => "map",
+        rmpv::Value::Ext(..) => "ext",
+    }
+}
+
+/// Like `get(name).and_then(convert)`, but logs when the key is present and
+/// the value cannot be converted — distinguishing omit-defaults from a wire
+/// shape mismatch that would otherwise silently drop the event.
+fn map_field_or_warn<T>(
+    fields: &[(String, rmpv::Value)],
+    name: &str,
+    convert: impl Fn(&rmpv::Value) -> Option<T>,
+) -> Option<T> {
+    let (_, value) = fields.iter().find(|(k, _)| k == name)?;
+    match convert(value) {
+        Some(ok) => Some(ok),
+        None => {
+            tracing::warn!(
+                field = name,
+                value_type = rmpv_type_name(value),
+                "vllm map field present but not convertible; treating as omitted"
+            );
+            None
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-event-type parsers
 // ---------------------------------------------------------------------------
@@ -208,6 +288,7 @@ fn parse_block_stored_values(
     event_type: String,
     values: &[rmpv::Value],
 ) -> Result<VllmEventMap, String> {
+    let identity_stored = IdentityStoredEvent::from_values(values);
     let values: Vec<&rmpv::Value> = values.iter().filter(|v| !v.is_nil()).collect();
     let len = values.len();
     let mut p: usize = 0;
@@ -322,6 +403,8 @@ fn parse_block_stored_values(
         lora_name,
         kv_cache_spec_kind,
         kv_cache_spec_sliding_window,
+        identity_stored,
+        identity_removed: None,
     })
 }
 
@@ -329,6 +412,7 @@ fn parse_block_removed_values(
     event_type: String,
     values: &[rmpv::Value],
 ) -> Result<VllmEventMap, String> {
+    let identity_removed = IdentityRemovedEvent::from_values(values);
     let values: Vec<&rmpv::Value> = values.iter().filter(|v| !v.is_nil()).collect();
     let len = values.len();
     let mut p: usize = 0;
@@ -359,12 +443,68 @@ fn parse_block_removed_values(
         None
     };
 
-    Ok(VllmEventMap::with_removed(
-        event_type,
-        block_hashes,
-        medium,
-        group_idx,
-    ))
+    let mut event = VllmEventMap::with_removed(event_type, block_hashes, medium, group_idx);
+    event.identity_removed = identity_removed;
+    Ok(event)
+}
+
+/// Build a [`VllmEventMap`] from a tagged-map event's ``(key, value)`` pairs.
+///
+/// The map form carries the same logical fields as the array form but names
+/// them explicitly (``block_hashes``, ``parent_block_hash``, ``token_ids``,
+/// ``block_size``, ``medium``, ``group_idx``, ``kv_cache_spec_kind``). Unknown
+/// keys are ignored so future vLLM fields (e.g. ``locality``, ``extra_keys``)
+/// do not break decoding.
+fn parse_vllm_event_map(
+    event_type: String,
+    fields: &[(String, rmpv::Value)],
+) -> Result<VllmEventMap, String> {
+    let get = |name: &str| -> Option<&rmpv::Value> {
+        fields.iter().find(|(k, _)| k == name).map(|(_, v)| v)
+    };
+
+    match event_type.as_str() {
+        "BlockStored" => {
+            // Known fields that gate ingestion: warn on present-but-bad types
+            // so wire-format drift is visible (missing keys stay silent /
+            // omit_defaults).
+            let block_hashes = map_field_or_warn(fields, "block_hashes", flex_hashes_from_rmpv);
+            let parent_block_hash = get("parent_block_hash").and_then(flex_hash_from_rmpv);
+            let token_ids = map_field_or_warn(fields, "token_ids", i64_vec_from_rmpv);
+            let block_size = map_field_or_warn(fields, "block_size", u32_from_rmpv);
+            let medium = get("medium").and_then(|v| v.as_str().map(|s| s.to_string()));
+            let group_idx = get("group_idx").and_then(u32_from_rmpv);
+            let kv_cache_spec_kind =
+                get("kv_cache_spec_kind").and_then(|v| v.as_str().map(|s| s.to_string()));
+
+            Ok(VllmEventMap {
+                event_type,
+                block_hashes,
+                parent_block_hash,
+                token_ids,
+                block_size,
+                medium,
+                group_idx,
+                lora_id: None,
+                lora_name: None,
+                kv_cache_spec_kind,
+                kv_cache_spec_sliding_window: None,
+                identity_stored: IdentityStoredEvent::from_fields(get),
+                identity_removed: None,
+            })
+        }
+        "BlockRemoved" => {
+            let block_hashes = map_field_or_warn(fields, "block_hashes", flex_hashes_from_rmpv);
+            let medium = get("medium").and_then(|v| v.as_str().map(|s| s.to_string()));
+            let group_idx = get("group_idx").and_then(u32_from_rmpv);
+
+            let mut event = VllmEventMap::with_removed(event_type, block_hashes, medium, group_idx);
+            event.identity_removed = IdentityRemovedEvent::from_fields(get);
+            Ok(event)
+        }
+        "AllBlocksCleared" => Ok(VllmEventMap::empty(event_type)),
+        _ => Ok(VllmEventMap::empty(event_type)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -422,12 +562,14 @@ pub(crate) enum VllmEvent {
         medium: Option<String>,
         #[allow(dead_code)]
         group_idx: Option<u32>,
+        identity: Option<Box<IdentityStoredEvent>>,
     },
     BlockRemoved {
         block_hashes: Vec<u64>,
         medium: Option<String>,
         #[allow(dead_code)]
         group_idx: Option<u32>,
+        identity: Option<IdentityRemovedEvent>,
     },
     AllBlocksCleared,
     /// Events we don't handle (e.g. from non-main-attention groups).
@@ -475,6 +617,7 @@ impl VllmEventMap {
                     block_size,
                     medium: self.medium.clone(),
                     group_idx: self.group_idx,
+                    identity: self.identity_stored.clone().map(Box::new),
                 }
             }
             "BlockRemoved" => {
@@ -487,6 +630,7 @@ impl VllmEventMap {
                     block_hashes,
                     medium: self.medium.clone(),
                     group_idx: self.group_idx,
+                    identity: self.identity_removed.clone(),
                 }
             }
             "AllBlocksCleared" => VllmEvent::AllBlocksCleared,
@@ -517,18 +661,41 @@ impl VllmEventMap {
 /// Both `[ts, events, dp_rank]` and `[ts, dp_rank, events]` orderings are
 /// tried to be robust against msgspec / version variations.
 pub(crate) fn parse_vllm_batch(payload: &[u8]) -> Option<(Vec<VllmEvent>, u32)> {
+    parse_vllm_batch_with_default_dp(payload, 0)
+}
+
+/// Like [`parse_vllm_batch`], but substitutes `default_dp_rank` when the wire
+/// batch omits `dp_rank` (`null`) or carries a negative value, while honoring
+/// explicit non-negative wire `dp_rank` values (needed for shared-ROUTER replay).
+pub(crate) fn parse_vllm_batch_with_default_dp(
+    payload: &[u8],
+    default_dp_rank: u32,
+) -> Option<(Vec<VllmEvent>, u32)> {
+    let resolve_dp = |dp: Option<i32>| match dp {
+        Some(d) if d < 0 => {
+            tracing::warn!(
+                wire_dp_rank = d,
+                default_dp_rank,
+                "vLLM KV event batch carried negative dp_rank; falling back to default_dp_rank"
+            );
+            default_dp_rank
+        }
+        Some(d) => d as u32,
+        None => default_dp_rank,
+    };
     // Format A: [ts, events: [...], dp_rank: int|null]
     match rmp_serde::from_slice::<(serde::de::IgnoredAny, Vec<VllmEventMap>, Option<i32>)>(payload)
     {
         Ok((_ts, events, dp_rank)) => {
             let parsed: Vec<VllmEvent> = events.iter().map(|e| e.normalize()).collect();
+            let resolved_dp = resolve_dp(dp_rank);
             tracing::debug!(
                 num_events = parsed.len(),
-                dp_rank = dp_rank.unwrap_or(0),
+                dp_rank = resolved_dp,
                 layout = "events,dp_rank",
                 "kv_event parsed backend=vllm"
             );
-            return Some((parsed, dp_rank.unwrap_or(0) as u32));
+            return Some((parsed, resolved_dp));
         }
         Err(e) => {
             tracing::trace!(error = %e, layout = "events,dp_rank", "kv_event parse_failed backend=vllm")
@@ -539,13 +706,14 @@ pub(crate) fn parse_vllm_batch(payload: &[u8]) -> Option<(Vec<VllmEvent>, u32)> 
     {
         Ok((_ts, dp_rank, events)) => {
             let parsed: Vec<VllmEvent> = events.iter().map(|e| e.normalize()).collect();
+            let resolved_dp = resolve_dp(dp_rank);
             tracing::debug!(
                 num_events = parsed.len(),
-                dp_rank = dp_rank.unwrap_or(0),
+                dp_rank = resolved_dp,
                 layout = "dp_rank,events",
                 "kv_event parsed backend=vllm"
             );
-            return Some((parsed, dp_rank.unwrap_or(0) as u32));
+            return Some((parsed, resolved_dp));
         }
         Err(e) => {
             tracing::trace!(error = %e, layout = "dp_rank,events", "kv_event parse_failed backend=vllm")
@@ -557,6 +725,56 @@ pub(crate) fn parse_vllm_batch(payload: &[u8]) -> Option<(Vec<VllmEvent>, u32)> 
 // ---------------------------------------------------------------------------
 // vLLM event application
 // ---------------------------------------------------------------------------
+
+/// Emit a rate-limited WARN for `block_size_mismatch` drops.
+///
+/// Misconfigured deployments can drop every BlockStored event; without
+/// rate limiting that floods logs. Warn on first occurrence of each
+/// `(backend_id, block_size, registered)` key, then at most once per
+/// [`BLOCK_SIZE_MISMATCH_WARN_INTERVAL`], including how many events were
+/// suppressed in between.
+fn warn_block_size_mismatch(backend_id: &str, dp: u32, block_size: u32, registered: u32) {
+    let key = (backend_id.to_string(), block_size, registered);
+    let now = Instant::now();
+    let suppressed_to_report = {
+        let mut map = block_size_mismatch_warn_map().lock();
+        match map.get_mut(&key) {
+            Some(state) => {
+                if now.duration_since(state.last_warn) >= BLOCK_SIZE_MISMATCH_WARN_INTERVAL {
+                    let suppressed = state.suppressed;
+                    state.last_warn = now;
+                    state.suppressed = 0;
+                    Some(suppressed)
+                } else {
+                    state.suppressed = state.suppressed.saturating_add(1);
+                    None
+                }
+            }
+            None => {
+                map.insert(
+                    key,
+                    BlockSizeMismatchWarnState {
+                        last_warn: now,
+                        suppressed: 0,
+                    },
+                );
+                Some(0)
+            }
+        }
+    };
+
+    if let Some(suppressed) = suppressed_to_report {
+        tracing::warn!(
+            %backend_id,
+            dp,
+            block_size,
+            registered,
+            suppressed,
+            reason = "block_size_mismatch",
+            "kv_event dropped backend=vllm"
+        );
+    }
+}
 
 /// Apply a parsed vLLM-native event to the indexer.
 ///
@@ -591,6 +809,20 @@ pub(crate) fn apply_vllm_event(
     hbm_ip_index: &Option<HbmIpIndex>,
     registered_block_size: u32,
 ) -> Result<(), KvConductorError> {
+    if indexer.identity_config().enabled() {
+        return apply_identity_event(
+            indexer,
+            event,
+            model_name,
+            tenant_id,
+            backend_id,
+            subscriber_dp_rank,
+            default_media,
+            match_mode,
+            hbm_ip_index,
+            registered_block_size,
+        );
+    }
     match event {
         VllmEvent::BlockStored {
             block_hashes,
@@ -599,14 +831,18 @@ pub(crate) fn apply_vllm_event(
             block_size,
             medium,
             group_idx: _,
+            identity: _,
         } => {
+            // Hybrid KV groups publish their *native* block_size (DeepSeek-V4
+            // MLA = 128), which can differ from the engine `--block-size` /
+            // LCM page size (32). Conductor `kv_conductor_config.block_size`
+            // must match the main-attention event grain, not the scheduler LCM.
             if *block_size != 0 && *block_size != registered_block_size {
-                tracing::trace!(
-                    %backend_id, dp = subscriber_dp_rank,
-                    block_size,
-                    registered = registered_block_size,
-                    reason = "block_size_mismatch",
-                    "kv_event dropped backend=vllm"
+                warn_block_size_mismatch(
+                    backend_id,
+                    subscriber_dp_rank,
+                    *block_size,
+                    registered_block_size,
                 );
                 return Ok(());
             }
@@ -692,6 +928,20 @@ pub(crate) fn apply_vllm_event(
                     );
                 }
             } else {
+                if parent_block_hash.is_none() {
+                    let head16: Vec<i64> = token_ids.iter().copied().take(16).collect();
+                    let first_hash = computed_hashes.first().copied();
+                    tracing::debug!(
+                        model = %model_name,
+                        tenant = %tenant_id,
+                        num_tokens = token_ids.len(),
+                        block_size,
+                        num_blocks = num,
+                        ?head16,
+                        ?first_hash,
+                        "kv_event stored tokens"
+                    );
+                }
                 tracing::trace!(
                     model = %model_name, tenant = %tenant_id,
                     num_blocks = num,
@@ -728,6 +978,7 @@ pub(crate) fn apply_vllm_event(
             block_hashes,
             medium,
             group_idx: _,
+            identity: _,
         } => {
             if block_hashes.is_empty() {
                 return Ok(());
@@ -769,6 +1020,166 @@ pub(crate) fn apply_vllm_event(
             }
         }
         VllmEvent::Ignored => { /* skip */ }
+    }
+    Ok(())
+}
+
+/// Classify the actual target media, including a subscriber-provided default.
+fn identity_medium(
+    medium: Option<&str>,
+    default_media: &[StorageMedium],
+) -> Option<(Vec<StorageMedium>, bool)> {
+    let media = resolve_medium(medium, default_media);
+    let offload = match media.as_slice() {
+        [StorageMedium::Npu] => false,
+        media
+            if !media.is_empty()
+                && media
+                    .iter()
+                    .all(|medium| matches!(medium, StorageMedium::Cpu | StorageMedium::Disk)) =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    Some((media, offload))
+}
+
+/// v1 requires complete wire evidence. A missing parent is never a new root,
+/// and CPU offload learns identity only from an already confirmed binding.
+#[allow(clippy::too_many_arguments)]
+fn apply_identity_event(
+    indexer: &Indexer,
+    event: &VllmEvent,
+    model_name: &str,
+    tenant_id: &str,
+    backend_id: &str,
+    subscriber_dp_rank: u32,
+    default_media: &[StorageMedium],
+    match_mode: MatchMode,
+    hbm_ip_index: &Option<HbmIpIndex>,
+    registered_block_size: u32,
+) -> Result<(), KvConductorError> {
+    match event {
+        VllmEvent::BlockStored {
+            identity: Some(stored),
+            ..
+        } => {
+            if stored.block_size == 0 || stored.block_size != registered_block_size {
+                warn_block_size_mismatch(
+                    backend_id,
+                    subscriber_dp_rank,
+                    stored.block_size,
+                    registered_block_size,
+                );
+                return Ok(());
+            }
+            let Some((target_media, offload)) =
+                identity_medium(stored.medium.as_deref(), default_media)
+            else {
+                return Ok(());
+            };
+            if !offload && !stored.main_attention() {
+                return Ok(());
+            }
+            let parent = match &stored.parent {
+                WireField::Missing => return Ok(()),
+                WireField::Null => None,
+                WireField::Value(parent) => Some(parent),
+            };
+            // Offload identity comes only from an already confirmed binding.
+            let text_identity = if offload {
+                None
+            } else {
+                stored.text_identity()
+            };
+            if !offload && text_identity.is_none() {
+                return Ok(());
+            }
+            let token_hashes: Vec<u64> =
+                compute_block_hash_for_seq(&stored.token_ids, stored.block_size)
+                    .iter()
+                    .map(|hash| hash.0)
+                    .collect();
+            if token_hashes.is_empty() || token_hashes.len() != stored.block_hashes.len() {
+                return Ok(());
+            }
+            let root_identity = if parent.is_none() {
+                text_identity.as_ref()
+            } else {
+                None
+            };
+            let entry = indexer.get_or_create(model_name, tenant_id);
+            if offload {
+                // The subscription identifies the source; pool confirmations
+                // inside apply_identity_store determine all storage targets.
+                let source = WorkerKey {
+                    instance_id: backend_id.to_string(),
+                    backend_id: backend_id.to_string(),
+                    dp_rank: subscriber_dp_rank,
+                    medium: StorageMedium::Npu,
+                };
+                entry.apply_identity_store(
+                    &source,
+                    &stored.block_hashes,
+                    parent,
+                    &token_hashes,
+                    root_identity,
+                    true,
+                )?;
+            } else {
+                let workers = resolve_workers(
+                    match_mode,
+                    hbm_ip_index,
+                    backend_id,
+                    subscriber_dp_rank,
+                    &target_media,
+                );
+                for worker in &workers {
+                    entry.apply_identity_store(
+                        worker,
+                        &stored.block_hashes,
+                        parent,
+                        &token_hashes,
+                        root_identity,
+                        false,
+                    )?;
+                }
+            }
+        }
+        VllmEvent::BlockRemoved {
+            identity: Some(removed),
+            ..
+        } => {
+            let Some((target_media, _)) = identity_medium(removed.medium.as_deref(), default_media)
+            else {
+                return Ok(());
+            };
+            if registered_block_size == 0 {
+                return Ok(());
+            }
+            let workers = resolve_workers(
+                match_mode,
+                hbm_ip_index,
+                backend_id,
+                subscriber_dp_rank,
+                &target_media,
+            );
+            let entry = indexer.get_or_create(model_name, tenant_id);
+            entry.apply_identity_remove(&workers, &removed.block_hashes)?;
+        }
+        VllmEvent::AllBlocksCleared => {
+            let workers = resolve_workers(
+                match_mode,
+                hbm_ip_index,
+                backend_id,
+                subscriber_dp_rank,
+                &resolve_medium(None, default_media),
+            );
+            let entry = indexer.get_or_create(model_name, tenant_id);
+            entry.apply_identity_clear(&workers)?;
+        }
+        _ => {}
     }
     Ok(())
 }

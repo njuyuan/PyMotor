@@ -10,11 +10,15 @@
 
 
 import json
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from motor.config.endpoint import DeployConfig, EndpointConfig, EngineConfig, ModelConfig, ParallelConfig
-from motor.node_manager.core.services.native_engine.backends.vllm.config import VLLMConfig
+from motor.node_manager.core.services.native_engine.backends.vllm.config import VLLMConfig, _supports_enable_scale_out
+
+MODULE = "motor.node_manager.core.services.native_engine.backends.vllm.config"
 
 
 def _make_endpoint_config(
@@ -25,6 +29,7 @@ def _make_endpoint_config(
     dp_size=1,
     tp_size=4,
     pcp_size=1,
+    render_enabled=False,
 ):
     """Build an EndpointConfig with minimal fields for testing _flatten_config."""
     engine_cfg = {
@@ -49,6 +54,7 @@ def _make_endpoint_config(
         engine_config=EngineConfig.from_dict(engine_cfg),
         mgmt_tls_config=None,
         infer_tls_config=None,
+        render_enabled=render_enabled,
     )
     return EndpointConfig(
         deploy_config=deploy_config,
@@ -230,10 +236,10 @@ _UCM_INLINE = {
 }
 
 
-def _make_prefill_with_store(store_connector: dict) -> VLLMConfig:
-    """Prefill VLLMConfig whose kv_transfer_config is MultiConnector[Mooncake, store]."""
+def _make_prefill_with_store(store_connector: dict, role: str = "prefill") -> VLLMConfig:
+    """VLLMConfig whose kv_transfer_config is MultiConnector[Mooncake, store]."""
     endpoint_config = _make_endpoint_config(dp_size=1, tp_size=4)
-    endpoint_config.role = "prefill"
+    endpoint_config.role = role
     endpoint_config.deploy_config.engine_config.set(
         "kv_transfer_config",
         {
@@ -294,11 +300,34 @@ def test_ascend_store_still_gets_lookup_rpc_port():
     assert store["kv_connector_extra_config"]["lookup_rpc_port"] == str(config.endpoint_config.instance_id)
 
 
-def test_unknown_store_connector_still_raises():
-    """An unrecognized store connector must still be rejected."""
-    config = _make_prefill_with_store({"kv_connector": "NotARealStore", "kv_connector_extra_config": {}})
-    with pytest.raises(ValueError):
-        config.initialize()
+def _preempt_offload_store() -> dict:
+    return {
+        "kv_connector": "PreemptOffloadConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"cpu_bytes_to_use_per_rank": 4294967296},
+    }
+
+
+@pytest.mark.parametrize(("role", "expected_kv_role"), [("prefill", "kv_producer"), ("decode", "kv_consumer")])
+def test_preempt_offload_store_starts_without_port_injection(role, expected_kv_role):
+    """PreemptOffloadConnector as the store must start instead of raising 'is not supported'."""
+    config = _make_prefill_with_store(_preempt_offload_store(), role=role)
+    config.initialize()
+    store = json.loads(config.kv_transfer_config)["kv_connector_extra_config"]["connectors"][1]
+
+    assert store["kv_role"] == expected_kv_role
+    extra = store["kv_connector_extra_config"]
+    assert extra == {"cpu_bytes_to_use_per_rank": 4294967296}
+    assert "lookup_rpc_port" not in extra
+    assert "mooncake_rpc_port" not in extra
+
+
+def test_unknown_connector_is_preserved():
+    connector = {"kv_connector": "NotARealStore", "kv_connector_extra_config": {"custom": 1}}
+    config = _make_prefill_with_store(connector)
+    config.initialize()
+    children = json.loads(config.kv_transfer_config)["kv_connector_extra_config"]["connectors"]
+    assert children[1] == connector
 
 
 def test_standalone_ucm_connector_rejected_in_prefill():
@@ -322,10 +351,8 @@ def test_standalone_ucm_connector_rejected_in_prefill():
         config.initialize()
 
 
-def test_ucm_as_transport_position_rejected():
-    """UCM placed as connectors[0] would silently get mooncake-style keys injected into its
-    inline config (connectors[0] is always processed as the transport) — reject loudly.
-    """
+def test_ucm_before_transport_is_processed_by_type():
+    """UCM keeps its inline configuration regardless of position."""
     endpoint_config = _make_endpoint_config(dp_size=1, tp_size=4)
     endpoint_config.role = "prefill"
     endpoint_config.deploy_config.engine_config.set(
@@ -341,8 +368,10 @@ def test_ucm_as_transport_position_rejected():
         },
     )
     config = VLLMConfig(endpoint_config=endpoint_config)
-    with pytest.raises(ValueError, match=r"connectors\[1\]"):
-        config.initialize()
+    config.initialize()
+    children = json.loads(config.kv_transfer_config)["kv_connector_extra_config"]["connectors"]
+    assert children[0] == _ucm_store()
+    assert children[1]["kv_role"] == "kv_producer"
 
 
 def test_cross_node_overrides_placeholder_master_addr_and_node_rank():
@@ -410,21 +439,55 @@ def test_mooncake_connector_preserves_pp_layer_partition():
     assert "pp_size" in extra["decode"]
 
 
-def test_access_log_endpoints_excluded_by_default():
-    """Health/metrics are excluded from the vLLM access log unless user configures otherwise."""
+@pytest.mark.parametrize("pcp_size", [1, 8, 16])
+@pytest.mark.parametrize("inline_pcp", [None, 4])
+def test_mooncake_connector_uses_deployment_pcp_sizes(pcp_size, inline_pcp):
+    """Both roles must get current deployment PCP, including defaults and stale metadata."""
+    endpoint_config = _make_endpoint_config(pcp_size=pcp_size)
+    config = VLLMConfig(endpoint_config=endpoint_config)
+    prefill = {"pp_layer_partition": "41,37"}
+    decode = {}
+    if inline_pcp is not None:
+        prefill["pcp_size"] = inline_pcp
+        decode["pcp_size"] = inline_pcp
+    kv_config = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_connector_extra_config": {"prefill": prefill, "decode": decode},
+    }
+
+    config._process_mooncake_connector(kv_config, add_engine_id=False)
+
+    extra = kv_config["kv_connector_extra_config"]
+    assert extra["prefill"]["pcp_size"] == pcp_size
+    assert extra["decode"]["pcp_size"] == 1
+    assert extra["prefill"]["pp_layer_partition"] == "41,37"
+
+
+@pytest.mark.parametrize(
+    "virtual_inference, native_probe, expected_suffix",
+    [(False, False, ""), (True, False, ""), (False, True, ""), (True, True, ",/health_generate")],
+)
+def test_access_log_endpoints_excluded_by_default(virtual_inference, native_probe, expected_suffix):
+    """Health, metrics, and FT polling are excluded from access logs by default."""
     endpoint_config = _make_endpoint_config()
+    health_check_config = endpoint_config.deploy_config.health_check_config
+    health_check_config.enable_virtual_inference = virtual_inference
+    health_check_config.use_native_health_generate = native_probe
     config = VLLMConfig(endpoint_config=endpoint_config)
     config.initialize()
     flattened = config._flatten_config()
 
-    assert flattened["disable_access_log_for_endpoints"] == "/health,/metrics,/snapshot/health"
+    expected = "/health,/metrics,/snapshot/health,/fault_tolerance/status,/v1/fault_tolerance/status" + expected_suffix
+    assert flattened["disable_access_log_for_endpoints"] == expected
     cli_args = config.get_cli_args()
-    assert cli_args[cli_args.index("--disable-access-log-for-endpoints") + 1] == "/health,/metrics,/snapshot/health"
+    assert cli_args[cli_args.index("--disable-access-log-for-endpoints") + 1] == expected
 
 
 def test_access_log_endpoints_user_override_wins():
     """A user-set access-log exclusion list overrides the default."""
     endpoint_config = _make_endpoint_config()
+    endpoint_config.deploy_config.health_check_config.enable_virtual_inference = True
+    endpoint_config.deploy_config.health_check_config.use_native_health_generate = True
     endpoint_config.deploy_config.engine_config.set("disable_access_log_for_endpoints", "/ping")
     config = VLLMConfig(endpoint_config=endpoint_config)
     config.initialize()
@@ -443,3 +506,162 @@ def test_access_log_endpoints_dash_style_user_override_wins():
 
     assert "disable_access_log_for_endpoints" not in flattened
     assert flattened["disable-access-log-for-endpoints"] == "/v1/models"
+
+
+@pytest.mark.parametrize(
+    "role, render_enabled, frontend_module, explicit, expected",
+    [
+        ("prefill", True, "common", None, True),
+        ("decode", True, "launchers", None, True),
+        ("union", True, "common", None, True),
+        ("prefill", False, "common", None, False),
+        ("prefill", True, None, None, False),
+        ("prefill", True, "common", False, False),
+    ],
+)
+def test_scale_out_gate(role, render_enabled, frontend_module, explicit, expected):
+    """The final CLI follows Render intent, vLLM module layout, and user override."""
+    endpoint_config = _make_endpoint_config(render_enabled=render_enabled)
+    endpoint_config.role = role
+    if explicit is not None:
+        endpoint_config.deploy_config.engine_config.set("enable_scale_out", explicit)
+    if role != "union":
+        _set_min_kv_transfer_config(endpoint_config)
+
+    def import_frontend(name):
+        if name != f"vllm.entrypoints.{frontend_module}.cli_args":
+            raise ImportError(name)
+        return SimpleNamespace(BaseFrontendArgs=SimpleNamespace(__annotations__={"enable_scale_out": bool}))
+
+    _supports_enable_scale_out.cache_clear()
+    try:
+        with patch(f"{MODULE}.importlib.import_module", side_effect=import_frontend):
+            config = VLLMConfig(endpoint_config=endpoint_config)
+            config.initialize()
+            cli_args = config.get_cli_args()
+    finally:
+        _supports_enable_scale_out.cache_clear()
+
+    assert ("--enable-scale-out" in cli_args) is expected
+
+
+@pytest.mark.parametrize(
+    ("render_config", "scheduler_type", "expected"),
+    [
+        (None, "kv_cache_affinity", True),
+        (None, "KV_CACHE_AFFINITY", True),
+        ({"enable": False}, "kv_cache_affinity", False),
+    ],
+)
+def test_deploy_config_derives_render_enable_from_root(tmp_path, render_config, scheduler_type, expected):
+    """NodeManager must derive Render intent from the shared root configuration."""
+    coordinator_config = {"scheduler_config": {"prefill_scheduler_type": scheduler_type}}
+    if render_config is not None:
+        coordinator_config["render_config"] = render_config
+    user_config = {
+        "motor_deploy_config": {},
+        "motor_coordinator_config": coordinator_config,
+        "motor_engine_union_config": {
+            "engine_type": "vllm",
+            "engine_config": {"model": "/weights/model", "served_model_name": "model"},
+        },
+    }
+    config_path = tmp_path / "user_config.json"
+    config_path.write_text(json.dumps(user_config), encoding="utf-8")
+
+    assert DeployConfig.load(config_path, role="union").render_enabled is expected
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("timeout,expected", [(None, 990), (120, 990), (2000, 2000)])
+def test_fast_recovery_extends_native_timeout_without_overriding_resume(tmp_path, timeout, expected, as_json):
+    native_ft = {"resume_requests_after_recovery": False}
+    native_ft["engine_recovery_timeout_sec"] = timeout
+    user_config = {
+        "motor_deploy_config": {},
+        "motor_controller_config": {"fault_tolerance_config": {"enable_fast_recovery": True}},
+        "motor_engine_union_config": {
+            "engine_type": "vllm",
+            "engine_config": {
+                "model": "/weights/model",
+                "fault_tolerance_config": json.dumps(native_ft) if as_json else native_ft,
+            },
+        },
+    }
+    config_path = tmp_path / "user_config.json"
+    config_path.write_text(json.dumps(user_config), encoding="utf-8")
+    config = DeployConfig.load(config_path, role="union")
+    ft = config.engine_config.get("fault_tolerance_config")
+    assert ft["engine_recovery_timeout_sec"] == expected
+    assert ft["resume_requests_after_recovery"] is False
+
+
+@pytest.mark.parametrize("key", ["served_model_name", "served-model-name"])
+def test_cli_preserves_all_served_model_names(key):
+    endpoint = _make_endpoint_config()
+    names = ["glm", "glm-pro", "glm-5.3"]
+    endpoint.deploy_config.engine_config = EngineConfig.from_dict({key: names})
+    args = VLLMConfig(endpoint_config=endpoint).get_cli_args()
+    assert args.count("--served-model-name") == 1
+    start = args.index("--served-model-name") + 1
+    assert args[start : start + len(names)] == names
+
+
+def test_hisparse_before_mooncake_preserves_native_config():
+    endpoint = _make_endpoint_config(dp_size=1, tp_size=4)
+    endpoint.role = "decode"
+    hisparse = {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_consumer",
+        "kv_connector_extra_config": {"host_pool_gib": 4},
+    }
+    expected_hisparse = json.loads(json.dumps(hisparse))
+    endpoint.deploy_config.engine_config.set(
+        "kv_transfer_config",
+        {
+            "kv_connector": "MultiConnector",
+            "kv_connector_extra_config": {
+                "connectors": [
+                    hisparse,
+                    {
+                        "kv_connector": "MooncakeConnectorV2",
+                        "kv_port": "28100",
+                        "kv_connector_extra_config": {
+                            "transfer_backend": "memfabric",
+                        },
+                    },
+                    {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {}},
+                ]
+            },
+        },
+    )
+    config = VLLMConfig(endpoint_config=endpoint)
+    config.initialize()
+    transfer = json.loads(config.kv_transfer_config)
+    children = transfer["kv_connector_extra_config"]["connectors"]
+    assert children[0] == expected_hisparse
+    assert children[1]["kv_role"] == "kv_consumer"
+    assert children[1]["kv_connector_extra_config"]["transfer_backend"] == "memfabric"
+    assert children[1]["kv_connector_extra_config"]["decode"]["tp_size"] == 4
+    assert children[2]["kv_connector_extra_config"]["lookup_rpc_port"] == str(endpoint.instance_id)
+
+
+def test_endpoint_injects_port_into_transport_after_hisparse(monkeypatch):
+    endpoint = _make_endpoint_config()
+    endpoint.role = "decode"
+    endpoint.kv_port = 28100
+    transfer = {
+        "kv_connector": "MultiConnector",
+        "kv_connector_extra_config": {
+            "connectors": [
+                {"kv_connector": "HiSparseConnector", "kv_connector_extra_config": {"host_pool_gib": 4}},
+                {"kv_connector": "MooncakeConnectorV2", "kv_port": "20001"},
+            ]
+        },
+    }
+    endpoint.deploy_config.engine_config.set("kv_transfer_config", transfer)
+    monkeypatch.setattr(DeployConfig, "load", lambda *args, **kwargs: endpoint.deploy_config)
+    endpoint.load_deploy_config()
+    children = endpoint.deploy_config.engine_config.get("kv_transfer_config")["kv_connector_extra_config"]["connectors"]
+    assert "kv_port" not in children[0]
+    assert children[1]["kv_port"] == "28100"

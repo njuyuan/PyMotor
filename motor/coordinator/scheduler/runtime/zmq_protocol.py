@@ -1,11 +1,12 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
-# MindIE is licensed under Mulan PSL v2.
-# You may use this software according to the terms and conditions of the Mulan PSL v2.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
 # You may obtain a copy of Mulan PSL v2 at:
 #         http://license.coscl.org.cn/MulanPSL2
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
-# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE. See the Mulan PSL v2 for more details.
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
 
 """
 Scheduler process ZMQ communication protocol.
@@ -26,19 +27,20 @@ logger = get_logger(__name__)
 
 class SchedulerRequestType(str, Enum):
     """
-    Scheduler request types. Scheduler process uses local InstanceManager for
-    read-only queries; no IS_AVAILABLE/GET_ALL_INSTANCES.
+    Control-plane request types served by Mgmt (ROUTER). Data-plane allocate/release
+    is CAS on schema-4 SHM; there is no ALLOCATE / UPDATE / REFRESH RPC.
     """
 
-    ALLOCATE_ONLY = "allocate_only"  # Worker selects locally; Scheduler only allocates workload
-    UPDATE_WORKLOAD = "update_workload"
-    GET_AVAILABLE_INSTANCES = "get_available_instances"  # Worker fetches instance list and workload shm name
-    REFRESH_INSTANCES = "refresh_instances"
-    CONFIRM_SAMPLE = "confirm_sample"  # cross-worker precision sampling exit gate
+    GET_AVAILABLE_INSTANCES = "get_available_instances"  # Worker/Obs fetch instance list and workload shm name
+    GET_INSTANCE_STATUS = "get_instance_status"  # Obs fetches authoritative all-pool health from Mgmt
+    CONFIRM_SAMPLE = "confirm_sample"  # compatibility wire value for entry-side sampling admission
     RECORD_PRECISION_RESULT = "record_precision_result"  # global consecutive + probing
     FINISH_PRECISION_ACTION = "finish_precision_action"  # clear probing after probe/alarm
     DISMISS_PRECISION_ALARM_STATE = "dismiss_precision_alarm_state"  # external recovery cleared alarm
     CIRCUIT_BREAKER_REPORT = "circuit_breaker_report"  # worker reports instance failure/success
+    AGENT_STATUS_NOTIFY = (
+        "agent_status_notify"  # worker relays out-of-band agent_status to PUB (finalize releases pins)
+    )
 
 
 class SchedulerResponseType(str, Enum):
@@ -71,15 +73,17 @@ class SchedulerResponse(msgspec.Struct):
     error: str | None = None
 
 
-# Candidate policy values for ALLOCATE_ONLY request data["candidate_policy"].
+# Candidate policy values for Worker-local select_and_allocate (R4 arbitration).
 CANDIDATE_POLICY_LOAD_BALANCE = "load_balance"
 CANDIDATE_POLICY_ROUND_ROBIN = "round_robin"
 CANDIDATE_POLICY_KV_CACHE_AFFINITY = "kv_cache_affinity"
+CANDIDATE_POLICY_DYNAMIC_BUCKET = "dynamic_bucket"
 KNOWN_CANDIDATE_POLICIES = frozenset(
     {
         CANDIDATE_POLICY_LOAD_BALANCE,
         CANDIDATE_POLICY_ROUND_ROBIN,
         CANDIDATE_POLICY_KV_CACHE_AFFINITY,
+        CANDIDATE_POLICY_DYNAMIC_BUCKET,
     }
 )
 
@@ -92,6 +96,10 @@ INSTANCE_CHANGE_TOPIC = b"instances_changed"
 
 # PUB/SUB topic for circuit breaker state change (multipart: [topic, msgpack_payload])
 CIRCUIT_BREAKER_TOPIC = b"circuit_breaker"
+
+# PUB/SUB topic for out-of-band agent_status events (multipart: [topic, msgpack_payload]);
+# finalize fans out to every worker so session-affinity pins are released fleet-wide (Phase 4).
+AGENT_STATUS_TOPIC = b"agent_status"
 
 
 def _enc_hook(obj: Any) -> Any:

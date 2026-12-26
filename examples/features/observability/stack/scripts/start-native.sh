@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
 
 set -euo pipefail
 
@@ -58,6 +67,16 @@ if [[ -n "${PROXY_SH}" && -f "${PROXY_SH}" ]]; then
   echo "[native] loaded proxy config: ${PROXY_SH}"
 fi
 
+machine="$(uname -m)"
+case "${machine}" in
+  x86_64|amd64) NATIVE_ARCH="amd64" ;;
+  aarch64|arm64) NATIVE_ARCH="arm64" ;;
+  *)
+    echo "[native] unsupported architecture: ${machine}" >&2
+    exit 1
+    ;;
+esac
+
 RUNTIME_DIR="${STACK_DIR}/.native-runtime"
 BIN_DIR="${RUNTIME_DIR}/bin"
 LOG_DIR="${RUNTIME_DIR}/logs"
@@ -103,12 +122,13 @@ install_prometheus() {
   local target="${BIN_DIR}/prometheus"
   [[ -x "${target}" ]] && return
   local ver="${PROMETHEUS_VERSION#v}"
-  local archive="${RUNTIME_DIR}/prometheus-${ver}.tar.gz"
-  local url="https://github.com/prometheus/prometheus/releases/download/${PROMETHEUS_VERSION}/prometheus-${ver}.linux-amd64.tar.gz"
+  local package="prometheus-${ver}.linux-${NATIVE_ARCH}"
+  local archive="${RUNTIME_DIR}/${package}.tar.gz"
+  local url="https://github.com/prometheus/prometheus/releases/download/${PROMETHEUS_VERSION}/${package}.tar.gz"
   echo "[native] downloading Prometheus ${PROMETHEUS_VERSION}..."
   download_file "${url}" "${archive}"
   tar -xzf "${archive}" -C "${RUNTIME_DIR}"
-  cp "${RUNTIME_DIR}/prometheus-${ver}.linux-amd64/prometheus" "${target}"
+  cp "${RUNTIME_DIR}/${package}/prometheus" "${target}"
   chmod +x "${target}"
 }
 
@@ -117,7 +137,7 @@ install_tempo() {
   [[ -x "${target}" ]] && return
   local ver="${TEMPO_VERSION#v}"
   local archive="${RUNTIME_DIR}/tempo-${ver}.tar.gz"
-  local url="https://github.com/grafana/tempo/releases/download/v${ver}/tempo_${ver}_linux_amd64.tar.gz"
+  local url="https://github.com/grafana/tempo/releases/download/v${ver}/tempo_${ver}_linux_${NATIVE_ARCH}.tar.gz"
   echo "[native] downloading Tempo ${TEMPO_VERSION}..."
   download_file "${url}" "${archive}"
   tar -xzf "${archive}" -C "${RUNTIME_DIR}"
@@ -130,7 +150,7 @@ install_otel_collector() {
   [[ -x "${target}" ]] && return
   local ver="${OTEL_COLLECTOR_VERSION#v}"
   local archive="${RUNTIME_DIR}/otelcol-contrib-${ver}.tar.gz"
-  local url="https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${ver}/otelcol-contrib_${ver}_linux_amd64.tar.gz"
+  local url="https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v${ver}/otelcol-contrib_${ver}_linux_${NATIVE_ARCH}.tar.gz"
   echo "[native] downloading OTel Collector ${OTEL_COLLECTOR_VERSION}..."
   download_file "${url}" "${archive}"
   tar -xzf "${archive}" -C "${RUNTIME_DIR}"
@@ -142,7 +162,7 @@ install_grafana() {
   local grafana_home="${RUNTIME_DIR}/grafana-v${GRAFANA_VERSION}"
   [[ -x "${grafana_home}/bin/grafana" ]] && return
   local archive="${RUNTIME_DIR}/grafana-${GRAFANA_VERSION}.tar.gz"
-  local url="https://dl.grafana.com/oss/release/grafana-${GRAFANA_VERSION}.linux-amd64.tar.gz"
+  local url="https://dl.grafana.com/oss/release/grafana-${GRAFANA_VERSION}.linux-${NATIVE_ARCH}.tar.gz"
   echo "[native] downloading Grafana ${GRAFANA_VERSION}..."
   download_file "${url}" "${archive}"
   tar -xzf "${archive}" -C "${RUNTIME_DIR}"
@@ -227,7 +247,6 @@ from pathlib import Path
 runtime_file = Path(".native-runtime/prometheus.yml")
 text = runtime_file.read_text(encoding="utf-8")
 text = text.replace("node-exporter:9100", "localhost:9100")
-text = text.replace("cadvisor:8080", "localhost:8088")
 runtime_file.write_text(text, encoding="utf-8")
 PY
 
@@ -343,7 +362,7 @@ start_component "grafana" \
 cat <<EOF
 
 ================================================================
-pyMotor observability stack is running in native mode.
+Motor observability stack is running in native mode.
 
   Grafana       http://localhost:${GRAFANA_PORT}   (user: ${GF_SECURITY_ADMIN_USER} / pass: ${GF_SECURITY_ADMIN_PASSWORD})
   Prometheus    http://localhost:${PROMETHEUS_PORT}

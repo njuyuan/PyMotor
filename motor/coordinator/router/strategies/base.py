@@ -29,7 +29,7 @@ from motor.common.logger import get_logger
 from motor.common.http.security_utils import filter_sensitive_headers, build_safe_body_structure
 from motor.common.utils.net import format_address
 import motor.common.utils.error as cancel_error
-from motor.config.coordinator import CoordinatorConfig
+from motor.config.coordinator import CoordinatorConfig, EpdConfig
 from motor.coordinator.models.constants import (
     DEFAULT_REQUEST_ID,
     OpenAIField,
@@ -44,19 +44,27 @@ from motor.coordinator.router.precision_sample.sample_builder import (
     _log_sample_submission,
 )
 from motor.coordinator.router.precision_sample import response as sampling_resp
+from motor.coordinator.router.precision_sample.request import inject_logprobs
 from motor.coordinator.router.adapters.stream import (
     parse_stream_chunk_json,
     encode_stream_chunk_bytes,
     stream_chunk_needs_sampling_parse,
     update_token_id_cache,
+    strip_stream_chunk_bytes_for_client,
 )
 from motor.common.resources.instance import Instance
 from motor.common.resources.endpoint import Endpoint, Workload
 from motor.coordinator.domain.request_manager import RequestManager
+from motor.coordinator.router.epd.client import EpdEncodeClient, EpdEncodeError
+from motor.coordinator.router.epd.rank import consumer_rank, resolve_consumer_zmq
 from motor.coordinator.router.workload import WorkloadActionHandler
-from motor.coordinator.router.upstream_error import UpstreamHTTPError
+from motor.coordinator.router.upstream_error import UpstreamHTTPError, read_bounded_response_body
 from motor.coordinator.tracer.tracing import TracerManager
 from motor.coordinator.domain.scheduling import InstanceReadiness
+from motor.coordinator.metrics.request_lifecycle_metrics import (
+    get_request_lifecycle_metrics,
+)
+from motor.coordinator.scheduler.runtime.scheduling_obs_metrics import classify_and_record_kv_attribution
 
 logger = get_logger(__name__)
 
@@ -88,7 +96,7 @@ def check_cancel_error(error: asyncio.CancelledError) -> (str, bool):
     reason = "Exception"
     if error.args:
         reason = error.args[0]
-        if reason in {cancel_error.CLIENT_DISCONNECT, cancel_error.DISPATCH_ABORT}:
+        if reason in {cancel_error.CLIENT_DISCONNECT, cancel_error.DISPATCH_ABORT, cancel_error.INFER_TIMEOUT}:
             return reason, False
         elif reason.startswith(cancel_error.SCOPE_ABORT):
             return cancel_error.SCOPE_ABORT, False
@@ -101,6 +109,10 @@ class RequestLoggerAdapter(logging.LoggerAdapter):
     def process(self, msg: str, kwargs: Any) -> tuple[str, Any]:
         req_id = self.extra.get(REQUEST_ID_KEY, DEFAULT_REQUEST_ID) if self.extra else DEFAULT_REQUEST_ID
         return f"[{req_id}] {msg}", kwargs
+
+
+class EpdRoutingError(HTTPException):
+    """Reject an EPD request whose media could not be encoded for Prefill."""
 
 
 @dataclass
@@ -116,6 +128,8 @@ class BaseRouter(ABC):
     """
     Base router; depends on SchedulingFacade injection.
     """
+
+    _supports_epd_metadata = False
 
     def __init__(
         self,
@@ -139,6 +153,42 @@ class BaseRouter(ABC):
             else WorkloadActionHandler(self._request_manager)
         )
         self._sampling_manager = sampling_manager
+        self._forward_resource: ScheduledResource | None = None
+        self._sched_to_p_logged = False
+        # Metadata-only body for the prefill leg; None means no EPD rewrite happened.
+        self._epd_prefill_body: dict[str, Any] | None = None
+        # Prefill DP rank pinned for this request (None when EPD is inactive).
+        self._epd_dp_rank: int | None = None
+
+    def _stream_overall_timeout(self) -> float:
+        """Remaining infer_timeout budget for the streaming response, counted from request arrival.
+
+        Streaming responses are served by uvicorn after the handler returns, so the
+        ``timeout_handler`` decorator cannot bound them; the budget is passed to
+        CommitAwareStreamingResponse and enforced as an overall wall-clock deadline.
+        """
+        infer_timeout = self.config.exception_config.infer_timeout
+        elapsed = time.time() - self.req_info.status.get(ReqState.ARRIVE, time.time())
+        return max(infer_timeout - elapsed, 0.0)
+
+    def _log_sched_to_p_if_needed(self) -> None:
+        """Full-INFO T_sched→P end mark, immediately before the first HTTP POST to P/U."""
+        resource = self._forward_resource
+        if self._sched_to_p_logged or resource is None or resource.instance is None:
+            return
+        role = resource.instance.role
+        if role not in (PDRole.ROLE_P, PDRole.ROLE_U):
+            return
+        self._sched_to_p_logged = True
+        now = time.time()
+        arrive = self.req_info.status.get(ReqState.ARRIVE, now)
+        self.logger.info(
+            "Scheduling metric stage=dispatch_to_p req_id=%s unix_ts=%.6f elapsed_ms=%.2f role=%s",
+            self.req_info.req_id,
+            now,
+            (now - arrive) * 1000.0,
+            getattr(role, "value", role),
+        )
 
     @staticmethod
     def build_error_response(e: Exception) -> ErrorResponse:
@@ -195,6 +245,9 @@ class BaseRouter(ABC):
             trace_obj.trace_headers = TracerManager().inject_trace_context()
             trace_obj.set_trace_attribute("requestId", self.req_info.req_id)
             trace_obj.set_trace_attribute("stream", is_stream)
+            route_degradation = getattr(trace_obj, "route_degradation", "")
+            if route_degradation:
+                trace_obj.set_trace_attribute("routing.degradation", route_degradation)
             if trace_obj.error_message:
                 trace_obj.set_trace_error_message(trace_obj.error_message)
             yield span
@@ -213,8 +266,106 @@ class BaseRouter(ABC):
         try:
             yield
         finally:
-            await self._request_manager.del_req_info(self.req_info.req_id)
+            try:
+                classify_and_record_kv_attribution(self.req_info)
+            except Exception as e:
+                self.logger.warning(
+                    "KV attribution failed during request cleanup req_id=%s: %s", self.req_info.req_id, e
+                )
+            with CancelScope(shield=True):
+                await self._reclaim_residual_workloads()
+                await self._request_manager.del_req_info(self.req_info.req_id)
             self._log_request_details()
+
+    async def _drain_pending_releases(self) -> None:
+        """Hook: routers that run background release tasks drain them before residual reclaim."""
+        return
+
+    async def _reclaim_residual_workloads(self) -> None:
+        """Release scheduler-ledger entries whose local records survived the whole request.
+
+        Must run after all in-flight releases settle (see _drain_pending_releases), because a
+        record is only removed by finalize_release after the ledger ACKed the release; popping
+        a record while its release RPC is still in flight would double-subtract the ledger.
+        """
+        try:
+            await self._drain_pending_releases()
+        except Exception as e:
+            self.logger.error(
+                "Draining pending releases failed; skip residual workload reclaim to avoid "
+                "double release req_id=%s error=%r",
+                self.req_info.req_id,
+                e,
+            )
+            return
+        residuals = await self._request_manager.pop_residual_workloads(self.req_info.req_id)
+        for key, workload, owner in residuals:
+            if owner is None:
+                self.logger.error(
+                    "Orphan workload record has no owner; cannot reclaim ledger tokens "
+                    "req_id=%s key=%s active_tokens=%s",
+                    self.req_info.req_id,
+                    key,
+                    workload.active_tokens,
+                )
+                continue
+            instance_id, endpoint_id = owner
+            self.logger.error(
+                "Reclaiming orphan workload allocation req_id=%s key=%s instance_id=%s endpoint_id=%s active_tokens=%s",
+                self.req_info.req_id,
+                key,
+                instance_id,
+                endpoint_id,
+                workload.active_tokens,
+            )
+            params = UpdateWorkloadParams(
+                instance_id=instance_id,
+                endpoint_id=endpoint_id,
+                role=key[-1],
+                req_id=self.req_info.req_id,
+                workload_action=WorkloadAction.RELEASE_TOKENS,
+                workload_change=Workload(active_tokens=-workload.active_tokens),
+            )
+            t_rel = time.perf_counter()
+            try:
+                ok = await self._scheduler.update_workload(params)
+            except TimeoutError as e:
+                get_request_lifecycle_metrics().record_resource_release(
+                    key[-1], "timeout", time.perf_counter() - t_rel, retries=1
+                )
+                self.logger.error(
+                    "Reclaim release RPC timed out req_id=%s instance_id=%s endpoint_id=%s error=%r",
+                    self.req_info.req_id,
+                    instance_id,
+                    endpoint_id,
+                    e,
+                )
+                continue
+            except Exception as e:
+                get_request_lifecycle_metrics().record_resource_release(
+                    key[-1], "failed", time.perf_counter() - t_rel, retries=1
+                )
+                self.logger.error(
+                    "Reclaim release RPC raised req_id=%s instance_id=%s endpoint_id=%s error=%r",
+                    self.req_info.req_id,
+                    instance_id,
+                    endpoint_id,
+                    e,
+                )
+                continue
+            get_request_lifecycle_metrics().record_resource_release(
+                key[-1],
+                "success" if ok else "failed",
+                time.perf_counter() - t_rel,
+                retries=1,
+            )
+            if not ok:
+                self.logger.error(
+                    "Reclaim release rejected by scheduler req_id=%s instance_id=%s endpoint_id=%s",
+                    self.req_info.req_id,
+                    instance_id,
+                    endpoint_id,
+                )
 
     @contextlib.asynccontextmanager
     async def _manage_client_context(self, resource: ScheduledResource):
@@ -222,7 +373,10 @@ class BaseRouter(ABC):
         t0_client = time.perf_counter()
         client_pool = HTTPClientPool()
         client = await client_pool.get_client(
-            ip=endpoint.ip, port=endpoint.business_port, tls_config=self.config.infer_tls_config
+            ip=endpoint.ip,
+            port=endpoint.business_port,
+            tls_config=self.config.infer_tls_config,
+            keepalive_expiry=self.config.timeout_config.engine_client_keepalive_expiry,
         )
         elapsed_client_ms = (time.perf_counter() - t0_client) * 1000
         self.logger.debug(
@@ -231,7 +385,12 @@ class BaseRouter(ABC):
             endpoint.ip,
             endpoint.business_port,
         )
-        yield client
+        previous = self._forward_resource
+        self._forward_resource = resource
+        try:
+            yield client
+        finally:
+            self._forward_resource = previous
 
     @contextlib.asynccontextmanager
     async def _manage_resource_context(self, role: PDRole, release_func):
@@ -262,13 +421,19 @@ class BaseRouter(ABC):
                         self.req_info.state,
                     )
 
-    async def prepare_resource(self, role: PDRole) -> ScheduledResource:
+    async def prepare_resource(
+        self,
+        role: PDRole,
+        *,
+        target_instance_id: int | None = None,
+        required_engine_type: str | None = None,
+        required_dispatch_capability: str | None = None,
+    ) -> ScheduledResource:
         """Select instance + allocate workload (one RPC), record in RequestManager, retry on failure."""
         self.req_info.update_state(_scheduling_state_for_role(role))
 
-        target_instance_id = None
         constraint = self.req_info.scheduling_constraint
-        if constraint is not None:
+        if target_instance_id is None and constraint is not None:
             target_instance_id = constraint.target_for_role(role)
 
         last_exception = None
@@ -276,11 +441,12 @@ class BaseRouter(ABC):
         for attempt in range(self.config.exception_config.max_retry):
             try:
                 t0_select = time.perf_counter()
-                result = await self._scheduler.select_and_allocate(
-                    role,
-                    self.req_info,
-                    target_instance_id=target_instance_id,
-                )
+                scheduler_kwargs = {"target_instance_id": target_instance_id}
+                if required_engine_type is not None:
+                    scheduler_kwargs["required_engine_type"] = required_engine_type
+                if required_dispatch_capability is not None:
+                    scheduler_kwargs["required_dispatch_capability"] = required_dispatch_capability
+                result = await self._scheduler.select_and_allocate(role, self.req_info, **scheduler_kwargs)
                 elapsed_select_ms = (time.perf_counter() - t0_select) * 1000
                 if _should_log_scheduling_sample(self.req_info.req_id):
                     self.logger.info(
@@ -300,13 +466,31 @@ class BaseRouter(ABC):
                     msg = f"Invalid scheduler result: {result}"
                     raise ValueError(msg)
 
-                if not await self._request_manager.add_req_workload(self.req_info.req_id, role, allocate_workload):
-                    await self._rollback_allocated_workload(
-                        ins,
-                        endpoint,
+                try:
+                    recorded = await self._request_manager.add_req_workload(
+                        self.req_info.req_id,
                         role,
                         allocate_workload,
+                        instance_id=ins.id,
+                        endpoint_id=endpoint.id,
                     )
+                except BaseException as e:
+                    # The ledger commit inside select_and_allocate already succeeded; if local
+                    # bookkeeping is interrupted (incl. CancelledError, which is not an
+                    # Exception subclass), roll the commit back before propagating.
+                    self.logger.error(
+                        "Workload bookkeeping interrupted after allocation; rolling back "
+                        "req_id=%s role=%s instance_id=%s endpoint_id=%s error=%r",
+                        self.req_info.req_id,
+                        role,
+                        ins.id,
+                        endpoint.id,
+                        e,
+                    )
+                    await self._rollback_allocated_workload(ins, endpoint, role, allocate_workload)
+                    raise
+                if not recorded:
+                    await self._rollback_allocated_workload(ins, endpoint, role, allocate_workload)
                     msg = f"Request {self.req_info.req_id} already allocated for role {role}"
                     raise RuntimeError(msg)
 
@@ -392,7 +576,8 @@ class BaseRouter(ABC):
     def _build_request_timeout(self, timeout: int) -> httpx.Timeout:
         """Bound the TCP connect phase without touching the overall request timeout.
 
-        ``timeout`` (first_token_timeout / infer_timeout) keeps governing
+        ``timeout`` (first_token_timeout / decode_first_token_timeout /
+        infer_timeout) keeps governing
         read/write/pool exactly as before; only the connect phase gets an
         independent bounded limit. Without this, a blackholed engine address
         (pod deleted, IP released) fails only after the kernel SYN budget
@@ -415,10 +600,9 @@ class BaseRouter(ABC):
         on_response_ready: Callable[[], None] | None = None,
     ) -> AsyncGenerator[str, None]:
         trace_obj = self.req_info.trace_obj
-        headers = {'Content-Type': 'application/json', 'X-Request-Id': self._forward_request_id(req_data)}
+        headers = {"Content-Type": "application/json", "X-Request-Id": self._forward_request_id(req_data)}
         trace_obj.set_trace_attribute("server.path", api, self.is_meta)
         headers.update(trace_obj.get_trace_headers_dict(self.is_meta))
-
         filtered_headers = filter_sensitive_headers(headers)
         safe_body_structure = build_safe_body_structure(req_data)
         self.logger.debug(
@@ -431,7 +615,11 @@ class BaseRouter(ABC):
         )
 
         self.first_chunk_sent = False
+        tracker = getattr(self.req_info, "_lifecycle_tracker", None)
+        if tracker is not None:
+            tracker.enter_executing()
         trace_obj.add_trace_event(f"Begin to stream: {client.base_url}/{api}, {client.timeout}", is_meta=self.is_meta)
+        self._log_sched_to_p_if_needed()
         t0_forward = time.perf_counter()
         async with client.stream(
             "POST",
@@ -449,7 +637,9 @@ class BaseRouter(ABC):
                     api,
                 )
             if not response.is_success:
-                error_body, body_truncated = await self._read_bounded_error_body(response)
+                error_body, body_truncated = await read_bounded_response_body(
+                    response, self.config.exception_config.upstream_error_body_max_bytes
+                )
                 upstream_error = UpstreamHTTPError.from_response(
                     response,
                     body=error_body,
@@ -496,7 +686,12 @@ class BaseRouter(ABC):
             trace_obj.set_count_token(count_token)
 
     async def forward_request(
-        self, api: str, req_data: dict, client: httpx.AsyncClient, timeout: int
+        self,
+        api: str,
+        req_data: dict,
+        client: httpx.AsyncClient,
+        timeout: int,
+        extra_headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         """Forward non-streaming request to the given resource
 
@@ -508,9 +703,14 @@ class BaseRouter(ABC):
             The response from the endpoint
         """
         trace_obj = self.req_info.trace_obj
+        tracker = getattr(self.req_info, "_lifecycle_tracker", None)
+        if tracker is not None:
+            tracker.enter_executing()
         headers = {'Content-Type': 'application/json', 'X-Request-Id': self._forward_request_id(req_data)}
         trace_obj.set_trace_attribute("server.path", api, self.is_meta)
         headers.update(trace_obj.get_trace_headers_dict(self.is_meta))
+        if extra_headers:
+            headers.update(extra_headers)
 
         filtered_headers = filter_sensitive_headers(headers)
         filtered_body = build_safe_body_structure(req_data)
@@ -524,6 +724,7 @@ class BaseRouter(ABC):
         )
 
         trace_obj.add_trace_event(f"Begin to post: {client.base_url}/{api}, {client.timeout}", is_meta=self.is_meta)
+        self._log_sched_to_p_if_needed()
         t0_forward = time.perf_counter()
         url = f"/{api}"
         async with self._open_nonstream_response(
@@ -535,7 +736,9 @@ class BaseRouter(ABC):
         ) as (response, streamed):
             if not response.is_success:
                 if streamed:
-                    error_body, body_truncated = await self._read_bounded_error_body(response)
+                    error_body, body_truncated = await read_bounded_response_body(
+                        response, self.config.exception_config.upstream_error_body_max_bytes
+                    )
                 else:
                     # Compatibility for lightweight internal/test clients that only
                     # implement post(). Production httpx clients use the bounded path.
@@ -598,30 +801,6 @@ class BaseRouter(ABC):
         finally:
             await response.aclose()
 
-    async def _read_bounded_error_body(self, response: httpx.Response) -> tuple[bytes, bool]:
-        """Read at most ``upstream_error_body_max_bytes`` of a streamed error body.
-
-        Returns ``(body, truncated)``; ``truncated`` is True when the engine's error body
-        exceeded the cap, so the caller can avoid forwarding a body cut mid-payload.
-        """
-        limit = max(self.config.exception_config.upstream_error_body_max_bytes, 0)
-        probe_limit = limit + 1
-        body = bytearray()
-        chunk_size = min(8192, probe_limit)
-        if isinstance(response, httpx.Response):
-            chunks = response.aiter_bytes(chunk_size=chunk_size)
-        else:
-            # Compatibility for lightweight response doubles used by router tests.
-            chunks = response.aiter_bytes()
-        async for chunk in chunks:
-            if not chunk:
-                continue
-            remaining = probe_limit - len(body)
-            body.extend(chunk[:remaining])
-            if len(body) >= probe_limit:
-                return bytes(body[:limit]), True
-        return bytes(body), False
-
     def _infer_base_url_for_resource(self, resource: ScheduledResource) -> str:
         scheme = "https" if self.config.infer_tls_config.enable_tls else "http"
         ep = resource.endpoint
@@ -634,7 +813,11 @@ class BaseRouter(ABC):
     async def release_tokens(self, resource: ScheduledResource):
         return await self._update_workload(resource, WorkloadAction.RELEASE_TOKENS)
 
-    async def do_encode(self):
+    async def do_encode(self, *, prefill: ScheduledResource | None = None) -> None:
+        epd_config = self._active_epd_config()
+        # Hybrid routing forwards original media and has no EC metadata consumer.
+        if epd_config is not None and not self._supports_epd_metadata:
+            return
         if not await self._check_can_encode():
             return
         trace_obj = self.req_info.trace_obj
@@ -645,6 +828,10 @@ class BaseRouter(ABC):
             trace_obj.meta_span = span
             trace_obj.meta_trace_headers = TracerManager().inject_trace_context()
             trace_obj.set_trace_attribute("requestId", self.req_info.req_id, is_meta=True)
+
+            if epd_config is not None:
+                await self._do_encode_epd(epd_config, prefill=prefill)
+                return
 
             req_data = self.req_info.req_data.copy()
             max_retry = self.config.exception_config.transport_retry_limit
@@ -658,17 +845,8 @@ class BaseRouter(ABC):
                     del req_data[OpenAIField.STREAM_OPTIONS]
 
                 try:
-                    async with (
-                        self._manage_resource_context(PDRole.ROLE_E, self.release_tokens) as resource,
-                        self._manage_client_context(resource) as client,
-                    ):
-                        cancel_scope = CancelScope()
-                        self.req_info.set_cancel_scope(cancel_scope, PDRole.ROLE_E)
-                        with cancel_scope:
-                            await self.forward_request(
-                                self.req_info.api, req_data, client, self.config.exception_config.infer_timeout
-                            )
-                            break
+                    if await self._forward_encode(req_data, self.config.exception_config.infer_timeout) is not None:
+                        break
                 except asyncio.CancelledError:
                     self.logger.info(
                         "The non streaming request was terminated because of infer timeout or client disconnect."
@@ -692,6 +870,106 @@ class BaseRouter(ABC):
 
                     self.req_info.update_state(ReqState.EXCEPTION)
                     raise e
+
+    async def _forward_encode(self, body: dict[str, Any], timeout: int) -> httpx.Response | None:
+        async with (
+            self._manage_resource_context(PDRole.ROLE_E, self.release_tokens) as resource,
+            self._manage_client_context(resource) as client,
+        ):
+            cancel_scope = CancelScope()
+            self.req_info.set_cancel_scope(cancel_scope, PDRole.ROLE_E)
+            with cancel_scope:
+                return await self.forward_request(self.req_info.api, body, client, timeout)
+        # CancelScope suppresses a cancellation it issued, leaving no response.
+        return None
+
+    async def _do_encode_epd(self, epd_config: EpdConfig, *, prefill: ScheduledResource | None = None) -> None:
+        """Publish embeddings via E and prepare the metadata-only prefill body."""
+        trace_obj = self.req_info.trace_obj
+        span = trace_obj.meta_span
+        try:
+            if epd_config.consumer_zmq:
+                # An explicit address names one consumer; do not pin a rank.
+                parallel = prefill.instance.parallel_config if prefill is not None else None
+                if parallel is not None and parallel.dp_size > 1:
+                    raise ValueError("consumer_zmq requires a single Prefill DP rank")
+                dp_size, tp_size = 1, 1
+            else:
+                dp_size, tp_size = epd_config.p_dp_size, epd_config.p_tp_size
+                if min(dp_size, tp_size) < 1:
+                    raise ValueError("p_dp_size and p_tp_size must be positive without consumer_zmq")
+            if prefill is not None and prefill.instance.enable_multi_endpoints:
+                rank = prefill.endpoint.engine_dp_rank
+                # This listener already selects the rank and only accepts local DP indices.
+                rank_hint = None
+            else:
+                rank = consumer_rank(self.req_info.req_id, dp_size)
+                rank_hint = rank if dp_size > 1 else None
+            if not 0 <= rank < dp_size:
+                raise ValueError(f"Prefill endpoint rank {rank} is outside configured DP size {dp_size}")
+            consumer_zmq = resolve_consumer_zmq(
+                explicit=epd_config.consumer_zmq,
+                ip=epd_config.consumer_ec_ip,
+                base_port=epd_config.consumer_ec_port,
+                rank=rank,
+                tp_size=tp_size,
+            )
+            client = EpdEncodeClient(
+                consumer_zmq=consumer_zmq,
+                max_images=epd_config.max_images,
+                codec=epd_config.meta_codec,
+                strict=epd_config.strict,
+            )
+        except (TypeError, ValueError) as exc:
+            trace_obj.set_trace_error_message(str(exc), is_meta=True)
+            if epd_config.strict:
+                raise EpdRoutingError(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"EPD misconfigured: {exc}",
+                ) from exc
+            self.logger.error("EPD disabled for this request: %s", exc)
+            return
+
+        async def forward(body: dict[str, Any]) -> Any:
+            max_retry = max(self.config.exception_config.transport_retry_limit, 1)
+            for attempt in range(max_retry):
+                try:
+                    response = await self._forward_encode(body, epd_config.encode_timeout_s)
+                    if response is None:
+                        raise EpdEncodeError("encoder request was cancelled")
+                    return response.json()
+                except (asyncio.CancelledError, EpdEncodeError, ValueError):
+                    self.req_info.cancel_scope()
+                    raise
+                except Exception as exc:
+                    if attempt >= max_retry - 1:
+                        self.req_info.cancel_scope()
+                        raise
+                    self.logger.warning(
+                        "EPD encode retry %d/%d req_id=%s error=%r",
+                        attempt + 1,
+                        max_retry,
+                        self.req_info.req_id,
+                        exc,
+                    )
+                    await asyncio.sleep(min(2**attempt, 4))
+            return None
+
+        try:
+            self._epd_prefill_body = await client.run(self.req_info.req_data, forward)
+            if self._epd_prefill_body is not None:
+                self._epd_dp_rank = rank_hint
+            span.set_attribute("epd.metadata_only", self._epd_prefill_body is not None)
+            span.set_attribute("epd.consumer_rank", rank)
+        except EpdEncodeError as exc:
+            trace_obj.set_trace_error_message(str(exc), is_meta=True)
+            raise EpdRoutingError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"EPD encode failed: {exc}",
+            ) from exc
+        finally:
+            for stage, duration_ms in client.timings_ms.items():
+                span.set_attribute(f"epd.{stage}_ms", duration_ms)
 
     async def _check_can_encode(self) -> bool:
         messages = self.req_info.req_data.get("messages")
@@ -719,9 +997,19 @@ class BaseRouter(ABC):
             InstanceReadiness.REQUIRED_MET_EPD,
             InstanceReadiness.ENCODE_PREFILL,
         }:
+            epd_config = self._active_epd_config()
+            if epd_config is not None and epd_config.strict:
+                raise EpdRoutingError(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="EPD encoder is unavailable",
+                )
             return False
 
         return True
+
+    def _active_epd_config(self) -> EpdConfig | None:
+        epd_config = getattr(self.config, "epd_config", None)
+        return epd_config if epd_config is not None and epd_config.enabled else None
 
     async def _update_workload(self, resource: ScheduledResource, action: WorkloadAction):
         """Update the given resource's workload.
@@ -743,24 +1031,37 @@ class BaseRouter(ABC):
             workload_action=action,
             workload_change=workload_change,
         )
-        # Release RPC must finish even if the request/stream task is cancelled (e.g. client disconnect).
+        # Shield covers finalize_release too: it is the only gate against re-sending this release,
+        # so it must not be interrupted by the same cancellation that shields update_workload.
+        t_rel = time.perf_counter()
         with CancelScope(shield=True):
-            ok = await self._scheduler.update_workload(params)
-        if ok and action == WorkloadAction.RELEASE_TOKENS:
-            # Scheduler ACKed the release: drop the worker-side ledger record retained for
-            # failure recomputation (see WorkloadActionHandler.compute_and_update).
             try:
-                await self._workload_action_handler.finalize_release(self.req_info.req_id, role)
-            except Exception as exc:
-                # The scheduler already applied the release; a finalize failure only leaves a
-                # stale local record (a later re-release is deduped by operation_id). Log it
-                # but do not turn the ACKed release into a failure.
-                self.logger.warning(
-                    "finalize_release failed after scheduler ACK req_id=%s action=%s: %s",
-                    self.req_info.req_id,
-                    action.value,
-                    exc,
+                ok = await self._scheduler.update_workload(params)
+            except TimeoutError:
+                if action == WorkloadAction.RELEASE_TOKENS:
+                    get_request_lifecycle_metrics().record_resource_release(
+                        role, "timeout", time.perf_counter() - t_rel
+                    )
+                raise
+            except Exception:
+                if action == WorkloadAction.RELEASE_TOKENS:
+                    get_request_lifecycle_metrics().record_resource_release(role, "failed", time.perf_counter() - t_rel)
+                raise
+            if action == WorkloadAction.RELEASE_TOKENS:
+                get_request_lifecycle_metrics().record_resource_release(
+                    role, "success" if ok else "failed", time.perf_counter() - t_rel
                 )
+            if ok and action == WorkloadAction.RELEASE_TOKENS:
+                try:
+                    await self._workload_action_handler.finalize_release(self.req_info.req_id, role)
+                except Exception as exc:
+                    # Scheduler already applied the release; keep the ACK as success regardless.
+                    self.logger.warning(
+                        "finalize_release failed after scheduler ACK req_id=%s action=%s: %s",
+                        self.req_info.req_id,
+                        action.value,
+                        exc,
+                    )
         return ok
 
     async def _submit_token_sample(
@@ -789,17 +1090,108 @@ class BaseRouter(ABC):
                 request_structure=request_structure,
             )
             _log_sample_submission(sample)
-            await self._sampling_manager.submit_sample(sample)
+            self._sampling_manager.enqueue_sample(sample)
         except Exception as e:
             self.logger.warning("_submit_token_sample failed: %s", e)
 
     def _init_sampling_state(self) -> dict:
         return {
-            "enabled": self.config.precision_detection_config.precision_check_enabled,
-            "client_logprobs": bool(self.req_info.req_data.get("logprobs")),
+            "enabled": False,
             "lp_count": self.config.precision_detection_config.logprobs_count,
+            "logprobs_metadata": None,
             "info": {},
         }
+
+    async def _claim_precision_sample(
+        self,
+        decode_resource: ScheduledResource | None,
+        request_data: dict,
+        sampling_state: dict,
+    ) -> bool:
+        """Claim D-instance admission and inject fields only for the selected request."""
+        if (
+            decode_resource is None
+            or decode_resource.instance is None
+            or self._sampling_manager is None
+            or not self.config.precision_detection_config.precision_check_enabled
+        ):
+            return False
+        d_instance_id = decode_resource.instance.id
+        if not await self._sampling_manager.claim_sample(d_instance_id, time.time()):
+            return False
+        metadata = inject_logprobs(
+            request_data,
+            self.config.precision_detection_config,
+            req_id=self.req_info.req_id,
+        )
+        sampling_state["enabled"] = True
+        sampling_state["lp_count"] = metadata.effective_count
+        sampling_state["logprobs_metadata"] = metadata
+        return True
+
+    async def _claim_precision_sample_tokenized(
+        self,
+        decode_resource: ScheduledResource | None,
+        tokenized_requests: list,
+        sampling_state: dict,
+    ) -> bool:
+        """Claim D-instance admission and inject fields into token-only engine bodies.
+
+        Token-only requests bypass the OpenAI-shaped ``request_data`` body, so the
+        injected fields must land on each selected ``EngineRequest.body`` (and its
+        ``sampling_params``). Preserve an explicit client width from Render's
+        metadata: sampling may expand a request, never narrow it.
+        """
+        if (
+            not tokenized_requests
+            or decode_resource is None
+            or decode_resource.instance is None
+            or self._sampling_manager is None
+            or not self.config.precision_detection_config.precision_check_enabled
+        ):
+            return False
+        d_instance_id = decode_resource.instance.id
+        if not await self._sampling_manager.claim_sample(d_instance_id, time.time()):
+            return False
+        sampling_width = self.config.precision_detection_config.logprobs_count
+        for engine_request in tokenized_requests:
+            body = engine_request.body
+            sampling_params = body.get("sampling_params")
+            client_width = self._tokenized_logprobs_width(body, sampling_params)
+            effective_width = max(client_width, sampling_width)
+            body["logprobs"] = effective_width
+            if isinstance(sampling_params, dict):
+                sampling_params["logprobs"] = effective_width
+            body["return_token_ids"] = True
+            body["return_tokens_as_token_ids"] = True
+        sampling_state["enabled"] = True
+        sampling_state["lp_count"] = max(
+            self._tokenized_logprobs_width(request.body, request.body.get("sampling_params"))
+            for request in tokenized_requests
+        )
+        # The derendered client-visible body keeps the client's original logprobs
+        # contract; Motor-requested logprobs never surface, so no width projection
+        # is needed for the token-only path.
+        sampling_state["logprobs_metadata"] = None
+        logger.debug(
+            "PrecisionSample: claimed token-only d_instance_id=%s req_id=%s logprobs=%d prompts=%d",
+            d_instance_id,
+            self.req_info.req_id,
+            sampling_state["lp_count"],
+            len(tokenized_requests),
+        )
+        return True
+
+    @staticmethod
+    def _tokenized_logprobs_width(body: dict, sampling_params: object) -> int:
+        """Return the explicit positive client width retained by a token-only body."""
+        candidates = [body.get("logprobs")]
+        if isinstance(sampling_params, dict):
+            candidates.append(sampling_params.get("logprobs"))
+        return max(
+            (value for value in candidates if isinstance(value, int) and not isinstance(value, bool) and value > 0),
+            default=0,
+        )
 
     def _collect_logprobs_from_stream_chunk(self, chunk: bytes, sampling_state: dict) -> bytes:
         if not sampling_state["enabled"] or not chunk:
@@ -816,15 +1208,52 @@ class BaseRouter(ABC):
             logprobs_count=sampling_state["lp_count"],
         )
         has_logprobs_field = any(isinstance(ch, dict) and "logprobs" in ch for ch in chunk_json.get("choices") or [])
-        sampling_resp.strip_logprobs_for_client(
+        changed = sampling_resp.project_logprobs_for_client(
             chunk_json,
-            client_requested_logprobs=sampling_state["client_logprobs"],
+            metadata=sampling_state["logprobs_metadata"],
         )
-        if not sampling_state["client_logprobs"] and not has_logprobs_field:
-            return chunk
-        if sampling_state["client_logprobs"]:
+        if not has_logprobs_field or not changed:
             return chunk
         return encode_stream_chunk_bytes(chunk, chunk_json)
+
+    def _preserve_chat_token_id_keys(self, resource: ScheduledResource | None) -> bool:
+        engine_type = getattr(resource.instance, "engine_type", None) if resource is not None else None
+        return (
+            self.req_info.effective_entry_api().strip("/") == "v1/chat/completions"
+            and (engine_type or "").strip().lower() == "vllm"
+        )
+
+    def _process_stream_chunk_for_client(
+        self,
+        chunk: bytes,
+        *,
+        sampling_state: dict | None = None,
+        stream_adapter_state: dict[str, Any] | None = None,
+        rescheduler: Any | None = None,
+        usage_merger: Callable[[bytes], bytes] | None = None,
+        internal_filter: Callable[[bytes], bytes] | None = None,
+        preserve_chat_token_id_keys: bool = False,
+    ) -> bytes:
+        """Apply the shared client-visible stream transformations in one order."""
+        if sampling_state is not None:
+            chunk = self._collect_logprobs_from_stream_chunk(chunk, sampling_state)
+        if rescheduler is not None:
+            chunk = rescheduler.process_stream_chunk(
+                chunk,
+                stream_adapter_state=stream_adapter_state if stream_adapter_state is not None else {},
+                preserve_chat_token_id_keys=preserve_chat_token_id_keys,
+            )
+        else:
+            if usage_merger is not None:
+                chunk = usage_merger(chunk)
+            chunk = strip_stream_chunk_bytes_for_client(
+                chunk,
+                client_return_token_ids=self.req_info.client_expects_token_ids,
+                preserve_chat_token_id_keys=preserve_chat_token_id_keys,
+            )
+        if internal_filter is not None:
+            chunk = internal_filter(chunk)
+        return chunk
 
     def _collect_logprobs_from_nonstream_body(self, body: dict, sampling_state: dict) -> dict:
         if not sampling_state["enabled"]:
@@ -837,9 +1266,9 @@ class BaseRouter(ABC):
     def _strip_logprobs_for_client(self, body: dict, sampling_state: dict) -> None:
         if not sampling_state["enabled"]:
             return
-        sampling_resp.strip_logprobs_for_client(
+        sampling_resp.project_logprobs_for_client(
             body,
-            client_requested_logprobs=sampling_state["client_logprobs"],
+            metadata=sampling_state["logprobs_metadata"],
         )
 
     def _log_request_details(self):

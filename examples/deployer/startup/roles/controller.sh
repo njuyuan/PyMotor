@@ -15,7 +15,6 @@ if [ "$ROLE" != "controller" ]; then
 fi
 
 set_controller_env
-setup_motor_log_path
 
 NODEPORT_WARN_FILE="${CONFIGMAP_PATH}/nodeport_conflict_controller.txt"
 if [ -f "$NODEPORT_WARN_FILE" ] && [ -s "$NODEPORT_WARN_FILE" ]; then
@@ -24,7 +23,5 @@ if [ -f "$NODEPORT_WARN_FILE" ] && [ -s "$NODEPORT_WARN_FILE" ]; then
     echo "================================================="
 fi
 
-# not necessary if no ccae
-python3 -m ccae_reporter.run Controller &
-
-python3 -m motor.controller.main --config $USER_CONFIG_PATH
+setup_log_paths --role controller || exit 1
+"${motor_launch[@]}" python3 -m motor.controller.main --config "$USER_CONFIG_PATH"

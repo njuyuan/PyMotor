@@ -12,50 +12,35 @@ import hashlib
 import pytest
 from unittest.mock import MagicMock, patch
 
-from motor.common.resources import Instance, InsStatus, ParallelConfig, Endpoint, ReadOnlyInstance
-from motor.common.resources.http_msg_spec import RegisterMsg, ReregisterMsg, Ranktable, ServerInfo, DeviceInfo
+from motor.common.resources import (
+    DeviceInfo,
+    Endpoint,
+    EndpointStatus,
+    Instance,
+    InsStatus,
+    ParallelConfig,
+    ReadOnlyInstance,
+)
+from motor.common.resources.instance import FtCapabilitySnapshot
+from motor.common.resources.http_msg_spec import (
+    AdoptDeviceInfo,
+    AdoptEndpointSpec,
+    AdoptInstanceMsg,
+    RegisterMsg,
+    ReregisterMsg,
+)
 from motor.controller.core.instance_assembler import (
-    InstanceAssembler,
+    AdoptConflict,
+    AdoptRejected,
     AssembleInstanceMetadata,
+    InstanceAssembler,
     RegisterStatus,
 )
 from motor.common.etcd.persistent_state import PersistentState
 from motor.common.utils.singleton import ThreadSafeSingleton
 from motor.controller.core import InstanceManager
 from motor.config.controller import ControllerConfig
-
-
-def build_pod_ranktable(
-    pod_ip: str,
-    pod_device_num: int,
-    rank_offset: int = 0,
-    is_supperpod: bool = True,
-) -> Ranktable:
-    """
-    Build pod level ranktable, it only have on server, so server_list size is 1.
-    This function is mainly for test case to build ranktable.
-    """
-    ranktable = Ranktable(
-        version="1.2",
-        status="completed",
-        server_count="1",
-        server_list=[
-            ServerInfo(
-                server_id=pod_ip,
-                container_ip=pod_ip,
-                device=[
-                    DeviceInfo(
-                        device_ip=pod_ip,
-                        device_id=str(i),
-                        rank_id=str(rank_offset + i),
-                        super_device_id="0" if is_supperpod else None,
-                    )
-                    for i in range(pod_device_num)
-                ],
-            )
-        ],
-    )
-    return ranktable
+from motor.controller.fault_tolerance.instance_circuit_breaker import InstanceCircuitBreaker
 
 
 @pytest.fixture
@@ -79,7 +64,7 @@ def test_config():
 
 def _cleanup_singletons():
     """Clean up singleton instances to ensure test isolation"""
-    singletons_to_cleanup = [InstanceAssembler, InstanceManager]
+    singletons_to_cleanup = [InstanceAssembler, InstanceManager, InstanceCircuitBreaker]
 
     for singleton_cls in singletons_to_cleanup:
         if singleton_cls in ThreadSafeSingleton._instances:
@@ -145,6 +130,42 @@ def create_register_msg(job_name: str, pod_ip: str, config: dict, **kwargs) -> R
     return RegisterMsg(job_name=job_name, pod_ip=pod_ip, **defaults)
 
 
+def create_dp_rank_msg(job_name: str, pod_ip: str, dp_size: int = 2, nnodes: int = 1) -> RegisterMsg:
+    """RegisterMsg for a single-node DP group: one endpoint (one DP rank) per pod."""
+    return RegisterMsg(
+        job_name=job_name,
+        model_name="test_model",
+        role="prefill",
+        pod_ip=pod_ip,
+        business_port=["8080"],
+        nm_port="8088",
+        parallel_config=ParallelConfig(dp_size=dp_size, tp_size=1, local_world_size=1, world_size=dp_size),
+        enable_multi_endpoints=True,
+        device_num=1,
+        nnodes=nnodes,
+    )
+
+
+def create_multi_rank_msg(job_name: str, pod_ip: str, dp_size: int = 4, ranks_per_pod: int = 2) -> RegisterMsg:
+    """RegisterMsg for a single-node DP group whose pod owns several DP ranks."""
+    return RegisterMsg(
+        job_name=job_name,
+        model_name="test_model",
+        role="prefill",
+        pod_ip=pod_ip,
+        business_port=[str(8080 + 4 * index) for index in range(ranks_per_pod)],
+        nm_port="8088",
+        parallel_config=ParallelConfig(
+            dp_size=dp_size,
+            tp_size=ranks_per_pod,
+            local_world_size=ranks_per_pod,
+            world_size=dp_size * ranks_per_pod,
+        ),
+        enable_multi_endpoints=True,
+        device_num=ranks_per_pod * ranks_per_pod,
+    )
+
+
 def create_reregister_msg(job_name: str, pod_ip: str, instance_id: int, config: dict, endpoints: list) -> ReregisterMsg:
     """Create a ReregisterMsg with common defaults"""
     # Convert endpoints dict to list if needed
@@ -166,6 +187,27 @@ def create_reregister_msg(job_name: str, pod_ip: str, instance_id: int, config: 
     )
 
 
+def create_adopt_msg(
+    job_name: str,
+    pod_ip: str,
+    config: dict,
+    ports: tuple[str, ...] = ("8080", "8084"),
+    **kwargs,
+) -> AdoptInstanceMsg:
+    """Create a third-party adoption message with Controller-allocated endpoint ids."""
+    defaults = {
+        "model_name": "test_model",
+        "role": config["role"],
+        "parallel_config": config["parallel_config"],
+        "agent_port": "8088",
+        "agent_type": "external",
+        "node_rank": 0,
+        "endpoints": [AdoptEndpointSpec(business_port=port) for port in ports],
+    }
+    defaults.update(kwargs)
+    return AdoptInstanceMsg(job_name=job_name, pod_ip=pod_ip, **defaults)
+
+
 def test_build_endpoints_preserves_bootstrap_port(instance_assembler, test_config):
     msg = create_register_msg(
         "native-transfer",
@@ -174,25 +216,69 @@ def test_build_endpoints_preserves_bootstrap_port(instance_assembler, test_confi
         bootstrap_port=9100,
     )
 
-    endpoints = instance_assembler._build_multi_endpoints(msg, 0)
+    endpoints = instance_assembler._build_multi_endpoints(msg, [0, 1])
 
     assert endpoints
     for endpoint in endpoints.values():
         assert endpoint.bootstrap_port == 9100
 
 
+def test_build_multi_endpoints_slices_physical_device_ids_per_dp(instance_assembler, test_config):
+    """Each DP endpoint owns only its TP/PP device slice from physical_device_ids."""
+    msg = create_register_msg(
+        "decode",
+        test_config["pod_ip1"],
+        test_config,
+        physical_device_ids=["14", "15", "6", "7"],
+    )
+
+    endpoints = instance_assembler._build_multi_endpoints(msg, [0, 1])
+
+    assert [[device.device_id for device in endpoint.device_infos] for endpoint in endpoints.values()] == [
+        ["14", "15"],
+        ["6", "7"],
+    ]
+    assert list(endpoints.keys()) == [endpoint.id for endpoint in endpoints.values()] == [0, 1]
+
+
+def test_build_multi_endpoints_keys_by_global_id(instance_assembler, test_config):
+    """Pod endpoint maps are keyed by global Endpoint.id, not the local 0..n-1 index."""
+    msg = create_register_msg(test_config.get("job_name", "decode"), test_config["pod_ip1"], test_config)
+    endpoints = instance_assembler._build_multi_endpoints(msg, [4, 5])
+    assert list(endpoints.keys()) == [4, 5]
+    assert [ep.id for ep in endpoints.values()] == [4, 5]
+
+
+def test_build_single_endpoint_keys_by_global_id(instance_assembler, test_config):
+    msg = create_register_msg(test_config.get("job_name", "decode"), test_config["pod_ip1"], test_config)
+    endpoints = instance_assembler._build_single_endpoint(msg, 3)
+    assert list(endpoints.keys()) == [3]
+    assert endpoints[3].id == 3
+
+
+def test_build_endpoints_keep_reported_kv_event_ports(instance_assembler, test_config):
+    msg = create_register_msg(
+        test_config.get("job_name", "decode"),
+        test_config["pod_ip1"],
+        test_config,
+        kv_events_port=5557,
+        kv_replay_port=6667,
+    )
+    single = instance_assembler._build_single_endpoint(msg, 0)
+    assert single[0].kv_events_port == 5557
+    assert single[0].kv_replay_port == 6667
+    multi = instance_assembler._build_multi_endpoints(msg, [0, 1])
+    assert multi[0].kv_events_port == 5557
+    assert multi[1].kv_events_port == 5558
+    assert multi[1].kv_replay_port == 6668
+
+
 def register_instance_with_pods(assembler: InstanceAssembler, job_name: str, config: dict, pod_count: int = 2) -> bool:
     """Register pods for an instance and return whether assembly is complete"""
     pod_ips = [f"127.0.0.{i + 1}" for i in range(pod_count)]
 
-    for i, pod_ip in enumerate(pod_ips):
-        rank_offset = i * 2 * config['tp']
-        msg = create_register_msg(
-            job_name,
-            pod_ip,
-            config,
-            ranktable=build_pod_ranktable(pod_ip=pod_ip, pod_device_num=2 * config['tp'], rank_offset=rank_offset),
-        )
+    for pod_ip in pod_ips:
+        msg = create_register_msg(job_name, pod_ip, config)
         result = assembler.register(msg)
         assert result == 0
 
@@ -255,9 +341,9 @@ def test_init_with_none_config():
 
 
 def test_register_new_instance(instance_assembler, test_config):
-    """Test registering a new instance"""
+    """Registration retains the Pod UID for identity-scoped recovery."""
     job_name = "test_job"
-    msg = create_register_msg(job_name, test_config['pod_ip1'], test_config)
+    msg = create_register_msg(job_name, test_config['pod_ip1'], test_config, pod_uid="original-pod-uid")
 
     result = instance_assembler.register(msg)
 
@@ -271,6 +357,15 @@ def test_register_new_instance(instance_assembler, test_config):
     # Verify endpoints and node managers were added
     assert len(metadata.instance.endpoints) == 1
     assert len(metadata.instance.node_managers) == 1
+    assert metadata.instance.node_managers[0].pod_uid == "original-pod-uid"
+    # Restarting with migration disabled preserves the member and deduplicates after model validation.
+    metadata.instance.add_node_mgr(msg.pod_ip, msg.nm_port, str(msg.device_num))
+    members = metadata.instance.model_dump()["node_managers"]
+    assert len(members) == 1
+    assert members[0]["pod_ip"] == msg.pod_ip
+    assert members[0]["port"] == msg.nm_port
+    assert members[0]["device_num"] == msg.device_num
+    assert "pod_uid" not in members[0]
 
 
 def test_register_existing_instance(instance_assembler, test_config):
@@ -284,14 +379,7 @@ def test_register_existing_instance(instance_assembler, test_config):
     assert len(instance_assembler.instances) == 1
 
     # Second registration to same instance
-    msg2 = create_register_msg(
-        job_name,
-        test_config['pod_ip2'],
-        test_config,
-        ranktable=build_pod_ranktable(
-            pod_ip=test_config['pod_ip2'], pod_device_num=2 * test_config['tp'], rank_offset=2 * test_config['tp']
-        ),
-    )
+    msg2 = create_register_msg(job_name, test_config['pod_ip2'], test_config)
     result2 = instance_assembler.register(msg2)
     assert result2 == 0
 
@@ -299,6 +387,461 @@ def test_register_existing_instance(instance_assembler, test_config):
     assert len(instance_assembler.instances) == 1
     metadata = instance_assembler.instances[job_name]
     assert len(metadata.instance.endpoints) == 2  # Two pods registered
+
+
+def endpoint_ids(metadata: AssembleInstanceMetadata) -> list[int]:
+    """Endpoint ids currently held by an assembling instance."""
+    return sorted(
+        endpoint.id for pod_endpoints in metadata.instance.endpoints.values() for endpoint in pod_endpoints.values()
+    )
+
+
+def test_register_replacement_pod_reclaims_missing_dp_rank(instance_assembler):
+    """A pod recreated with a new IP must never receive a DP rank >= dp_size.
+
+    Failure sequence: the rank-0 pod dies and is recreated with a new IP while its old
+    endpoint still occupies the roster. Counting endpoints handed the replacement rank 1
+    and the surviving peer rank 2, so the DP=2 instance assembled as ranks 1 and 2.
+    """
+    job_name = "dp2_replacement"
+    dead_ip, replacement_ip, peer_ip = "127.0.0.1", "127.0.0.11", "127.0.0.2"
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, dead_ip)) == 0
+    metadata = instance_assembler.instances[job_name]
+    assert endpoint_ids(metadata) == [0]
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, replacement_ip)) == 0
+    assert endpoint_ids(metadata) == [0, 1]
+
+    # Every DP rank is taken: the peer is rejected instead of receiving rank 2.
+    assert instance_assembler.register(create_dp_rank_msg(job_name, peer_ip)) == -1
+
+    def query_status(node_mgr):
+        if node_mgr.pod_ip == dead_ip:
+            raise RuntimeError("connection refused")
+        return {"status": "ok"}
+
+    with patch('motor.controller.core.instance_assembler.NodeManagerApiClient.query_status', side_effect=query_status):
+        with patch('motor.controller.core.instance_assembler.InstanceManager') as mock_im_class:
+            mock_im_class.return_value = MagicMock()
+            instance_assembler._assemble_instance(metadata)
+            assert metadata.register_status != RegisterStatus.ASSEMBLED
+
+        # The dead pod is filtered; the rejected peer retries and takes the freed rank.
+        assert instance_assembler.register(create_dp_rank_msg(job_name, peer_ip)) == 0
+        assert endpoint_ids(metadata) == [0, 1]
+
+        with patch('motor.controller.core.instance_assembler.InstanceManager') as mock_im_class:
+            mock_im_class.return_value = MagicMock()
+            instance_assembler._assemble_instance(metadata)
+            mock_im_class.return_value.add_instance.assert_called_once()
+
+    assert metadata.register_status == RegisterStatus.ASSEMBLED
+    assert endpoint_ids(metadata) == [0, 1]
+
+
+def test_register_fills_lowest_free_dp_rank(instance_assembler):
+    """A pod takes the lowest free DP rank instead of the endpoint count."""
+    job_name = "dp3_hole"
+    victim_ip, survivor_ip, newcomer_ip = "127.0.0.1", "127.0.0.2", "127.0.0.3"
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, victim_ip, dp_size=3)) == 0
+    assert instance_assembler.register(create_dp_rank_msg(job_name, survivor_ip, dp_size=3)) == 0
+    metadata = instance_assembler.instances[job_name]
+    assert endpoint_ids(metadata) == [0, 1]
+
+    def query_status(node_mgr):
+        if node_mgr.pod_ip == victim_ip:
+            raise RuntimeError("connection refused")
+        return {"status": "ok"}
+
+    with patch('motor.controller.core.instance_assembler.NodeManagerApiClient.query_status', side_effect=query_status):
+        instance_assembler._filter_abnormal_endpoints(metadata)
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, newcomer_ip, dp_size=3)) == 0
+    assert endpoint_ids(metadata) == [0, 1]
+
+
+def test_register_multi_rank_pod_takes_lowest_free_block(instance_assembler):
+    """A pod owning several endpoints takes the lowest free block of DP ranks and reuses it."""
+    job_name = "dp4_multi_rank"
+    dead_ip, survivor_ip, newcomer_ip = "127.0.0.1", "127.0.0.2", "127.0.0.3"
+
+    assert instance_assembler.register(create_multi_rank_msg(job_name, dead_ip)) == 0
+    metadata = instance_assembler.instances[job_name]
+    assert endpoint_ids(metadata) == [0, 1]
+
+    assert instance_assembler.register(create_multi_rank_msg(job_name, survivor_ip)) == 0
+    assert endpoint_ids(metadata) == [0, 1, 2, 3]
+
+    # All four ranks are taken: another two-rank pod is rejected instead of overflowing.
+    assert instance_assembler.register(create_multi_rank_msg(job_name, newcomer_ip)) == -1
+
+    def query_status(node_mgr):
+        if node_mgr.pod_ip == dead_ip:
+            raise RuntimeError("connection refused")
+        return {"status": "ok"}
+
+    with patch('motor.controller.core.instance_assembler.NodeManagerApiClient.query_status', side_effect=query_status):
+        instance_assembler._filter_abnormal_endpoints(metadata)
+
+    # The freed two-rank block is reused as a block, keeping the rank set canonical.
+    assert instance_assembler.register(create_multi_rank_msg(job_name, newcomer_ip)) == 0
+    assert endpoint_ids(metadata) == [0, 1, 2, 3]
+
+
+def test_register_multi_rank_pod_duplicate_keeps_block(instance_assembler):
+    """A duplicate registration of a multi-rank pod keeps its endpoint block."""
+    job_name = "dp4_multi_rank_duplicate"
+    pod_ip = "127.0.0.2"
+
+    assert instance_assembler.register(create_multi_rank_msg(job_name, pod_ip)) == 0
+    metadata = instance_assembler.instances[job_name]
+    assert endpoint_ids(metadata) == [0, 1]
+
+    assert instance_assembler.register(create_multi_rank_msg(job_name, pod_ip)) == 0
+    assert endpoint_ids(metadata) == [0, 1]
+    assert metadata.instance.get_endpoints_num() == 2
+
+
+def test_rejected_registration_does_not_refresh_register_timestamp(instance_assembler):
+    """A rejected retry must not extend the assemble timeout of a stuck instance."""
+    job_name = "dp2_reject_timestamp"
+    dead_ip, replacement_ip, peer_ip = "127.0.0.1", "127.0.0.11", "127.0.0.2"
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, dead_ip)) == 0
+    assert instance_assembler.register(create_dp_rank_msg(job_name, replacement_ip)) == 0
+    metadata = instance_assembler.instances[job_name]
+
+    time.sleep(0.01)
+    timestamp_before_rejection = metadata.register_timestamp
+    assert instance_assembler.register(create_dp_rank_msg(job_name, peer_ip)) == -1
+    assert metadata.register_timestamp == timestamp_before_rejection
+
+    # A duplicate from an already registered pod still refreshes it (the pod is alive).
+    time.sleep(0.01)
+    assert instance_assembler.register(create_dp_rank_msg(job_name, replacement_ip)) == 0
+    assert metadata.register_timestamp > timestamp_before_rejection
+
+
+def test_register_duplicate_pod_keeps_endpoint_ids(instance_assembler):
+    """A duplicate registration from the same pod keeps its endpoint ids and count."""
+    job_name = "dp2_duplicate"
+    pod_ip = "127.0.0.2"
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, pod_ip)) == 0
+    metadata = instance_assembler.instances[job_name]
+    assert endpoint_ids(metadata) == [0]
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, pod_ip)) == 0
+    assert endpoint_ids(metadata) == [0]
+    assert metadata.instance.get_endpoints_num() == 1
+
+
+def test_register_cross_node_pcp_keeps_count_based_endpoint_ids(instance_assembler):
+    """Cross-node PCP numbers endpoints as node indices; dp_size must not cap them."""
+    job_name = "pcp_nodes"
+
+    for pod_ip in ["127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4"]:
+        assert instance_assembler.register(create_dp_rank_msg(job_name, pod_ip, dp_size=2, nnodes=2)) == 0
+
+    metadata = instance_assembler.instances[job_name]
+    assert endpoint_ids(metadata) == [0, 1, 2, 3]
+
+
+def test_register_rejects_inconsistent_ft_capability(instance_assembler, test_config):
+    capability = FtCapabilitySnapshot(
+        enabled=True,
+        scale_down_supported=True,
+        external_lb=True,
+    )
+    first = create_register_msg(
+        "test_job",
+        test_config["pod_ip1"],
+        test_config,
+        ft_capability=capability,
+    )
+    assert instance_assembler.register(first) == 0
+
+    second = create_register_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        test_config,
+        ft_capability=FtCapabilitySnapshot(),
+    )
+
+    assert instance_assembler.register(second) == -1
+    metadata = instance_assembler.instances["test_job"]
+    assert metadata.instance.ft_capability == capability
+    assert not metadata.instance.has_node_mgr(test_config["pod_ip2"])
+
+
+def _seed_scaled_down_instance(test_config: dict, capability: FtCapabilitySnapshot) -> Instance:
+    """ACTIVE instance missing the high DP ranks, ready for a replacement pod."""
+    from motor.controller.fault_tolerance.engine_recovery.runtime import FtPhase, get_ft_runtime_store
+
+    instance = Instance(
+        job_name="test_job",
+        model_name="test_model",
+        id=11,
+        role=test_config["role"],
+        status=InsStatus.ACTIVE,
+        parallel_config=test_config["parallel_config"],
+        ft_capability=capability,
+        enable_multi_endpoints=True,
+    )
+    instance.add_node_mgr(test_config["pod_ip1"], "8088", device_num=2 * test_config["tp"])
+    instance.add_endpoints(
+        test_config["pod_ip1"],
+        {
+            0: Endpoint(id=0, ip=test_config["pod_ip1"], business_port="8080"),
+            1: Endpoint(id=1, ip=test_config["pod_ip1"], business_port="8084"),
+        },
+    )
+    InstanceManager().add_instance(instance)
+    store = get_ft_runtime_store()
+    store.set_persist_callback(None)
+    store.clear()
+    store.transition(
+        instance.id,
+        phase=FtPhase.SCALED_DOWN_RUNNING,
+        original_dp_ranks=[0, 1, 2, 3],
+    )
+    return instance
+
+
+def _enable_scale_up(instance_assembler) -> None:
+    instance_assembler.enable_dp_scale_up = True
+
+
+def test_join_assembled_rejected_when_scale_up_disabled(instance_assembler, test_config):
+    """Scale-up off: an assembled instance rejects a replacement and a repeat register."""
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = _seed_scaled_down_instance(test_config, capability)
+    replacement = create_register_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        test_config,
+        ft_capability=capability.model_copy(),
+    )
+    repeat = create_register_msg(
+        "test_job",
+        test_config["pod_ip1"],
+        test_config,
+        ft_capability=capability.model_copy(),
+    )
+
+    reregister = create_reregister_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        instance_id=instance.id,
+        config=test_config,
+        endpoints=[Endpoint(id=2, ip=test_config["pod_ip2"], business_port="8080")],
+    )
+    reregister.ft_capability = capability.model_copy()
+
+    assert instance_assembler.register(replacement) == -1
+    assert instance_assembler.register(repeat) == -1
+    assert instance_assembler.reregister(reregister) == -1
+    assert not instance.has_node_mgr(test_config["pod_ip2"])
+    assert test_config["pod_ip2"] not in instance.endpoints
+
+
+def test_reregister_join_rejects_inconsistent_ft_capability(instance_assembler, test_config):
+    _enable_scale_up(instance_assembler)
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = _seed_scaled_down_instance(test_config, capability)
+    msg = create_reregister_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        instance_id=instance.id,
+        config=test_config,
+        endpoints=[Endpoint(id=2, ip=test_config["pod_ip2"], business_port="8080")],
+    )
+    msg.ft_capability = FtCapabilitySnapshot()
+
+    assert instance_assembler.reregister(msg) == -1
+    assert not instance.has_node_mgr(test_config["pod_ip2"])
+    assert test_config["pod_ip2"] not in instance.endpoints
+
+
+def test_reregister_join_accepts_matching_ft_capability(instance_assembler, test_config):
+    """A scaled-down instance accepts a reregistered pod that carries endpoints."""
+    _enable_scale_up(instance_assembler)
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = _seed_scaled_down_instance(test_config, capability)
+    msg = create_reregister_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        instance_id=instance.id,
+        config=test_config,
+        endpoints=[
+            Endpoint(id=8, ip=test_config["pod_ip2"], business_port="18000"),
+            Endpoint(id=9, ip=test_config["pod_ip2"], business_port="18002"),
+        ],
+    )
+    msg.ft_capability = capability.model_copy()
+    msg.device_num = 2 * test_config["tp"]
+    msg.pod_uid = "joined-pod-uid"
+
+    with patch.object(instance_assembler, "_send_replacement_start_command", return_value=True):
+        assert instance_assembler.reregister(msg) == 0
+
+    joined = instance.endpoints[test_config["pod_ip2"]]
+    joined_manager = next(nm for nm in instance.get_node_managers() if nm.pod_ip == test_config["pod_ip2"])
+    assert joined_manager.pod_uid == "joined-pod-uid"
+    assert set(joined) == {2, 3}
+    assert joined[2].business_port == "18000"
+    assert joined[3].business_port == "18002"
+
+
+def test_recovery_roster_survives_controller_restart(instance_assembler, test_config):
+    """A restarted Controller keeps the Pod that replaced a scaled-down rank."""
+    import json
+
+    from motor.controller.fault_tolerance.engine_recovery.runtime import FtPhase, get_ft_runtime_store
+    from motor.controller.fault_tolerance.pod_lifecycle import PodLifecycle
+
+    class MemoryEtcd:
+        """In-memory stand-in for the ETCD prefix used by persist/restore."""
+
+        def __init__(self):
+            self.store = {}
+            self.writes = 0
+
+        def persist_data(self, key_prefix, data):
+            self.store[key_prefix] = json.loads(json.dumps(data))
+            self.writes += 1
+            return True
+
+        def restore_data(self, key_prefix, model_class=None):
+            raw = self.store.get(key_prefix)
+            if not raw:
+                return None
+            if model_class is None:
+                return raw
+            return {key: model_class(**value) for key, value in raw.items()}
+
+    old_ip = "10.0.0.1"
+    survivor_ip = "10.0.0.2"
+    new_ip = "10.0.0.3"
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = Instance(
+        job_name="test_job",
+        model_name="test_model",
+        id=11,
+        role=test_config["role"],
+        status=InsStatus.ACTIVE,
+        parallel_config=test_config["parallel_config"],
+        ft_capability=capability,
+        enable_multi_endpoints=True,
+    )
+    for ip, ranks in ((old_ip, (0, 1)), (survivor_ip, (2, 3))):
+        instance.add_node_mgr(ip, "8088", device_num=2 * test_config["tp"])
+        instance.add_endpoints(
+            ip,
+            {
+                rank: Endpoint(
+                    id=rank,
+                    ip=ip,
+                    business_port="8080" if rank % 2 == 0 else "8084",
+                    status=EndpointStatus.NORMAL,
+                )
+                for rank in ranks
+            },
+        )
+
+    config = ControllerConfig()
+    config.etcd_config.enable_etcd_persistence = True
+    manager = InstanceManager(config)
+    memory = MemoryEtcd()
+    manager.etcd_client = memory
+    manager.add_instance(instance)
+    assert manager.persist_data() is True
+    writes_after_old_roster = memory.writes
+
+    now = time.time()
+    for pod_endpoints in instance.endpoints.values():
+        for endpoint in pod_endpoints.values():
+            endpoint.status = EndpointStatus.NORMAL
+            endpoint.hb_timestamp = now
+    assert manager._handle_state_transition(instance) is True
+    assert instance.status == InsStatus.ACTIVE
+    assert memory.writes == writes_after_old_roster
+
+    store = get_ft_runtime_store()
+    store.set_persist_callback(None)
+    store.clear()
+    store.transition(instance.id, phase=FtPhase.SCALED_DOWN_RUNNING, original_dp_ranks=[0, 1, 2, 3])
+    with patch("motor.controller.fault_tolerance.pod_lifecycle.NodeManagerApiClient.stop", return_value=True):
+        PodLifecycle.stop_recyclable_pods(instance, [old_ip])
+
+    _enable_scale_up(instance_assembler)
+    msg = create_register_msg(
+        "test_job",
+        new_ip,
+        test_config,
+        ft_capability=capability.model_copy(),
+        business_port=["18000", "18002"],
+    )
+    with patch.object(instance_assembler, "_send_replacement_start_command", return_value=True):
+        assert instance_assembler.register(msg) == 0
+
+    def roster_of(target):
+        return {(endpoint.ip, endpoint.id) for endpoint in target.get_all_endpoints(include_headless=True)}
+
+    expected = {(survivor_ip, 2), (survivor_ip, 3), (new_ip, 0), (new_ip, 1)}
+    assert roster_of(instance) == expected
+    assert manager.restore_data() is True
+    restored = manager.get_instance(instance.id)
+    assert restored is not None
+    assert restored.status == InsStatus.ACTIVE
+    assert roster_of(restored) == expected
+
+
+def test_replacement_start_command_uses_registered_device_ids(instance_assembler, test_config):
+    """A cross-server joiner starts with its own physical device ids."""
+    from motor.controller.api_client.node_manager_api_client import NodeManagerApiClient
+
+    _enable_scale_up(instance_assembler)
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = _seed_scaled_down_instance(test_config, capability)
+    survivor = instance.endpoints[test_config["pod_ip1"]][0]
+    survivor.device_infos = [
+        DeviceInfo(device_id="0", rank_id="0"),
+        DeviceInfo(device_id="1", rank_id="1"),
+    ]
+    instance.endpoints[test_config["pod_ip1"]][1].device_infos = [
+        DeviceInfo(device_id="2", rank_id="2"),
+        DeviceInfo(device_id="3", rank_id="3"),
+    ]
+    joiner_ip = "10.0.0.9"
+    msg = create_register_msg(
+        "test_job",
+        joiner_ip,
+        test_config,
+        ft_capability=capability.model_copy(),
+        physical_device_ids=["4", "5", "6", "7"],
+        nm_port="9000",
+    )
+    captured = {}
+
+    def capture(_node_mgr, start_cmd):
+        captured["cmd"] = start_cmd
+        return True
+
+    with patch.object(NodeManagerApiClient, "send_start_command", side_effect=capture):
+        assert instance_assembler.register(msg) == 0
+
+    cmd = captured["cmd"]
+    assert not hasattr(cmd, "ranktable")
+    assert [device.device_id for endpoint in cmd.endpoints for device in endpoint.device_infos] == [
+        "4",
+        "5",
+        "6",
+        "7",
+    ]
+    assert cmd.extra_env == {"VLLM_ELASTIC_EP_SCALE_UP_LAUNCH": "1"}
 
 
 def test_register_already_assembled_instance(instance_assembler, test_config):
@@ -330,11 +873,11 @@ def test_register_already_assembled_instance(instance_assembler, test_config):
     # Now instance should be removed from assembler
     assert job_name not in instance_assembler.instances
 
-    # Now try to register again - should return -1 since instance is fully managed
-    with patch.object(InstanceManager(), 'has_active_instance_by_job_name', return_value=True):
-        msg = create_register_msg(job_name, "127.0.0.3", test_config)
-        result = instance_assembler.register(msg)
-        assert result == -1
+    # Now try to register again - should return -1 since the instance is fully managed (ACTIVE)
+    InstanceManager().get_instance_by_job_name(job_name).update_instance_status(InsStatus.ACTIVE)
+    msg = create_register_msg(job_name, "127.0.0.3", test_config)
+    result = instance_assembler.register(msg)
+    assert result == -1
 
 
 def test_reregister_new_instance(instance_assembler, test_config):
@@ -348,6 +891,7 @@ def test_reregister_new_instance(instance_assembler, test_config):
     msg = create_reregister_msg(
         job_name, test_config['pod_ip1'], instance_id=5, config=test_config, endpoints=endpoints
     )
+    msg.pod_uid = "pod-uid-after-controller-restart"
     result = instance_assembler.reregister(msg)
 
     assert result == 0
@@ -356,6 +900,7 @@ def test_reregister_new_instance(instance_assembler, test_config):
     assert metadata.register_status == RegisterStatus.NOT_REGISTERED  # Initial state
     assert metadata.is_reregister is True
     assert metadata.instance.id == 5
+    assert metadata.instance.node_managers[0].pod_uid == "pod-uid-after-controller-restart"
     assert instance_assembler.ins_id_cnt == 6  # instance_id + 1
 
 
@@ -365,7 +910,7 @@ def test_reregister_already_assembled_instance(instance_assembler, test_config):
 
     # First reregister and assemble (multi-endpoint mode: 2 pods × 2 endpoints = 4 endpoints)
     reg_msg = create_register_msg(job_name, test_config['pod_ip1'], test_config)
-    endpoints = instance_assembler._build_multi_endpoints(reg_msg, 0)
+    endpoints = instance_assembler._build_multi_endpoints(reg_msg, [0, 1])
     msg = create_reregister_msg(
         job_name, test_config['pod_ip1'], instance_id=0, config=test_config, endpoints=endpoints
     )
@@ -373,15 +918,8 @@ def test_reregister_already_assembled_instance(instance_assembler, test_config):
     assert result == 0
 
     # Register second pod to complete assembly
-    reg_msg2 = create_register_msg(
-        job_name,
-        test_config['pod_ip2'],
-        test_config,
-        ranktable=build_pod_ranktable(
-            pod_ip=test_config['pod_ip2'], pod_device_num=2 * test_config['tp'], rank_offset=2 * test_config['tp']
-        ),
-    )
-    endpoints2 = instance_assembler._build_multi_endpoints(reg_msg2, 2)
+    reg_msg2 = create_register_msg(job_name, test_config['pod_ip2'], test_config)
+    endpoints2 = instance_assembler._build_multi_endpoints(reg_msg2, [2, 3])
     msg2 = create_reregister_msg(
         job_name, test_config['pod_ip2'], instance_id=0, config=test_config, endpoints=endpoints2
     )
@@ -397,17 +935,19 @@ def test_reregister_already_assembled_instance(instance_assembler, test_config):
     assert job_name not in instance_assembler.instances
 
     # Try to reregister again
-    with patch.object(InstanceManager(), 'has_active_instance_by_job_name', return_value=True):
-        msg3 = create_reregister_msg(job_name, "127.0.0.3", instance_id=0, config=test_config, endpoints=endpoints)
-        result3 = instance_assembler.reregister(msg3)
-        assert result3 == -1
+    InstanceManager().get_instance_by_job_name(job_name).update_instance_status(InsStatus.ACTIVE)
+    msg3 = create_reregister_msg(job_name, "127.0.0.3", instance_id=0, config=test_config, endpoints=endpoints)
+    result3 = instance_assembler.reregister(msg3)
+    assert result3 == -1
 
 
 def test_eval_register_status(instance_assembler, test_config):
     """Test _eval_register_status for different scenarios"""
     job_name_new = "test_new"
     job_name_assembling = "test_assembling"
-    job_name_assembled = "test_assembled"
+    job_name_active = "test_active"
+    job_name_adopted = "test_adopted"
+    job_name_inactive_native = "test_inactive_native"
 
     # Test NOT_REGISTERED
     status = instance_assembler._eval_register_status(job_name_new)
@@ -419,10 +959,35 @@ def test_eval_register_status(instance_assembler, test_config):
     status = instance_assembler._eval_register_status(job_name_assembling)
     assert status == RegisterStatus.ASSEMBLING
 
-    # Test ASSEMBLED (instance managed by InstanceManager)
-    with patch.object(InstanceManager(), 'has_active_instance_by_job_name', return_value=True):
-        status = instance_assembler._eval_register_status(job_name_assembled)
-        assert status == RegisterStatus.ASSEMBLED
+    # ACTIVE native instance owns the job_name
+    active = Instance(job_name=job_name_active, model_name="test_model", id=101, role=test_config["role"])
+    active.status = InsStatus.ACTIVE
+    InstanceManager().add_instance(active)
+    assert instance_assembler._eval_register_status(job_name_active) == RegisterStatus.ASSEMBLED
+
+    # Adopted instance owns the job_name in every live state
+    adopted = Instance(
+        job_name=job_name_adopted,
+        model_name="test_model",
+        id=102,
+        role=test_config["role"],
+        status=InsStatus.INITIAL,
+    )
+    adopted.add_node_mgr("127.0.0.10", "8088", agent_type="external")
+    InstanceManager().add_instance(adopted)
+    assert instance_assembler._eval_register_status(job_name_adopted) == RegisterStatus.ASSEMBLED
+
+    # Native INACTIVE instance keeps the historical reassembly path
+    native_inactive = Instance(
+        job_name=job_name_inactive_native,
+        model_name="test_model",
+        id=103,
+        role=test_config["role"],
+        status=InsStatus.INACTIVE,
+    )
+    native_inactive.add_node_mgr("127.0.0.11", "8088")
+    InstanceManager().add_instance(native_inactive)
+    assert instance_assembler._eval_register_status(job_name_inactive_native) == RegisterStatus.NOT_REGISTERED
 
 
 def test_assembly_incomplete_instance(instance_assembler, test_config):
@@ -467,17 +1032,10 @@ def test_assembly_complete_instance_reregistration(instance_assembler, test_conf
 
     # Build endpoints for reregistration (multi-endpoint mode: 2 pods × 2 endpoints = 4 endpoints)
     reg_msg1 = create_register_msg(job_name, test_config['pod_ip1'], test_config)
-    reg_msg2 = create_register_msg(
-        job_name,
-        test_config['pod_ip2'],
-        test_config,
-        ranktable=build_pod_ranktable(
-            pod_ip=test_config['pod_ip2'], pod_device_num=2 * test_config['tp'], rank_offset=2 * test_config['tp']
-        ),
-    )
+    reg_msg2 = create_register_msg(job_name, test_config['pod_ip2'], test_config)
 
-    endpoints1 = instance_assembler._build_multi_endpoints(reg_msg1, 0)
-    endpoints2 = instance_assembler._build_multi_endpoints(reg_msg2, 2)
+    endpoints1 = instance_assembler._build_multi_endpoints(reg_msg1, [0, 1])
+    endpoints2 = instance_assembler._build_multi_endpoints(reg_msg2, [2, 3])
 
     # Reregister both pods
     msg1 = create_reregister_msg(job_name, test_config['pod_ip1'], 0, config=test_config, endpoints=endpoints1)
@@ -570,6 +1128,43 @@ def test_send_start_command_partial_failure(instance_assembler, test_config):
 
         assert result is False  # Should return False if any fails
         assert mock_send.call_count == len(metadata.instance.node_managers)
+
+
+def test_send_start_command_master_and_node_rank_follow_dp_rank(instance_assembler):
+    """DP master is the pod owning rank 0, even when it registered after rank 1.
+
+    Reschedule sequence: the faulty pod's extra registration holds rank 0, the healthy
+    slot's replacement registers while that dead endpoint is still in the roster (so it
+    takes rank 1), the filter drops the dead pod, and the faulty slot's replacement then
+    takes the freed rank 0. Registration order is [rank 1, rank 0].
+    """
+    job_name = "dp2_master_by_rank"
+    dead_ip, rank1_ip, rank0_ip = "127.0.0.1", "127.0.0.2", "127.0.0.12"
+
+    assert instance_assembler.register(create_dp_rank_msg(job_name, dead_ip)) == 0
+    metadata = instance_assembler.instances[job_name]
+    assert instance_assembler.register(create_dp_rank_msg(job_name, rank1_ip)) == 0
+    assert endpoint_ids(metadata) == [0, 1]
+
+    # The assembler loop already filtered the dead pod before this registration.
+    metadata.instance.del_endpoints(dead_ip)
+    metadata.instance.del_node_mgr(dead_ip, "8088")
+    assert instance_assembler.register(create_dp_rank_msg(job_name, rank0_ip)) == 0
+    assert endpoint_ids(metadata) == [0, 1]
+
+    sent = {}
+
+    def capture_call(node_mgr, start_cmd_msg):
+        sent[node_mgr.pod_ip] = (start_cmd_msg.master_dp_ip, start_cmd_msg.node_rank)
+        return True
+
+    with patch(
+        'motor.controller.core.instance_assembler.NodeManagerApiClient.send_start_command', side_effect=capture_call
+    ):
+        assert instance_assembler._send_start_command(metadata)
+
+    assert sent[rank0_ip] == (rank0_ip, 0)
+    assert sent[rank1_ip] == (rank0_ip, 1)
 
 
 def test_send_start_command_no_endpoints(instance_assembler, test_config):
@@ -1143,10 +1738,11 @@ def test_update_config(instance_assembler):
     """Test update_config method updates configuration and recreates ETCD client"""
     # Create new config with different ETCD settings
     new_config = ControllerConfig()
-    new_config.etcd_config.etcd_host = "new-etcd-host"
+    new_config.etcd_config.etcd_hosts = ["new-etcd-host"]
     new_config.etcd_config.etcd_port = 2380
     new_config.etcd_config.etcd_timeout = 30.0
     new_config.etcd_config.enable_etcd_persistence = True
+    new_config.fault_tolerance_config.enable_dp_scale_up = True
 
     with patch('motor.controller.core.instance_assembler.EtcdClient') as mock_etcd_class:
         mock_client = MagicMock()
@@ -1160,9 +1756,10 @@ def test_update_config(instance_assembler):
 
         # Verify config was updated
         assert instance_assembler.etcd_config is new_config.etcd_config
-        assert instance_assembler.etcd_config.etcd_host == "new-etcd-host"
+        assert instance_assembler.etcd_config.etcd_hosts == ["new-etcd-host"]
         assert instance_assembler.etcd_config.etcd_port == 2380
         assert instance_assembler.etcd_config.etcd_timeout == 30.0
+        assert instance_assembler.enable_dp_scale_up is True
 
         # Verify ETCD client constructor was called with new config
         mock_etcd_class.assert_called_once_with(
@@ -1357,7 +1954,7 @@ def test_filter_abnormal_endpoints_all_normal(instance_assembler, test_config):
     with patch('motor.controller.core.instance_assembler.NodeManagerApiClient.query_status') as mock_query_status:
         mock_query_status.return_value = {"status": True}
 
-        instance_assembler._filter_abnormal_endpoints(instance)
+        instance_assembler._filter_abnormal_endpoints(AssembleInstanceMetadata(instance=instance))
 
         # Verify query_status was called for each node manager
         assert mock_query_status.call_count == 2
@@ -1389,7 +1986,7 @@ def test_filter_abnormal_endpoints_with_abnormal(instance_assembler, test_config
         # Both calls succeed, regardless of status content
         mock_query_status.side_effect = [{"status": True}, {"status": False}]
 
-        instance_assembler._filter_abnormal_endpoints(instance)
+        instance_assembler._filter_abnormal_endpoints(AssembleInstanceMetadata(instance=instance))
 
         # No endpoints should be removed since both node managers are reachable
         assert instance.get_endpoints_num() == 2  # Both endpoints remain
@@ -1418,7 +2015,7 @@ def test_filter_abnormal_endpoints_invalid_response(instance_assembler, test_con
     with patch('motor.controller.core.instance_assembler.NodeManagerApiClient.query_status') as mock_query_status:
         mock_query_status.return_value = {"invalid": "response"}  # No 'status' field, but call succeeds
 
-        instance_assembler._filter_abnormal_endpoints(instance)
+        instance_assembler._filter_abnormal_endpoints(AssembleInstanceMetadata(instance=instance))
 
         # No endpoints should be removed since node manager is reachable
         assert instance.get_endpoints_num() == 1
@@ -1445,7 +2042,7 @@ def test_filter_abnormal_endpoints_connection_error(instance_assembler, test_con
     with patch('motor.controller.core.instance_assembler.NodeManagerApiClient.query_status') as mock_query_status:
         mock_query_status.side_effect = Exception("Connection failed")
 
-        instance_assembler._filter_abnormal_endpoints(instance)
+        instance_assembler._filter_abnormal_endpoints(AssembleInstanceMetadata(instance=instance))
 
         # Verify endpoints were removed due to connection failure
         assert instance.get_endpoints_num() == 0
@@ -1476,7 +2073,7 @@ def test_filter_abnormal_endpoints_mixed_scenarios(instance_assembler, test_conf
     with patch('motor.controller.core.instance_assembler.NodeManagerApiClient.query_status') as mock_query_status:
         mock_query_status.side_effect = [{"status": True}, Exception("Connection failed")]
 
-        instance_assembler._filter_abnormal_endpoints(instance)
+        instance_assembler._filter_abnormal_endpoints(AssembleInstanceMetadata(instance=instance))
 
         # Only unreachable node manager's endpoints should be removed
         assert instance.get_endpoints_num() == 1
@@ -1497,7 +2094,7 @@ def test_filter_abnormal_endpoints_no_node_managers(instance_assembler, test_con
     )
 
     with caplog.at_level('WARNING'):
-        instance_assembler._filter_abnormal_endpoints(instance)
+        instance_assembler._filter_abnormal_endpoints(AssembleInstanceMetadata(instance=instance))
 
     # Method should complete without error when no node managers
     assert "No node managers found for instance test_filter_no_managers(id:1), cannot filter endpoints" in caplog.text
@@ -1525,7 +2122,8 @@ def test_assemble_instance_with_abnormal_endpoints(instance_assembler, test_conf
     metadata = AssembleInstanceMetadata(instance=instance, register_timestamp=time.time())
 
     # Mock _filter_abnormal_endpoints to remove some endpoints (simulate abnormal detection)
-    def mock_filter(instance_to_filter):
+    def mock_filter(metadata_to_filter):
+        instance_to_filter = metadata_to_filter.instance
         # Remove 2 endpoints, leaving only 2 which is less than dp_size=4
         if "127.0.0.1" in instance_to_filter.endpoints:
             instance_to_filter.del_endpoints("127.0.0.1")
@@ -2346,6 +2944,36 @@ def test_register_msg_nnodes_stored_in_metadata(instance_assembler, test_config)
     assert metadata.nnodes == 3, f"Expected nnodes=3, got {metadata.nnodes}"
 
 
+def test_deregister_allows_immediate_registration_by_job_name(instance_assembler, test_config, mock_config):
+    manager = InstanceManager(mock_config)
+    msg = create_dp_rank_msg("p0", test_config["pod_ip1"], dp_size=1)
+    assert instance_assembler.register(msg) == 0
+    instance = instance_assembler.instances.pop("p0").instance
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    assert instance_assembler.register(msg) == -1
+    assert not manager.deregister("d0")
+    with patch.object(manager, "notify") as notify:
+        assert manager.deregister("p0")
+        notify.assert_called_once()
+    assert instance.status == InsStatus.DELETED
+    assert instance_assembler.register(msg) == 0
+
+
+def test_deregister_rejects_shared_instance(instance_assembler, test_config, mock_config):
+    manager = InstanceManager(mock_config)
+    msg = create_dp_rank_msg("p0", test_config["pod_ip1"], dp_size=1)
+    instance_assembler.register(msg)
+    instance = instance_assembler.instances.pop("p0").instance
+    manager.add_instance(instance)
+    instance.nnodes = 2
+    assert not manager.deregister("p0")
+    instance.nnodes = 1
+    instance.add_node_mgr(test_config["pod_ip2"], "8088")
+    assert not manager.deregister("p0")
+    assert manager.find_instance(instance.id) is instance
+
+
 def test_register_msg_nnodes_default(instance_assembler, test_config):
     """Test that nnodes defaults to 1 when not specified"""
     job_name = "test_nnodes_default_reg"
@@ -2512,6 +3140,56 @@ def test_cross_node_pcp_no_headless_when_nnodes_is_one(instance_assembler):
         assert ep.headless is False
 
 
+def test_reregister_does_not_mark_headless_when_nnodes_is_one(instance_assembler):
+    """Multi-pod DP (nnodes=1) keeps endpoints routable even when node_rank is the pod index."""
+    endpoints_pod0 = [
+        Endpoint(id=0, ip="10.244.204.243", business_port="10000"),
+        Endpoint(id=1, ip="10.244.204.243", business_port="10002"),
+        Endpoint(id=2, ip="10.244.204.243", business_port="10004"),
+        Endpoint(id=3, ip="10.244.204.243", business_port="10006"),
+    ]
+    endpoints_pod1 = [
+        Endpoint(id=4, ip="10.244.66.149", business_port="10000"),
+        Endpoint(id=5, ip="10.244.66.149", business_port="10002"),
+        Endpoint(id=6, ip="10.244.66.149", business_port="10004"),
+        Endpoint(id=7, ip="10.244.66.149", business_port="10006"),
+    ]
+
+    msg0 = ReregisterMsg(
+        job_name="test_reregister_nnodes1_headless",
+        model_name="test_model",
+        instance_id=1,
+        role="decode",
+        pod_ip="10.244.204.243",
+        nm_port="8088",
+        parallel_config=ParallelConfig(dp_size=8, tp_size=2),
+        endpoints=endpoints_pod0,
+        nnodes=1,
+        node_rank=0,
+        enable_multi_endpoints=True,
+    )
+    msg1 = ReregisterMsg(
+        job_name="test_reregister_nnodes1_headless",
+        model_name="test_model",
+        instance_id=1,
+        role="decode",
+        pod_ip="10.244.66.149",
+        nm_port="8088",
+        parallel_config=ParallelConfig(dp_size=8, tp_size=2),
+        endpoints=endpoints_pod1,
+        nnodes=1,
+        node_rank=1,
+        enable_multi_endpoints=True,
+    )
+    assert instance_assembler.reregister(msg0) == 0
+    assert instance_assembler.reregister(msg1) == 0
+
+    instance = instance_assembler.instances["test_reregister_nnodes1_headless"].instance
+    all_eps = instance.get_all_endpoints()
+    assert {ep.id for ep in all_eps} == {0, 1, 2, 3, 4, 5, 6, 7}
+    assert all(ep.headless is False for ep in all_eps)
+
+
 def test_register_records_snapshot_dp_master_ip_when_is_master(instance_assembler, test_config):
     """Register with is_master=True records snapshot_dp_master_ip on instance metadata."""
     job_name = "test_snapshot_master_register"
@@ -2555,7 +3233,7 @@ def test_register_rejected_when_reregister_assembling(instance_assembler, test_c
 
     # First, create an ASSEMBLING instance via reregister
     reg_msg = create_register_msg(job_name, test_config['pod_ip1'], test_config)
-    endpoints = instance_assembler._build_multi_endpoints(reg_msg, 0)
+    endpoints = instance_assembler._build_multi_endpoints(reg_msg, [0, 1])
     rereg_msg = create_reregister_msg(
         job_name, test_config['pod_ip1'], instance_id=10, config=test_config, endpoints=endpoints
     )
@@ -2565,14 +3243,7 @@ def test_register_rejected_when_reregister_assembling(instance_assembler, test_c
     assert instance_assembler.instances[job_name].is_reregister is True
 
     # Now try to register a second pod — should be rejected
-    msg = create_register_msg(
-        job_name,
-        test_config['pod_ip2'],
-        test_config,
-        ranktable=build_pod_ranktable(
-            pod_ip=test_config['pod_ip2'], pod_device_num=2 * test_config['tp'], rank_offset=2 * test_config['tp']
-        ),
-    )
+    msg = create_register_msg(job_name, test_config['pod_ip2'], test_config)
     result = instance_assembler.register(msg)
     assert result == -1
 
@@ -2601,15 +3272,8 @@ def test_reregister_rejected_when_register_assembling(instance_assembler, test_c
     assert instance_assembler.instances[job_name].is_reregister is False
 
     # Now try to reregister a second pod — should be rejected
-    reg_msg2 = create_register_msg(
-        job_name,
-        test_config['pod_ip2'],
-        test_config,
-        ranktable=build_pod_ranktable(
-            pod_ip=test_config['pod_ip2'], pod_device_num=2 * test_config['tp'], rank_offset=2 * test_config['tp']
-        ),
-    )
-    endpoints = instance_assembler._build_multi_endpoints(reg_msg2, 2)
+    reg_msg2 = create_register_msg(job_name, test_config['pod_ip2'], test_config)
+    endpoints = instance_assembler._build_multi_endpoints(reg_msg2, [2, 3])
     rereg_msg = create_reregister_msg(
         job_name, test_config['pod_ip2'], instance_id=0, config=test_config, endpoints=endpoints
     )
@@ -2635,7 +3299,7 @@ def test_register_rejected_when_reregister_assembling_new_instance(instance_asse
 
     # Create an ASSEMBLING instance via reregister
     reg_msg = create_register_msg(job_name, test_config['pod_ip1'], test_config)
-    endpoints = instance_assembler._build_multi_endpoints(reg_msg, 0)
+    endpoints = instance_assembler._build_multi_endpoints(reg_msg, [0, 1])
     rereg_msg = create_reregister_msg(
         job_name, test_config['pod_ip1'], instance_id=10, config=test_config, endpoints=endpoints
     )
@@ -2754,7 +3418,7 @@ def test_reregister_succeeds_after_controller_restart(instance_assembler, test_c
 
             # Step 3: Pod 1 calls reregister → should succeed (returns 0, not -1)
             reg_msg = create_register_msg(job_name, test_config['pod_ip1'], test_config)
-            endpoints = new_assembler._build_multi_endpoints(reg_msg, 0)
+            endpoints = new_assembler._build_multi_endpoints(reg_msg, [0, 1])
             rereg_msg1 = create_reregister_msg(
                 job_name,
                 test_config['pod_ip1'],
@@ -2766,17 +3430,8 @@ def test_reregister_succeeds_after_controller_restart(instance_assembler, test_c
             assert result1 == 0
 
             # Step 4: Pod 2 calls reregister → instance gets enough endpoints → assembly completes
-            reg_msg2 = create_register_msg(
-                job_name,
-                test_config['pod_ip2'],
-                test_config,
-                ranktable=build_pod_ranktable(
-                    pod_ip=test_config['pod_ip2'],
-                    pod_device_num=2 * test_config['tp'],
-                    rank_offset=2 * test_config['tp'],
-                ),
-            )
-            endpoints2 = new_assembler._build_multi_endpoints(reg_msg2, 2)
+            reg_msg2 = create_register_msg(job_name, test_config['pod_ip2'], test_config)
+            endpoints2 = new_assembler._build_multi_endpoints(reg_msg2, [2, 3])
             rereg_msg2 = create_reregister_msg(
                 job_name,
                 test_config['pod_ip2'],
@@ -2912,3 +3567,623 @@ def test_send_start_command_fails_when_cross_node_partial_endpoints(instance_ass
     assert result is False
     # Must not report success after only a subset of required nodes were started.
     assert mock_send.call_count <= 1
+
+
+@pytest.mark.parametrize("physical_ids", [["4", "5", "6", "7"], ["14", "15", "6", "7"]])
+def test_registration_preserves_physical_ownership(instance_assembler, test_config, physical_ids):
+    """Hardware faults must match the actual DP devices, also after re-registration."""
+    from motor.controller.fault_tolerance.strategy.engine_ft.dp_scaling.topology import FaultNormalizer
+    from motor.controller.fault_tolerance.fault_types import FaultInfo
+
+    msg = create_register_msg("decode", test_config["pod_ip1"], test_config, physical_device_ids=physical_ids)
+    endpoints = instance_assembler._build_multi_endpoints(msg, [0, 1])
+    assert [[d.device_id for d in e.device_infos] for e in endpoints.values()] == [physical_ids[:2], physical_ids[2:]]
+    instance = MagicMock(endpoints={msg.pod_ip: endpoints})
+    assert FaultNormalizer.hardware_fault_affects_instance(instance, msg.pod_ip, FaultInfo(npu_name="npu-6"))
+    assert not FaultNormalizer.hardware_fault_affects_instance(instance, msg.pod_ip, FaultInfo(npu_name="npu-0"))
+    ranks, keys = FaultNormalizer.hardware_dp_ranks(instance, [("uce", msg.pod_ip, FaultInfo(npu_name="npu-6"))])
+    assert (ranks, keys) == ({1}, {"uce"})
+    reregister = create_reregister_msg("decode", msg.pod_ip, 5, test_config, endpoints)
+    assert [d.device_id for e in reregister.endpoints for d in e.device_infos] == physical_ids
+
+
+@pytest.mark.parametrize("ids", [["6"], ["4", "5", "6", "6"], ["4", "5", "6", "bad"]])
+def test_registration_rejects_incomplete_physical_mapping(test_config, ids):
+    with pytest.raises(ValueError, match="physical_device_ids"):
+        create_register_msg("decode", test_config["pod_ip1"], test_config, physical_device_ids=ids)
+
+
+def test_adopt_new_instance_allocates_ids_and_constructs_device_infos(instance_assembler, test_config):
+    """Minimal ip+port adoption: Controller allocates ids and device ownership."""
+    msg = create_adopt_msg("adopt-new", test_config["pod_ip1"], test_config)
+
+    response = instance_assembler.adopt(msg)
+
+    assert response.state == "assembling"
+    assert response.instance_id == 1
+    assert response.already_managed is False
+    assert [endpoint.id for endpoint in response.endpoints] == [0, 1]
+    assert [endpoint.ip for endpoint in response.endpoints] == [test_config["pod_ip1"]] * 2
+
+    metadata = instance_assembler.instances["adopt-new"]
+    assert metadata.is_reregister is True
+    endpoints = metadata.instance.get_endpoints(test_config["pod_ip1"])
+    assert [device.device_id for device in endpoints[0].device_infos] == ["0", "1"]
+    assert [device.rank_id for device in endpoints[0].device_infos] == ["0", "1"]
+    assert [device.device_id for device in endpoints[1].device_infos] == ["2", "3"]
+    assert [device.rank_id for device in endpoints[1].device_infos] == ["2", "3"]
+
+
+def test_adopt_two_nodes_assembles_without_start_command(instance_assembler, test_config):
+    job_name = "adopt-two-nodes"
+    first = instance_assembler.adopt(create_adopt_msg(job_name, test_config["pod_ip1"], test_config))
+    second = instance_assembler.adopt(create_adopt_msg(job_name, test_config["pod_ip2"], test_config, node_rank=1))
+
+    assert [endpoint.id for endpoint in first.endpoints] == [0, 1]
+    assert [endpoint.id for endpoint in second.endpoints] == [2, 3]
+
+    metadata = instance_assembler.instances[job_name]
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        with patch("motor.controller.core.instance_assembler.NodeManagerApiClient.send_start_command") as send_start:
+            instance_assembler._assemble_instance(metadata)
+            send_start.assert_not_called()
+
+    instance = InstanceManager().get_instance_by_job_name(job_name)
+    assert instance is not None
+    assert instance.get_endpoints_num() == 4
+    assert job_name not in instance_assembler.instances
+
+
+def test_adopt_allocates_instance_id_skipping_managed_instances(instance_assembler, test_config):
+    existing = Instance(
+        job_name="native",
+        model_name="test_model",
+        id=1,
+        role=test_config["role"],
+        parallel_config=test_config["parallel_config"],
+    )
+    InstanceManager().add_instance(existing)
+
+    response = instance_assembler.adopt(create_adopt_msg("adopt-skip", test_config["pod_ip1"], test_config))
+
+    assert response.instance_id == 2
+
+
+def test_adopt_active_same_topology_is_idempotent(instance_assembler, test_config):
+    job_name = "adopt-idempotent"
+    parallel_config = ParallelConfig(dp_size=2, tp_size=2)
+    instance_assembler.adopt(
+        create_adopt_msg(job_name, test_config["pod_ip1"], test_config, parallel_config=parallel_config)
+    )
+    metadata = instance_assembler.instances[job_name]
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    instance = InstanceManager().get_instance_by_job_name(job_name)
+    instance.update_instance_status(InsStatus.ACTIVE)
+
+    again = instance_assembler.adopt(
+        create_adopt_msg(job_name, test_config["pod_ip1"], test_config, parallel_config=parallel_config)
+    )
+
+    assert again.already_managed is True
+    assert again.state == "active"
+    assert [endpoint.id for endpoint in again.endpoints] == [0, 1]
+
+
+def test_adopt_active_changed_endpoints_conflicts(instance_assembler, test_config):
+    job_name = "adopt-active-conflict"
+    parallel_config = ParallelConfig(dp_size=2, tp_size=2)
+    instance_assembler.adopt(
+        create_adopt_msg(job_name, test_config["pod_ip1"], test_config, parallel_config=parallel_config)
+    )
+    metadata = instance_assembler.instances[job_name]
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    instance = InstanceManager().get_instance_by_job_name(job_name)
+    instance.update_instance_status(InsStatus.ACTIVE)
+
+    with pytest.raises(AdoptConflict, match="endpoints changed"):
+        instance_assembler.adopt(
+            create_adopt_msg(
+                job_name,
+                test_config["pod_ip1"],
+                test_config,
+                parallel_config=parallel_config,
+                ports=("8080", "9999"),
+            )
+        )
+
+
+def test_adopt_rejects_instance_id_owned_by_another_job(instance_assembler, test_config):
+    existing = Instance(
+        job_name="native",
+        model_name="test_model",
+        id=5,
+        role=test_config["role"],
+        parallel_config=test_config["parallel_config"],
+    )
+    InstanceManager().add_instance(existing)
+
+    with pytest.raises(AdoptConflict, match="already belongs"):
+        instance_assembler.adopt(create_adopt_msg("adopt-conflict", test_config["pod_ip1"], test_config, instance_id=5))
+
+
+def test_adopt_inactive_reuses_managed_instance(instance_assembler, test_config):
+    job_name = "adopt-inactive"
+    parallel_config = ParallelConfig(dp_size=2, tp_size=2)
+    instance_assembler.adopt(
+        create_adopt_msg(job_name, test_config["pod_ip1"], test_config, parallel_config=parallel_config)
+    )
+    metadata = instance_assembler.instances[job_name]
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    instance = InstanceManager().get_instance_by_job_name(job_name)
+    instance.update_instance_status(InsStatus.INACTIVE)
+
+    again = instance_assembler.adopt(
+        create_adopt_msg(job_name, test_config["pod_ip1"], test_config, parallel_config=parallel_config)
+    )
+
+    assert again.already_managed is True
+    assert again.state == "inactive"
+    assert again.instance_id == instance.id
+    assert InstanceManager().get_instance_by_job_name(job_name).id == instance.id
+
+
+def test_adopt_explicit_device_infos_override_keeps_physical_ids(instance_assembler, test_config):
+    msg = create_adopt_msg(
+        "adopt-device-override",
+        test_config["pod_ip1"],
+        test_config,
+        endpoints=[
+            AdoptEndpointSpec(
+                ip=test_config["pod_ip1"],
+                business_port="8080",
+                device_infos=[
+                    AdoptDeviceInfo(device_id="4", rank_id="99"),
+                    AdoptDeviceInfo(device_id="5", rank_id="99"),
+                ],
+            )
+        ],
+    )
+
+    instance_assembler.adopt(msg)
+
+    metadata = instance_assembler.instances["adopt-device-override"]
+    endpoints = metadata.instance.get_endpoints(test_config["pod_ip1"])
+    assert [device.device_id for device in endpoints[0].device_infos] == ["4", "5"]
+    assert [device.rank_id for device in endpoints[0].device_infos] == ["0", "1"]
+
+
+def test_adopt_rejects_device_num_not_divisible_by_endpoint_count(instance_assembler, test_config):
+    msg = create_adopt_msg("adopt-bad-device-num", test_config["pod_ip1"], test_config, device_num=3)
+
+    with pytest.raises(AdoptRejected, match="not divisible"):
+        instance_assembler.adopt(msg)
+
+
+def test_adopt_rejects_native_assembling_instance(instance_assembler, test_config):
+    job_name = "adopt-native-conflict"
+    instance_assembler.register(create_register_msg(job_name, test_config["pod_ip1"], test_config))
+
+    with pytest.raises(AdoptConflict, match="native registration"):
+        instance_assembler.adopt(create_adopt_msg(job_name, test_config["pod_ip2"], test_config))
+
+
+def test_adopt_requires_explicit_endpoint_ids_for_engine_ft(instance_assembler, test_config):
+    with pytest.raises(ValueError, match="endpoints\\[\\].id is required"):
+        create_adopt_msg(
+            "adopt-ft",
+            test_config["pod_ip1"],
+            test_config,
+            agent_capabilities=["engine_ft"],
+            ft_capability={"enabled": True},
+        )
+
+
+def test_adopt_endpoint_ip_override_is_kept(instance_assembler, test_config):
+    """An explicit endpoint ip overrides the default pod_ip."""
+    msg = create_adopt_msg(
+        "adopt-ip-override",
+        test_config["pod_ip1"],
+        test_config,
+        endpoints=[
+            AdoptEndpointSpec(ip="127.0.0.9", business_port="8080"),
+        ],
+    )
+
+    response = instance_assembler.adopt(msg)
+
+    assert response.endpoints[0].ip == "127.0.0.9"
+    metadata = instance_assembler.instances["adopt-ip-override"]
+    assert metadata.instance.get_endpoints(test_config["pod_ip1"])[0].ip == "127.0.0.9"
+
+
+def test_register_creates_native_agent_and_adopt_creates_external_agent(instance_assembler, test_config):
+    """The adopt route is external-only, so agent_type also identifies its origin."""
+    instance_assembler.register(create_register_msg("origin-native", test_config["pod_ip1"], test_config))
+    native = instance_assembler.instances["origin-native"].instance
+    assert native.has_native_agent() is True
+    assert native.has_external_agent() is False
+
+    instance_assembler.adopt(create_adopt_msg("origin-adopted", test_config["pod_ip2"], test_config))
+    adopted = instance_assembler.instances["origin-adopted"].instance
+    assert adopted.has_external_agent() is True
+    assert adopted.has_native_agent() is False
+
+
+def test_adopt_rejects_native_managed_instance(instance_assembler, test_config):
+    """An instance owned by NodeManager must not be taken over by the adopt route."""
+    native = Instance(
+        job_name="native-managed",
+        model_name="test_model",
+        id=1,
+        role=test_config["role"],
+        parallel_config=test_config["parallel_config"],
+    )
+    native.add_node_mgr(test_config["pod_ip1"], "8088")
+    InstanceManager().add_instance(native)
+
+    with pytest.raises(AdoptConflict, match="native registration"):
+        instance_assembler.adopt(create_adopt_msg("native-managed", test_config["pod_ip1"], test_config))
+
+
+def test_native_register_and_reregister_reject_adopted_managed_instance(instance_assembler, test_config):
+    """The legacy native routes must not join an externally adopted instance."""
+    job_name = "adopted-managed"
+    parallel_config = ParallelConfig(dp_size=2, tp_size=2)
+    instance_assembler.adopt(
+        create_adopt_msg(job_name, test_config["pod_ip1"], test_config, parallel_config=parallel_config)
+    )
+    metadata = instance_assembler.instances[job_name]
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    instance = InstanceManager().get_instance_by_job_name(job_name)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    instance_assembler.enable_dp_scale_up = True
+
+    register = create_register_msg(job_name, test_config["pod_ip1"], test_config, parallel_config=parallel_config)
+    assert instance_assembler.register(register) == -1
+
+    reregister = create_reregister_msg(
+        job_name,
+        test_config["pod_ip1"],
+        instance_id=instance.id,
+        config=test_config,
+        endpoints=[Endpoint(id=0, ip=test_config["pod_ip1"], business_port="8080")],
+    )
+    reregister.parallel_config = parallel_config
+    assert instance_assembler.reregister(reregister) == -1
+
+
+def test_native_reregister_rejects_adopted_assembling_instance(instance_assembler, test_config):
+    """reregister previously accepted any is_reregister assembly; origin must block adopted ones."""
+    job_name = "adopted-assembling"
+    response = instance_assembler.adopt(create_adopt_msg(job_name, test_config["pod_ip1"], test_config))
+
+    reregister = create_reregister_msg(
+        job_name,
+        test_config["pod_ip2"],
+        instance_id=response.instance_id,
+        config=test_config,
+        endpoints=[Endpoint(id=2, ip=test_config["pod_ip2"], business_port="8080")],
+    )
+
+    assert instance_assembler.reregister(reregister) == -1
+    assert not instance_assembler.instances[job_name].instance.has_node_mgr(test_config["pod_ip2"])
+
+
+def _seed_adopted_two_pod_instance(instance_assembler, test_config):
+    job_name = "adopt-replacement"
+    first = instance_assembler.adopt(create_adopt_msg(job_name, test_config["pod_ip1"], test_config))
+    instance_assembler.adopt(create_adopt_msg(job_name, test_config["pod_ip2"], test_config))
+    metadata = instance_assembler.instances[job_name]
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    instance = InstanceManager().get_instance_by_job_name(job_name)
+    instance.update_instance_status(InsStatus.INACTIVE)
+    return job_name, first.instance_id, instance
+
+
+def test_adopt_inactive_replaces_stale_pod_by_endpoint_ids(instance_assembler, test_config):
+    """A replacement pod reporting the lost pod's DP ranks removes the stale pod."""
+    job_name, instance_id, instance = _seed_adopted_two_pod_instance(instance_assembler, test_config)
+    replacement_ip = "127.0.0.3"
+
+    response = instance_assembler.adopt(
+        create_adopt_msg(
+            job_name,
+            replacement_ip,
+            test_config,
+            instance_id=instance_id,
+            endpoints=[
+                AdoptEndpointSpec(id=2, business_port="18000"),
+                AdoptEndpointSpec(id=3, business_port="18002"),
+            ],
+        )
+    )
+
+    assert response.state == "inactive"
+    remaining_pods = {node_mgr.pod_ip for node_mgr in instance.get_node_managers()}
+    assert remaining_pods == {test_config["pod_ip1"], replacement_ip}
+    assert dict(instance.get_endpoints(test_config["pod_ip2"])) == {}
+    assert set(instance.get_endpoints(replacement_ip)) == {2, 3}
+
+
+def test_adopt_inactive_keeps_other_pods_without_endpoint_overlap(instance_assembler, test_config):
+    """Without an endpoint-id overlap the Controller cannot infer a replacement and keeps the roster."""
+    job_name = "adopt-keep-roster"
+    instance = Instance(
+        job_name=job_name,
+        model_name="test_model",
+        id=7,
+        role=test_config["role"],
+        status=InsStatus.INACTIVE,
+        parallel_config=ParallelConfig(dp_size=4, tp_size=2),
+    )
+    instance.add_node_mgr(test_config["pod_ip1"], "8088", agent_type="external")
+    instance.add_endpoints(
+        test_config["pod_ip1"],
+        {
+            0: Endpoint(id=0, ip=test_config["pod_ip1"], business_port="8080"),
+            1: Endpoint(id=1, ip=test_config["pod_ip1"], business_port="8084"),
+        },
+    )
+    InstanceManager().add_instance(instance)
+    new_pod = "127.0.0.4"
+
+    instance_assembler.adopt(
+        create_adopt_msg(
+            job_name,
+            new_pod,
+            test_config,
+            instance_id=instance.id,
+            parallel_config=ParallelConfig(dp_size=4, tp_size=2),
+            endpoints=[
+                AdoptEndpointSpec(id=2, business_port="18000"),
+                AdoptEndpointSpec(id=3, business_port="18002"),
+            ],
+        )
+    )
+
+    remaining_pods = {node_mgr.pod_ip for node_mgr in instance.get_node_managers()}
+    assert remaining_pods == {test_config["pod_ip1"], new_pod}
+    assert set(instance.get_endpoints(new_pod)) == {2, 3}
+
+
+def _adopt(instance_assembler, job_name, pod_ip, config, **kwargs):
+    return instance_assembler.adopt(create_adopt_msg(job_name, pod_ip, config, **kwargs))
+
+
+def _spec(port, device_ids, **kwargs):
+    devices = [AdoptDeviceInfo(device_id=device_id) for device_id in device_ids]
+    return AdoptEndpointSpec(business_port=port, device_infos=devices, **kwargs)
+
+
+def _assemble_managed(instance_assembler, job_name: str):
+    metadata = instance_assembler.instances[job_name]
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    return InstanceManager().get_instance_by_job_name(job_name)
+
+
+def test_adopt_readopt_inherits_ft_capability_when_omitted(instance_assembler, test_config):
+    """A minimal idempotent replay must not turn an FT-enabled adopt into a 409."""
+    job, pod = "adopt-ft-inherit", test_config["pod_ip1"]
+    parallel_config = ParallelConfig(dp_size=2, tp_size=2)
+    ft_capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    _adopt(
+        instance_assembler,
+        job,
+        pod,
+        test_config,
+        parallel_config=parallel_config,
+        agent_capabilities=["status", "engine_ft"],
+        ft_capability=ft_capability,
+        endpoints=[AdoptEndpointSpec(id=0, business_port="8080"), AdoptEndpointSpec(id=1, business_port="8084")],
+    )
+    instance = _assemble_managed(instance_assembler, job)
+    instance.update_instance_status(InsStatus.ACTIVE)
+
+    again = _adopt(instance_assembler, job, pod, test_config, parallel_config=parallel_config)
+
+    assert again.already_managed is True
+    assert instance.ft_capability == ft_capability
+
+
+def test_adopt_active_readopt_preserves_runtime_state(instance_assembler, test_config):
+    job, pod = "adopt-active-state", test_config["pod_ip1"]
+    cfg = ParallelConfig(dp_size=2, tp_size=2)
+    _adopt(
+        instance_assembler,
+        job,
+        pod,
+        test_config,
+        parallel_config=cfg,
+        device_num=4,
+        endpoints=[
+            _spec("8080", [4, 5], bootstrap_port=9100, kv_events_port=9200),
+            _spec("8084", [6, 7], kv_replay_port=9300),
+        ],
+    )
+    instance = _assemble_managed(instance_assembler, job)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    for ep in instance.get_endpoints(pod).values():
+        ep.status, ep.hb_timestamp, ep.workload.active_tokens = EndpointStatus.NORMAL, 123.0, 7
+
+    again = _adopt(instance_assembler, job, pod, test_config, parallel_config=cfg)
+    eps = instance.get_endpoints(pod)
+    assert again.already_managed
+    assert (eps[0].bootstrap_port, eps[0].kv_events_port, eps[1].kv_replay_port) == (9100, 9200, 9300)
+    assert [[dev.device_id for dev in ep.device_infos] for ep in eps.values()] == [["4", "5"], ["6", "7"]]
+    assert all(
+        (ep.status, ep.hb_timestamp, ep.workload.active_tokens) == (EndpointStatus.NORMAL, 123.0, 7)
+        for ep in eps.values()
+    )
+    assert instance.get_node_managers()[0].device_num == 4
+
+
+def test_adopt_assembling_replacement_reuses_stale_endpoint_ids(instance_assembler, test_config):
+    job, pod1, pod2 = "adopt-replacement", test_config["pod_ip1"], test_config["pod_ip2"]
+    first = _adopt(instance_assembler, job, pod1, test_config)
+    _adopt(instance_assembler, job, pod2, test_config)
+    _adopt(
+        instance_assembler,
+        job,
+        "127.0.0.3",
+        test_config,
+        instance_id=first.instance_id,
+        endpoints=[AdoptEndpointSpec(id=2, business_port="18000"), AdoptEndpointSpec(id=3, business_port="18002")],
+    )
+    instance = instance_assembler.instances[job].instance
+    assert {nm.pod_ip for nm in instance.get_node_managers()} == {pod1, "127.0.0.3"}
+    assert not instance.get_endpoints(pod2) and set(instance.get_endpoints("127.0.0.3")) == {2, 3}
+
+
+def test_register_does_not_duplicate_non_active_adopted_instance(instance_assembler, test_config):
+    job, pod1, pod2 = "adopt-initial-owner", test_config["pod_ip1"], test_config["pod_ip2"]
+    cfg = ParallelConfig(dp_size=2, tp_size=2)
+    _adopt(instance_assembler, job, pod1, test_config, parallel_config=cfg)
+    managed = _assemble_managed(instance_assembler, job)
+    instance_assembler.enable_dp_scale_up = True
+
+    assert instance_assembler.register(create_register_msg(job, pod2, test_config, parallel_config=cfg)) == -1
+    assert [i.id for i in InstanceManager().get_instances() if i.job_name == job] == [managed.id]
+
+
+def test_adopt_active_topology_conflicts(instance_assembler, test_config):
+    job, pod1, pod2 = "adopt-topology", test_config["pod_ip1"], test_config["pod_ip2"]
+    cfg = ParallelConfig(dp_size=1, tp_size=2)
+    first = _adopt(
+        instance_assembler, job, pod1, test_config, parallel_config=cfg, nnodes=2, node_rank=0, ports=("8080",)
+    )
+    _adopt(
+        instance_assembler,
+        job,
+        pod2,
+        test_config,
+        parallel_config=cfg,
+        nnodes=2,
+        node_rank=1,
+        ports=("8084",),
+        instance_id=first.instance_id,
+    )
+    instance = _assemble_managed(instance_assembler, job)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    assert instance.get_endpoints(pod2)[1].headless
+
+    with pytest.raises(AdoptConflict, match="endpoints changed"):
+        _adopt(instance_assembler, job, pod2, test_config, parallel_config=cfg, nnodes=2, node_rank=0, ports=("8084",))
+
+
+def test_adopt_all_headless_assembly_is_rejected(instance_assembler, test_config):
+    job, pod1, pod2 = "adopt-all-headless", test_config["pod_ip1"], test_config["pod_ip2"]
+    cfg = ParallelConfig(dp_size=1, tp_size=2)
+    first = _adopt(
+        instance_assembler, job, pod1, test_config, parallel_config=cfg, nnodes=2, node_rank=1, ports=("8080",)
+    )
+    _adopt(
+        instance_assembler,
+        job,
+        pod2,
+        test_config,
+        parallel_config=cfg,
+        nnodes=2,
+        node_rank=1,
+        ports=("8084",),
+        instance_id=first.instance_id,
+    )
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(instance_assembler.instances[job])
+
+    assert job not in instance_assembler.instances
+    assert InstanceManager().get_instance_by_job_name(job) is None
+
+
+def test_adopt_assembly_timeout_follows_latest_adoption(instance_assembler, test_config):
+    job, pod = "adopt-timeout", test_config["pod_ip1"]
+    _adopt(instance_assembler, job, pod, test_config, parallel_config=ParallelConfig(dp_size=4, tp_size=2))
+    metadata = instance_assembler.instances[job]
+    metadata.register_timestamp, metadata.last_seen_timestamp = time.time() - 10, time.time()
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    assert job in instance_assembler.instances
+
+    metadata.last_seen_timestamp = time.time() - 10
+    with patch.object(instance_assembler, "_filter_abnormal_endpoints"):
+        instance_assembler._assemble_instance(metadata)
+    assert job not in instance_assembler.instances
+
+
+@pytest.mark.parametrize("outcomes, expected_count", [([False, True], 1), ([False] * 3, 0)])
+def test_restart_window_sender_retry(instance_assembler, mock_config, test_config, outcomes, expected_count):
+    assembler = instance_assembler
+    # An existing job is deployed before enabling the feature.
+    old = create_assembled_instance(assembler, "existing-job", test_config)
+    assembler.instances.pop("existing-job")
+    mock_config.fault_tolerance_config.instance_circuit_breaker_window = 5
+    assembler.update_config(mock_config)
+    replacement = old.model_copy(update={"instance": old.instance.model_copy(update={"id": old.instance.id + 1})})
+    assembler.instances["existing-job"] = replacement
+    with (
+        patch.object(assembler, "_send_start_command", side_effect=outcomes) as dispatch,
+        patch.object(
+            assembler.work_condition,
+            "wait",
+            side_effect=lambda **kwargs: assembler.stop_event.set() if dispatch.call_count == len(outcomes) else None,
+        ),
+        patch.object(
+            assembler.instance_circuit_breaker,
+            "record_instance_start",
+            wraps=assembler.instance_circuit_breaker.record_instance_start,
+        ) as record,
+    ):
+        assembler._start_commmand_sender()
+    assert dispatch.call_count == len(outcomes)
+    assert record.call_count == expected_count
+    history = assembler.instance_circuit_breaker.last_restart_instances
+    if expected_count:
+        assert isinstance(history["existing-job"], float)
+    else:
+        assert not history
+
+
+def test_restart_window_enable_during_dispatch(instance_assembler, mock_config, test_config):
+    assembler = instance_assembler
+    create_assembled_instance(assembler, "in-flight", test_config)
+
+    def enable_window(metadata):
+        mock_config.fault_tolerance_config.instance_circuit_breaker_window = 15
+        assembler.update_config(mock_config)
+        return True
+
+    with (
+        patch.object(assembler, "_send_start_command", side_effect=enable_window),
+        patch.object(assembler.work_condition, "wait", side_effect=lambda **kwargs: assembler.stop_event.set()),
+    ):
+        assembler._start_commmand_sender()
+    assert isinstance(assembler.instance_circuit_breaker.last_restart_instances["in-flight"], float)
+
+
+def test_restart_window_registers_baseline_after_reopening(instance_assembler, mock_config, test_config):
+    assembler = instance_assembler
+    old = create_assembled_instance(assembler, "retry-job", test_config)
+    assembler.instances.pop("retry-job")
+    mock_config.fault_tolerance_config.instance_circuit_breaker_window = 5
+    assembler.update_config(mock_config)
+    assembler.instances["retry-job"] = old
+    with patch.object(assembler, "_send_start_command", side_effect=[False, True]) as dispatch:
+
+        def after_attempt(**kwargs):
+            if dispatch.call_count == 1:
+                for window in (0, 5):
+                    mock_config.fault_tolerance_config.instance_circuit_breaker_window = window
+                    assembler.update_config(mock_config)
+            else:
+                assembler.stop_event.set()
+
+        with patch.object(assembler.work_condition, "wait", side_effect=after_attempt):
+            assembler._start_commmand_sender()
+
+    assert dispatch.call_count == 2
+    assert isinstance(assembler.instance_circuit_breaker.last_restart_instances["retry-job"], float)

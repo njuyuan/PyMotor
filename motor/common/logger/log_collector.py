@@ -91,13 +91,19 @@ class LogCollector:
         self._stop_event.set()
         # Push a sentinel so the blocking recv() unblocks.
         if self._thread is not None and self._thread.is_alive():
+            sock = None
             try:
                 sock = self._ctx.socket(zmq.PUSH)
                 sock.connect(self._address)
                 sock.send(b"__SHUTDOWN__", zmq.NOBLOCK)
-                sock.close(linger=0)
             except zmq.ZMQError:
                 logger.debug("LogCollector.stop: sentinel send failed, collector may already be down.")
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close(linger=0)
+                    except zmq.ZMQError:
+                        logger.debug("LogCollector.stop: sentinel close failed, continuing shutdown cleanup.")
         if self._thread is not None:
             self._thread.join(timeout=timeout)
             self._thread = None
@@ -119,7 +125,7 @@ class LogCollector:
                     msg = self._socket.recv(zmq.NOBLOCK)
                     if msg == b"__SHUTDOWN__":
                         continue
-                    line = msg.decode("utf-8", errors="replace")
+                    line = msg.decode("utf-8", errors="backslashreplace")
                     self._file_handler.emit(
                         logging.LogRecord(
                             name="merged",

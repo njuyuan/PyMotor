@@ -12,7 +12,8 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -31,10 +32,13 @@ from motor.common.resources.endpoint import (
 )
 from motor.common.resources.instance import Instance, InsStatus, ParallelConfig, PDRole
 from motor.config.coordinator import CoordinatorConfig, ExceptionConfig, SchedulerType
-from motor.coordinator.domain import ScheduledResource
+from motor.coordinator.domain import InstanceReadiness, ScheduledResource
 from motor.coordinator.domain.request_manager import RequestManager
 from motor.coordinator.models.request import RequestInfo, ReqState
-from motor.coordinator.router.adapters.pd_protocol import EngineProtocolError
+from motor.coordinator.render.models import DerenderedStreamChunk, TokenizerSource
+from motor.coordinator.scheduler.runtime.scheduler_client import AsyncSchedulerClient, SchedulerClientConfig
+from motor.coordinator.render.vllm_render_client import RenderTimeoutError
+from motor.coordinator.router.adapters.pd_protocol import EngineProtocolError, EngineRequest
 from motor.coordinator.router.dispatch_session import (
     AttemptContext,
     AttemptState,
@@ -43,10 +47,81 @@ from motor.coordinator.router.dispatch_session import (
 )
 from motor.common.utils.error import RequestCancelledError
 from motor.coordinator.router.rescheduler.rescheduler import Rescheduler, RetryRequestPlan
+from motor.coordinator.router.precision_sample.request import LogprobsRequestMetadata
+from motor.coordinator.router.render_execution import RenderExecutionMode
 from motor.coordinator.router.strategies.unified_pd import UnifiedPDRouter
 from motor.coordinator.router.upstream_error import UpstreamHTTPError
+from tests.coordinator.router.token_only_support import (
+    TokenOnlyEngineClient,
+    assert_generate_requests,
+    make_render_client,
+    make_render_request_info,
+)
 
 _ROUTER_LOGGER = _resolve_logger_name("motor.coordinator.router.strategies.base")
+
+
+@pytest.mark.asyncio
+async def test_decode_first_token_timeout_starts_after_prefill_completion():
+    prefill_completed = asyncio.Event()
+    release_first_item = asyncio.Event()
+
+    async def stream():
+        await release_first_item.wait()
+        yield b"first"
+
+    wrapped = UnifiedPDRouter._iter_with_first_item_timeout(
+        stream(),
+        0.01,
+        start_event=prefill_completed,
+    )
+    first_item_task = asyncio.create_task(anext(wrapped))
+    await asyncio.sleep(0.02)
+    assert not first_item_task.done()
+
+    prefill_completed.set()
+    release_first_item.set()
+    assert await asyncio.wait_for(first_item_task, timeout=1) == b"first"
+    await wrapped.aclose()
+
+
+@pytest.mark.asyncio
+async def test_decode_first_token_timeout_is_absolute_and_stops_after_first_item():
+    never_ready = asyncio.Event()
+
+    async def stalled_stream():
+        await never_ready.wait()
+        yield b"unreachable"
+
+    with pytest.raises(TimeoutError):
+        await anext(UnifiedPDRouter._iter_with_first_item_timeout(stalled_stream(), 0.01))
+
+    release_second_item = asyncio.Event()
+
+    async def two_item_stream():
+        yield b"first"
+        await release_second_item.wait()
+        yield b"second"
+
+    wrapped = UnifiedPDRouter._iter_with_first_item_timeout(two_item_stream(), 0.01)
+    assert await anext(wrapped) == b"first"
+    second_item_task = asyncio.create_task(anext(wrapped))
+    await asyncio.sleep(0.02)
+    assert not second_item_task.done()
+    release_second_item.set()
+    assert await asyncio.wait_for(second_item_task, timeout=1) == b"second"
+
+
+@pytest.mark.asyncio
+async def test_decode_first_token_timeout_preserves_empty_stream_completion():
+    async def empty_stream():
+        items = []
+        for item in items:
+            yield item
+
+    wrapped = UnifiedPDRouter._iter_with_first_item_timeout(empty_stream(), 0.01)
+    with pytest.raises(StopAsyncIteration):
+        await anext(wrapped)
 
 
 def _instance(
@@ -196,6 +271,183 @@ class _NativeHandoffPrefillClient(_Client):
         )
 
 
+async def _run_vllm_handoff(
+    monkeypatch,
+    req_info: RequestInfo,
+    p_client,
+    *,
+    d_client=None,
+    render_client=None,
+    sampling_manager=None,
+    enable_token_only_decode=False,
+    image_obfuscation=False,
+):
+    config = _config()
+    if image_obfuscation:
+        config.token_obfuscation_config.enable = True
+        config.token_obfuscation_config.image_config.enable = True
+    if enable_token_only_decode is None:
+        config.render_config = SimpleNamespace()
+    else:
+        config.render_config.enable_token_only_decode = enable_token_only_decode
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=_Scheduler(prefill_engine_type="vllm", decode_engine_type="vllm"),
+        request_manager=RequestManager(config),
+        sampling_manager=sampling_manager,
+    )
+    router.set_render_client(render_client)
+    d_client = d_client or _Client("decode")
+
+    @asynccontextmanager
+    async def _client_for(resource: ScheduledResource):
+        yield p_client if resource.instance.role == PDRole.ROLE_P else d_client
+
+    monkeypatch.setattr(router, "_client_for", _client_for)
+    return await router.handle_request(), d_client
+
+
+def _strict_epd_router(
+    monkeypatch: pytest.MonkeyPatch, request_id: str, *, stream: bool = False
+) -> tuple[UnifiedPDRouter, _Scheduler]:
+    req_info = _render_info(request_id, stream=stream)
+    req_info.req_data["messages"][0]["content"] = [{"type": "image_url", "image_url": {"url": "media"}}]
+    config = _config()
+    config.epd_config.enabled = config.epd_config.strict = True
+    config.epd_config.consumer_ec_ip = "prefill"
+    config.epd_config.p_dp_size = 4
+    config.epd_config.p_tp_size = 1
+    scheduler = _Scheduler(prefill_engine_type="vllm", decode_engine_type="vllm")
+    monkeypatch.setattr(
+        scheduler, "has_required_instances", AsyncMock(return_value=InstanceReadiness.REQUIRED_MET_EPD), raising=False
+    )
+    scheduler.p.parallel_config = ParallelConfig(dp_size=4)
+    return UnifiedPDRouter(req_info, config, scheduler=scheduler, request_manager=RequestManager(config)), scheduler
+
+
+@pytest.mark.parametrize(
+    ("multi_endpoint", "prefill_ranks", "ec_ranks"),
+    [(True, (2,), (2,)), (False, (0,), (1,)), (True, (2, 3), (2, 3))],
+)
+async def test_epd_prefill_endpoint_and_ec_consumer_share_a_rank(
+    monkeypatch: pytest.MonkeyPatch, multi_endpoint: bool, prefill_ranks: tuple[int, ...], ec_ranks: tuple[int, ...]
+) -> None:
+    router, scheduler = _strict_epd_router(monkeypatch, "epd-rankcheck-6c87f0862d-af34204e")
+    router.config.exception_config.transport_max_retry = len(prefill_ranks)
+    scheduler.p.enable_multi_endpoints = multi_endpoint
+    endpoints = {rank: Endpoint(id=rank, ip="127.0.0.1", business_port=str(10000 + 2 * rank)) for rank in prefill_ranks}
+    scheduler.p.endpoints = {"127.0.0.1": endpoints}
+    allocate = scheduler.select_and_allocate
+    prefill_endpoints = iter(endpoints.values())
+
+    async def select_and_allocate(
+        role: PDRole, request: RequestInfo, **kwargs: object
+    ) -> tuple[Instance, Endpoint, Workload] | None:
+        if role == PDRole.ROLE_P:
+            return scheduler.p, next(prefill_endpoints), Workload(active_tokens=1)
+        return await allocate(role, request, **kwargs)
+
+    monkeypatch.setattr(scheduler, "select_and_allocate", select_and_allocate)
+    p_clients = {prefill_ranks[-1]: _NativeHandoffPrefillClient("prefill")}
+    if len(prefill_ranks) > 1:
+        p_clients[prefill_ranks[0]] = _HTTPErrorClient("prefill", 503, {"error": "retry Prefill"})
+    d_client = _Client("decode")
+
+    @asynccontextmanager
+    async def client_for(resource: ScheduledResource):
+        if resource.instance.role == PDRole.ROLE_P:
+            yield p_clients[resource.endpoint.id]
+        else:
+            yield d_client
+
+    async def forward_encode(body: dict, _timeout: int) -> httpx.Response:
+        item = body["ec_transfer_params"]["ec_items"][0]
+        return httpx.Response(
+            200, json={"ec_transfer_params": {"image-hash": {**item, "metadata": {"llm_grid": [[2, 3]]}}}}
+        )
+
+    monkeypatch.setattr(router, "_client_for", client_for)
+    encoder = AsyncMock(side_effect=forward_encode)
+    monkeypatch.setattr(router, "_forward_encode", encoder)
+
+    response = await router.handle_request()
+
+    assert response.status_code == 200
+    encoded = [call.args[0]["ec_transfer_params"]["consumer_zmq"] for call in encoder.await_args_list]
+    assert encoded == [f"tcp://prefill:{19019 + rank}" for rank in ec_ranks]
+    for prefill_rank, ec_rank in zip(prefill_ranks, ec_ranks, strict=True):
+        # A dedicated listener serves one local engine and needs no global rank hint.
+        headers = httpx.Headers(p_clients[prefill_rank].headers[0])
+        assert headers.get("X-data-parallel-rank") == (None if multi_endpoint else str(ec_rank))
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("explicit_zmq", [False, True])
+async def test_epd_strict_rejection_releases_prefill_before_hybrid_fallback(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, explicit_zmq: bool
+) -> None:
+    router, scheduler = _strict_epd_router(monkeypatch, "epd-strict-encode-failure", stream=stream)
+    if explicit_zmq:
+        router.config.epd_config.consumer_zmq = "tcp://prefill:19019"
+    forward = AsyncMock(return_value=httpx.Response(200, json={}))
+    hybrid = AsyncMock(return_value=True)
+    monkeypatch.setattr(router, "_forward_encode", forward)
+    monkeypatch.setattr(router, "_hybrid_fallback_feasible", hybrid)
+
+    if stream:
+        response = await router.handle_request()
+        messages = await _invoke_asgi_response(response)
+        assert messages[0]["status"] == 503
+        detail = json.loads(messages[1]["body"])["detail"]
+    else:
+        with pytest.raises(HTTPException) as error:
+            await router.handle_request()
+        assert error.value.status_code == 503
+        detail = error.value.detail
+
+    expected = "consumer_zmq requires a single Prefill DP rank" if explicit_zmq else "encoder output incomplete"
+    assert expected in detail
+    assert forward.await_count == (not explicit_zmq)
+    hybrid.assert_not_awaited()
+    scheduler.update_workload.assert_awaited_once()
+    assert scheduler.update_workload.await_args.args[0].role == PDRole.ROLE_P
+
+
+def _render_info(request_id, *, api="v1/chat/completions", stream=False, prompts=None):
+    is_chat = api in {"v1/chat/completions", "v1/messages"}
+    data = {"model": "m", "stream": stream, "max_tokens": 8}
+    if is_chat:
+        data["messages"] = [{"role": "user", "content": "hello"}]
+    else:
+        data["prompt"] = ["first", "second"] if prompts and isinstance(prompts[0], list) else "hello"
+    return make_render_request_info(request_id, data, api, prompts or [10, 20])
+
+
+@pytest.mark.parametrize(
+    "prefill_usage,expected",
+    [
+        ({"input_tokens": 2, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 1}, (2, 2, 1)),
+        ({"prompt_tokens": 5, "prompt_tokens_details": {"cached_tokens": 2, "created_cache_tokens": 1}}, (2, 2, 1)),
+        ({"prompt_tokens_details": {"cached_tokens": 0}}, (4, 0, 1)),
+        ({"input_tokens": 5}, (3, 1, 1)),
+        ({"prompt_tokens_details": {"cached_tokens": None, "created_cache_tokens": -1}}, (3, 1, 1)),
+    ],
+)
+def test_messages_merges_prefill_cache_usage_without_double_counting(prefill_usage, expected):
+    req_info = _render_info("messages-usage", api="v1/messages")
+    config = _config()
+    router = UnifiedPDRouter(req_info, config, scheduler=_Scheduler(), request_manager=RequestManager(config))
+    router._capture_prompt_tokens_details({"usage": prefill_usage})
+    usage = {"input_tokens": 3, "output_tokens": 7, "cache_read_input_tokens": 1, "cache_creation_input_tokens": 1}
+    body = {"type": "message", "usage": usage}
+    router._merge_prompt_tokens_details(body)
+    assert router._merge_prompt_tokens_details(body) is False
+    assert usage == dict(
+        zip(("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"), expected), output_tokens=7
+    )
+
+
 class _NativeSglangPrefillClient(_Client):
     async def post(self, path, json=None, headers=None, timeout=None):
         self.requests.append(json)
@@ -230,8 +482,8 @@ def test_collect_logprobs_removes_null_field_when_client_did_not_request_it():
     router.logger = MagicMock()
     sampling_state = {
         "enabled": True,
-        "client_logprobs": False,
         "lp_count": 1,
+        "logprobs_metadata": LogprobsRequestMetadata(False, False, 0, 1),
         "info": {},
     }
     chunk = b'data: {"choices":[{"logprobs":null,"token_ids":[1]}]}\n\n'
@@ -247,8 +499,8 @@ def test_collect_logprobs_skips_parse_for_plain_content_chunk():
     router.logger = MagicMock()
     sampling_state = {
         "enabled": True,
-        "client_logprobs": False,
         "lp_count": 1,
+        "logprobs_metadata": LogprobsRequestMetadata(False, False, 0, 1),
         "info": {},
     }
     chunk = b'data: {"choices":[{"delta":{"content":"hello"},"index":0}]}\n\n'
@@ -263,8 +515,8 @@ def test_collect_logprobs_keeps_original_bytes_when_only_token_ids_present():
     router.logger = MagicMock()
     sampling_state = {
         "enabled": True,
-        "client_logprobs": False,
         "lp_count": 1,
+        "logprobs_metadata": LogprobsRequestMetadata(False, False, 0, 1),
         "info": {},
     }
     chunk = b'data: {"choices":[{"token_ids":[1,2,3]}]}\n\n'
@@ -273,6 +525,93 @@ def test_collect_logprobs_keeps_original_bytes_when_only_token_ids_present():
 
     assert out is chunk
     assert sampling_state["info"]["cached_output_token_ids"] == [1, 2, 3]
+
+
+def test_collect_logprobs_caches_internal_width_before_trimming_stream_for_client():
+    router = UnifiedPDRouter.__new__(UnifiedPDRouter)
+    router.logger = MagicMock()
+    sampling_state = {
+        "enabled": True,
+        "lp_count": 3,
+        "logprobs_metadata": LogprobsRequestMetadata(True, True, 1, 3),
+        "info": {},
+    }
+    chunk = (
+        b'data: {"choices":[{"token_ids":[11],"logprobs":{"content":['
+        b'{"token":"token_id:11","logprob":-0.1,"top_logprobs":['
+        b'{"token":"token_id:11","logprob":-0.1},'
+        b'{"token":"token_id:12","logprob":-0.2},'
+        b'{"token":"token_id:13","logprob":-0.3}]}'
+        b"]}}]}\n\n"
+    )
+
+    out = router._collect_logprobs_from_stream_chunk(chunk, sampling_state)
+    payload = json.loads(out.removeprefix(b"data: ").strip())
+
+    assert sampling_state["info"]["cached_topk_logprobs"] == [{11: -0.1, 12: -0.2, 13: -0.3}]
+    assert len(payload["choices"][0]["logprobs"]["content"][0]["top_logprobs"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_precision_sample_claim_injects_only_after_decode_admission():
+    router = UnifiedPDRouter.__new__(UnifiedPDRouter)
+    router.config = CoordinatorConfig()
+    router.config.precision_detection_config.precision_check_enabled = True
+    router.config.precision_detection_config.logprobs_count = 3
+    router.req_info = MagicMock(req_id="req-1")
+    router._sampling_manager = MagicMock()
+    router._sampling_manager.claim_sample = AsyncMock(side_effect=[False, True])
+    resource = ScheduledResource(instance=_instance(7, PDRole.ROLE_D))
+
+    denied_request = {"prompt": "hello"}
+    denied_state = router._init_sampling_state()
+    assert not await router._claim_precision_sample(resource, denied_request, denied_state)
+    assert "logprobs" not in denied_request
+
+    admitted_request = {"prompt": "hello"}
+    admitted_state = router._init_sampling_state()
+    assert await router._claim_precision_sample(resource, admitted_request, admitted_state)
+    assert admitted_request["logprobs"] == 3
+    assert admitted_state["enabled"] is True
+    assert router._sampling_manager.claim_sample.await_args_list[0].args[0] == 7
+
+
+@pytest.mark.asyncio
+async def test_precision_sample_claim_tokenized_preserves_client_width():
+    """Token-only bodies actually sent to the engine must carry the injected fields."""
+    router = UnifiedPDRouter.__new__(UnifiedPDRouter)
+    router.config = CoordinatorConfig()
+    router.config.precision_detection_config.precision_check_enabled = True
+    router.config.precision_detection_config.logprobs_count = 3
+    router.req_info = MagicMock(req_id="req-tokenized")
+    router._sampling_manager = MagicMock()
+    router._sampling_manager.claim_sample = AsyncMock(side_effect=[False, True])
+    resource = ScheduledResource(instance=_instance(7, PDRole.ROLE_D))
+
+    def _engine_body():
+        return {
+            "model": "m",
+            "sampling_params": {"max_tokens": 8, "logprobs": 5},
+            "request_id": "r",
+            "token_ids": [10, 20],
+        }
+
+    denied = EngineRequest(api="inference/v1/generate", body=_engine_body())
+    denied_state = router._init_sampling_state()
+    assert not await router._claim_precision_sample_tokenized(resource, [denied], denied_state)
+    assert "logprobs" not in denied.body
+    assert denied_state["enabled"] is False
+
+    admitted = EngineRequest(api="inference/v1/generate", body=_engine_body())
+    admitted_state = router._init_sampling_state()
+    assert await router._claim_precision_sample_tokenized(resource, [admitted], admitted_state)
+    assert admitted.body["logprobs"] == 5
+    assert admitted.body["sampling_params"]["logprobs"] == 5
+    assert admitted.body["return_token_ids"] is True
+    assert admitted.body["return_tokens_as_token_ids"] is True
+    assert admitted_state["enabled"] is True
+    assert admitted_state["logprobs_metadata"] is None
+    assert router._sampling_manager.claim_sample.await_args_list[-1].args[0] == 7
 
 
 class _StreamResponse:
@@ -306,15 +645,37 @@ class _StreamClient(_Client):
     def __init__(self, name: str, exc_after_chunks: Exception | None = None):
         super().__init__(name)
         self.exc_after_chunks = exc_after_chunks
+        self.timeouts = []
 
     def stream(self, method, path, json=None, headers=None, timeout=None):
         self.requests.append(json)
         self.headers.append(headers or {})
+        self.timeouts.append(timeout)
         return _StreamResponse(
             [
                 b'data: {"choices":[{"delta":{"content":"A"},"index":0}]}\n\n',
             ],
             exc_after_chunks=self.exc_after_chunks,
+        )
+
+
+class _TokenOnlyStreamClient(_Client):
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.paths = []
+        self.timeouts = []
+
+    def stream(self, method, path, json=None, headers=None, timeout=None):
+        del method
+        self.paths.append(str(path))
+        self.requests.append(json)
+        self.headers.append(headers or {})
+        self.timeouts.append(timeout)
+        return _StreamResponse(
+            [
+                b'data: {"choices":[{"index":0,"token_ids":[30],"finish_reason":"stop"}]}\n\n',
+                b"data: [DONE]\n\n",
+            ]
         )
 
 
@@ -429,6 +790,7 @@ async def _invoke_asgi_response(response) -> list[dict]:
             AttemptStopReason.PEER_FAILED,
         ),
         (cancel_error.CLIENT_DISCONNECT, AttemptStopReason.CLIENT_DISCONNECT),
+        (cancel_error.INFER_TIMEOUT, AttemptStopReason.TIMEOUT),
         (cancel_error.DISPATCH_ABORT, AttemptStopReason.OTHER),
         (cancel_error.SCOPE_ABORT, AttemptStopReason.OTHER),
     ],
@@ -478,12 +840,18 @@ async def test_unified_pd_process_response_error_wraps_cancelled_as_request_canc
 
 
 @pytest.mark.asyncio
-async def test_unified_pd_vllm_uses_native_handoff_before_selecting_decode(monkeypatch):
+@pytest.mark.parametrize("api", ["v1/completions", "v1/messages"])
+async def test_unified_pd_vllm_uses_native_handoff_before_selecting_decode(monkeypatch, api):
+    request = {"model": "m", "stream": False, "max_tokens": 8}
+    if api == "v1/messages":
+        request["messages"] = [{"role": "user", "content": "hello"}]
+    else:
+        request["prompt"] = "hello"
     req_info = RequestInfo(
         req_id="root-cpcd",
-        req_data={"model": "m", "prompt": "hello", "stream": False, "max_tokens": 8},
-        api="v1/completions",
-        entry_api="v1/completions",
+        req_data=request,
+        api=api,
+        entry_api=api,
         req_len=10,
     )
     scheduler = _Scheduler(
@@ -565,6 +933,588 @@ async def test_unified_pd_vllm_uses_native_handoff_before_selecting_decode(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "request_field"),
+    [("v1/chat/completions", "messages"), ("v1/completions", "prompt")],
+)
+async def test_unified_pd_stream_render_uses_token_only_handoff_round_trip(monkeypatch, api, request_field, caplog):
+    caplog.set_level("INFO")
+    req_info = _render_info("root-token-only-prefill", api=api, stream=True, prompts=[10, 20, 30])
+    p_client = TokenOnlyEngineClient(PDRole.ROLE_P)
+    d_client = _TokenOnlyStreamClient("decode")
+    render_client = AsyncMock()
+    render_choice = {"index": 0, "finish_reason": "stop"}
+    if api == "v1/chat/completions":
+        render_choice["delta"] = {"content": "A"}
+    else:
+        render_choice["text"] = "A"
+    response_object = "chat.completion.chunk" if api == "v1/chat/completions" else "text_completion"
+    render_client.derender_stream_chunk.return_value = DerenderedStreamChunk(
+        chunk={"object": response_object, "choices": [render_choice]},
+        stream_state={"step": 1},
+    )
+    response, d_client = await _run_vllm_handoff(
+        monkeypatch,
+        req_info,
+        p_client,
+        d_client=d_client,
+        render_client=render_client,
+        enable_token_only_decode=True,
+    )
+    chunks = [chunk async for chunk in response.body_iterator]
+
+    assert response.status_code == 200
+    assert p_client.paths == ["/inference/v1/generate"]
+    assert p_client.requests[0]["token_ids"] == [10, 20, 30]
+    assert d_client.paths == ["/inference/v1/generate"]
+    assert d_client.requests[0]["stream"] is True
+    assert d_client.requests[0]["token_ids"] == [10, 20, 30]
+    assert d_client.timeouts[0].read == 3600
+    derender_payload = render_client.derender_stream_chunk.await_args.args[1]
+    assert derender_payload[f"{'chat' if api == 'v1/chat/completions' else 'completion'}_request"][request_field]
+    body = json.loads(next(chunk[len(b"data: ") :] for chunk in chunks if b'"A"' in chunk))
+    if api == "v1/chat/completions":
+        assert body["choices"][0]["delta"]["content"] == "A"
+        assert body["prompt_token_ids"] is None
+        assert body["choices"][0]["token_ids"] is None
+    else:
+        assert body["choices"][0]["text"] == "A"
+        assert "prompt_token_ids" not in body
+        assert "token_ids" not in body["choices"][0]
+    assert ReqState.PREFILL_END in req_info.status
+    assert (
+        "token-only generate and derender success request_id=root-token-only-prefill prompt_count=1 stream=true"
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api", "enable_token_only_decode"),
+    [("v1/chat/completions", None), ("v1/completions", False), ("v1/messages", True)],
+)
+async def test_unified_pd_stream_native_decode_reuses_render_prompt_tokens(monkeypatch, api, enable_token_only_decode):
+    req_info = _render_info("root-native-stream", api=api, stream=True, prompts=[10, 20, 30])
+    p_client = TokenOnlyEngineClient(
+        PDRole.ROLE_P, prefill_usage={"prompt_tokens": 3, "prompt_tokens_details": {"cached_tokens": 2}}
+    )
+    d_client = _StreamClient("decode")
+    if api == "v1/messages":
+        d_client = _SequenceStreamClient(
+            "decode",
+            [
+                _StreamResponse(
+                    [
+                        b'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":0}}}\n\n',
+                        b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"A"}}\n\n',
+                        b'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":1}}\n\n',
+                        b'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+                    ]
+                )
+            ],
+        )
+    render_client = AsyncMock()
+
+    response, d_client = await _run_vllm_handoff(
+        monkeypatch,
+        req_info,
+        p_client,
+        d_client=d_client,
+        render_client=render_client,
+        enable_token_only_decode=enable_token_only_decode,
+    )
+    chunks = [chunk async for chunk in response.body_iterator]
+
+    assert p_client.paths == ["/inference/v1/generate"]
+    assert p_client.requests[0]["token_ids"] == [10, 20, 30]
+    assert d_client.requests[0]["stream"] is True
+    if api in {"v1/chat/completions", "v1/messages"}:
+        assert d_client.requests[0]["kv_transfer_params"]["prompt_token_ids"] == [10, 20, 30]
+    else:
+        assert d_client.requests[0]["prompt"] == [10, 20, 30]
+    assert b'"A"' in b"".join(chunks)
+    render_client.derender_stream_chunk.assert_not_awaited()
+    if api == "v1/messages":
+        assert b"event: message_stop" in b"".join(chunks)
+        assert b"prompt_tokens_details" not in b"".join(chunks)
+        events = [json.loads(chunk.decode().split("data: ", 1)[1]) for chunk in chunks]
+        assert events[0]["message"]["usage"] == {"input_tokens": 1, "output_tokens": 0, "cache_read_input_tokens": 2}
+        assert events[-2]["usage"] == {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 2}
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_native_decode_injection_replays_tokens_and_fails_closed():
+    req_info = _render_info(
+        "root-native-retry",
+        api="v1/completions",
+        stream=True,
+        prompts=[10, 20],
+    )
+    config = _config()
+    config.render_config.enable_token_only_decode = False
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=_Scheduler(prefill_engine_type="vllm", decode_engine_type="vllm"),
+        request_manager=RequestManager(config),
+    )
+    attempt = await router._create_attempt(PDDispatchSession(req_info.req_id))
+    router._active_retry_plan = RetryRequestPlan(
+        prompt_token_ids=(10, 20, 30),
+        api="v1/completions",
+        remove_chat_fields=False,
+        cached_output_tokens=1,
+    )
+    body = {"prompt": "hello"}
+
+    assert router._inject_render_tokens_into_native_request(attempt, body)
+    assert body["prompt"] == [10, 20, 30]
+
+    with pytest.raises(EngineProtocolError, match="failed to inject Render prompt tokens"):
+        router._inject_render_tokens_into_native_request(
+            attempt,
+            {},
+            tokenized_requests=req_info.tokenized_requests * 2,
+        )
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_render_execution_mode_uses_attempt_engine_type():
+    req_info = _render_info(
+        "root-sglang-render-mode",
+        api="v1/completions",
+        stream=True,
+        prompts=[10, 20],
+    )
+    config = _config()
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=_Scheduler(prefill_engine_type="sglang", decode_engine_type="sglang"),
+        request_manager=RequestManager(config),
+    )
+
+    attempt = await router._create_attempt(PDDispatchSession(req_info.req_id))
+
+    assert router._render_execution_mode(attempt) is RenderExecutionMode.NATIVE_FULL
+    assert attempt.render_plan is None
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_stream_render_reschedule_stays_token_only_and_reuses_derender_state(monkeypatch):
+    req_info = _render_info(
+        "root-token-only-reschedule",
+        api="v1/completions",
+        stream=True,
+        prompts=[10, 20],
+    )
+    config = _config()
+    config.render_config.enable_token_only_decode = True
+    config.exception_config.transport_max_retry = 2
+    config.exception_config.reschedule_enabled = True
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=_Scheduler(prefill_engine_type="vllm", decode_engine_type="vllm"),
+        request_manager=RequestManager(config),
+    )
+    p_client = TokenOnlyEngineClient(PDRole.ROLE_P)
+    d_client = _SequenceStreamClient(
+        "decode",
+        [
+            _StreamResponse(
+                [b'data: {"choices":[{"index":0,"token_ids":[30]}]}\n\n'],
+                exc_after_chunks=httpx.ReadError("after chunk"),
+            ),
+            _StreamResponse([b'data: {"choices":[{"index":0,"token_ids":[31],"finish_reason":"stop"}]}\n\n']),
+        ],
+    )
+    render_client = AsyncMock()
+    render_client.derender_stream_chunk.side_effect = [
+        DerenderedStreamChunk(
+            chunk={"choices": [{"index": 0, "text": "A"}]},
+            stream_state={"step": 1},
+        ),
+        DerenderedStreamChunk(
+            chunk={"choices": [{"index": 0, "text": "B", "finish_reason": "stop"}]},
+            stream_state={"step": 2},
+        ),
+    ]
+    router.set_render_client(render_client)
+
+    @asynccontextmanager
+    async def _client_for(resource: ScheduledResource):
+        yield p_client if resource.instance.role == PDRole.ROLE_P else d_client
+
+    monkeypatch.setattr(router, "_client_for", _client_for)
+
+    response = await router.handle_request()
+    messages = await _invoke_asgi_response(response)
+    body = b"".join(message["body"] for message in messages if message["type"] == "http.response.body")
+
+    assert messages[0]["status"] == 200
+    assert [request["token_ids"] for request in p_client.requests] == [[10, 20], [10, 20, 30]]
+    assert [request["token_ids"] for request in d_client.requests] == [[10, 20], [10, 20, 30]]
+    assert p_client.requests[1]["sampling_params"]["max_tokens"] == 1
+    assert d_client.requests[1]["sampling_params"]["max_tokens"] == 7
+    first_derender, retry_derender = render_client.derender_stream_chunk.await_args_list
+    assert first_derender.args[1]["stream_state"] is None
+    assert retry_derender.args[1]["stream_state"] == {"step": 1}
+    assert retry_derender.args[1]["prompt_token_ids"] == [10, 20]
+    assert body.count(b'"text":"A"') == 1
+    assert body.count(b'"text":"B"') == 1
+    assert b"ReadError" not in body
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_stream_completion_batch_uses_per_prompt_decode_timeout(monkeypatch):
+    req_info = _render_info(
+        "root-stream-completion-batch",
+        api="v1/completions",
+        stream=True,
+        prompts=[[10], [20]],
+    )
+
+    class DelayedSecondPrefillClient(TokenOnlyEngineClient):
+        async def post(self, path, json=None, headers=None, timeout=None):
+            if json["token_ids"] == [20]:
+                await asyncio.sleep(0.02)
+            return await super().post(path, json=json, headers=headers, timeout=timeout)
+
+    p_client = DelayedSecondPrefillClient(PDRole.ROLE_P)
+    d_client = _StreamClient("decode")
+    first_item_timeouts = []
+    iter_with_timeout = UnifiedPDRouter._iter_with_first_item_timeout
+
+    async def record_first_item_timeout(stream, timeout, *, start_event=None):
+        first_item_timeouts.append(timeout)
+        async for item in iter_with_timeout(stream, timeout, start_event=start_event):
+            yield item
+
+    monkeypatch.setattr(
+        UnifiedPDRouter,
+        "_iter_with_first_item_timeout",
+        staticmethod(record_first_item_timeout),
+    )
+    render_client = AsyncMock()
+    response, _ = await _run_vllm_handoff(
+        monkeypatch,
+        req_info,
+        p_client,
+        d_client=d_client,
+        render_client=render_client,
+        enable_token_only_decode=False,
+    )
+    _ = [chunk async for chunk in response.body_iterator]
+
+    assert [body["token_ids"] for body in p_client.requests] == [[10], [20]]
+    assert [body["prompt"] for body in d_client.requests] == [[10], [20]]
+    assert [timeout.read for timeout in d_client.timeouts] == [3600, 3600]
+    assert first_item_timeouts[0] < first_item_timeouts[1] - 0.01
+    render_client.derender_stream_chunk.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "api,source",
+    [
+        ("v1/chat/completions", TokenizerSource.RENDER),
+        ("v1/messages", TokenizerSource.RENDER),
+        ("v1/messages", TokenizerSource.LOCAL),
+    ],
+)
+async def test_unified_pd_nonstream_native_decode_reuses_render_prompt_tokens(monkeypatch, api, source):
+    req_info = _render_info("root-native-nonstream", api=api, prompts=[10, 20, 30])
+    req_info.tokenized_requests[0].tokenizer_source = source
+    render_client = AsyncMock()
+    prefill_usage = (
+        {"input_tokens": 1, "cache_read_input_tokens": 2}
+        if source is TokenizerSource.LOCAL
+        else {"prompt_tokens": 3, "prompt_tokens_details": {"cached_tokens": 2}}
+    )
+    p_client = TokenOnlyEngineClient(PDRole.ROLE_P, prefill_usage=prefill_usage)
+    d_client = TokenOnlyEngineClient(
+        PDRole.ROLE_D,
+        native_response={
+            "object": "chat.completion",
+            "choices": [{"message": {"role": "assistant", "content": "fallback response"}}],
+        },
+    )
+
+    if api == "v1/messages":
+        req_info.req_data["system"] = "system"
+        d_client.native_response = {
+            "type": "message",
+            "content": [{"type": "text", "text": "native"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        }
+    response, _ = await _run_vllm_handoff(
+        monkeypatch,
+        req_info,
+        p_client,
+        d_client=d_client,
+        render_client=render_client,
+    )
+    body = json.loads(response.body)
+
+    assert p_client.paths == (["/inference/v1/generate"] if source is TokenizerSource.RENDER else ["/" + api])
+    assert d_client.paths == ["/" + api]
+    params = d_client.requests[0]["kv_transfer_params"]
+    assert params["remote_host"]
+    if source is TokenizerSource.RENDER:
+        assert params["prompt_token_ids"] == [10, 20, 30]
+    else:
+        assert "prompt_token_ids" not in params
+    render_client.derender.assert_not_awaited()
+    if api == "v1/messages":
+        assert body == {
+            **d_client.native_response,
+            "usage": {"input_tokens": 1, "output_tokens": 1, "cache_read_input_tokens": 2},
+        }
+        assert d_client.requests[0]["system"] == "system"
+        return
+    assert body["choices"][0]["message"]["content"] == "fallback response"
+    assert "prompt_token_ids" not in body
+    assert "token_ids" not in body["choices"][0]
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_nonstream_chat_keeps_derendered_token_id_keys(monkeypatch):
+    req_info = _render_info("root-token-only-chat", prompts=[10, 20])
+    render_client = AsyncMock()
+    render_client.derender.return_value = {
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+    }
+    response, _ = await _run_vllm_handoff(
+        monkeypatch,
+        req_info,
+        TokenOnlyEngineClient(PDRole.ROLE_P),
+        d_client=TokenOnlyEngineClient(PDRole.ROLE_D),
+        render_client=render_client,
+        enable_token_only_decode=True,
+    )
+
+    render_client.derender.assert_awaited_once()
+    body = json.loads(response.body)
+    assert body["prompt_token_ids"] is None
+    assert body["choices"][0]["token_ids"] is None
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_handoff_completion_batch_builds_matching_tickets(monkeypatch):
+    req_info = _render_info("root-completion-batch", api="v1/completions", prompts=[[10], [20, 21]])
+    render_client = make_render_client(completion_count=2)
+    p_client = TokenOnlyEngineClient(PDRole.ROLE_P)
+    d_client = TokenOnlyEngineClient(
+        PDRole.ROLE_D,
+        native_response={"object": "text_completion", "choices": [{"index": 0, "text": "native"}]},
+    )
+
+    response, _ = await _run_vllm_handoff(
+        monkeypatch,
+        req_info,
+        p_client,
+        d_client=d_client,
+        render_client=render_client,
+    )
+
+    expected_ids = ["root-completion-batch#a1#g0#p0", "root-completion-batch#a1#g0#p1"]
+    assert response.status_code == 200
+    assert_generate_requests(
+        p_client.requests,
+        request_ids=expected_ids,
+        prompt_token_ids=[[10], [20, 21]],
+    )
+    assert [request["request_id"] for request in d_client.requests] == expected_ids
+    assert [request["kv_transfer_params"]["remote_request_id"] for request in d_client.requests] == expected_ids
+    assert d_client.paths == ["/v1/completions"] * 2
+    assert [request["prompt"] for request in d_client.requests] == [[10], [20, 21]]
+    render_client.derender.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompts", "unsupported_role"),
+    [([10, 20], PDRole.ROLE_P), ([10, 20], PDRole.ROLE_D), ([[10], [20, 21]], PDRole.ROLE_P)],
+    ids=["prefill", "decode", "batch-prefill"],
+)
+async def test_unified_pd_protected_handoff_rejects_native_fallback(monkeypatch, prompts, unsupported_role):
+    req_info = _render_info("root-protected", api="v1/completions", prompts=prompts)
+    p_client = TokenOnlyEngineClient(
+        PDRole.ROLE_P,
+        unsupported_status=404 if unsupported_role == PDRole.ROLE_P else None,
+    )
+    d_client = TokenOnlyEngineClient(
+        PDRole.ROLE_D,
+        unsupported_status=404 if unsupported_role == PDRole.ROLE_D else None,
+    )
+
+    with pytest.raises(UpstreamHTTPError) as exc_info:
+        await _run_vllm_handoff(
+            monkeypatch,
+            req_info,
+            p_client,
+            d_client=d_client,
+            render_client=make_render_client(completion_count=len(req_info.tokenized_requests)),
+            enable_token_only_decode=True,
+            image_obfuscation=True,
+        )
+
+    assert exc_info.value.status_code == 404
+    assert all(path == "/inference/v1/generate" for path in p_client.paths + d_client.paths)
+
+
+class _RecordingSamplingManager:
+    def __init__(self, *, claimed: bool = True) -> None:
+        self.claimed = claimed
+        self.claim_calls = []
+        self.samples = []
+
+    async def claim_sample(self, d_instance_id, now):
+        self.claim_calls.append((d_instance_id, now))
+        return self.claimed
+
+    def enqueue_sample(self, sample):
+        self.samples.append(sample)
+
+
+def _enable_precision_sampling(config) -> None:
+    config.precision_detection_config.precision_check_enabled = True
+    config.precision_detection_config.interval_seconds = 0.0
+    config.precision_detection_config.logprobs_count = 3
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_handoff_completion_batch_sampling_claims_and_injects_bodies(monkeypatch):
+    """A batch admission samples one independent prompt without crossing prompt boundaries."""
+    req_info = _render_info("root-batch-sampling", api="v1/completions", prompts=[[10], [20, 21]])
+    render_client = make_render_client(completion_count=2)
+    p_client = TokenOnlyEngineClient(PDRole.ROLE_P)
+
+    class _LogprobDecodeClient(TokenOnlyEngineClient):
+        async def post(self, path, json=None, headers=None, timeout=None):
+            response = await super().post(path, json=json, headers=headers, timeout=timeout)
+            if str(path).endswith("/inference/v1/generate") and response.status_code == 200:
+                payload = response.json()
+                payload["choices"][0]["logprobs"] = {
+                    "token_logprobs": [-0.1, -0.2],
+                    "top_logprobs": [
+                        {"token_id:30": -0.1, "token_id:31": -0.3, "token_id:32": -0.5},
+                        {"token_id:31": -0.2, "token_id:33": -0.4, "token_id:34": -0.6},
+                    ],
+                }
+                return httpx.Response(200, json=payload, request=response.request)
+            return response
+
+    d_client = _LogprobDecodeClient(PDRole.ROLE_D)
+    sampling_manager = _RecordingSamplingManager()
+
+    config = _config()
+    config.token_obfuscation_config.enable = True
+    _enable_precision_sampling(config)
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=_Scheduler(prefill_engine_type="vllm", decode_engine_type="vllm"),
+        request_manager=RequestManager(config),
+        sampling_manager=sampling_manager,
+    )
+    router.set_render_client(render_client)
+
+    @asynccontextmanager
+    async def _client_for(resource: ScheduledResource):
+        yield p_client if resource.instance.role == PDRole.ROLE_P else d_client
+
+    monkeypatch.setattr(router, "_client_for", _client_for)
+    response = await router.handle_request()
+    body = json.loads(response.body)
+
+    # Claimed once for the whole batch against the decode instance.
+    assert sampling_manager.claim_calls == [(2, sampling_manager.claim_calls[0][1])]
+    # Only one independent prompt is sampled; the rest of the batch stays unchanged.
+    assert len(d_client.requests) == 2
+    assert d_client.requests[0]["logprobs"] == 3
+    assert d_client.requests[0]["sampling_params"]["logprobs"] == 3
+    assert d_client.requests[0]["return_token_ids"] is True
+    assert d_client.requests[0]["return_tokens_as_token_ids"] is True
+    assert "logprobs" not in d_client.requests[1]
+    assert "logprobs" not in d_client.requests[1]["sampling_params"]
+    # The submitted sample contains only the selected prompt's raw GenerateResponse.
+    assert len(sampling_manager.samples) == 1
+    sample = sampling_manager.samples[0]
+    assert sample.p_instance_id == 1
+    assert sample.d_instance_id == 2
+    assert sample.output_token_ids == [30, 31]
+    assert sample.logprobs == [-0.1, -0.2]
+    # Motor-requested logprobs must not leak into the client-visible body.
+    assert [choice["text"] for choice in body["choices"]] == ["result-0", "result-1"]
+    assert all("logprobs" not in choice for choice in body["choices"])
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_handoff_completion_batch_no_admission_no_injection(monkeypatch):
+    """Batch token-only path without admission: decode bodies stay bare, no sample."""
+    req_info = _render_info("root-batch-no-admission", api="v1/completions", prompts=[[10], [20, 21]])
+    render_client = make_render_client(completion_count=2)
+    p_client = TokenOnlyEngineClient(PDRole.ROLE_P)
+    d_client = TokenOnlyEngineClient(PDRole.ROLE_D)
+    sampling_manager = _RecordingSamplingManager(claimed=False)
+
+    config = _config()
+    config.token_obfuscation_config.enable = True
+    _enable_precision_sampling(config)
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=_Scheduler(prefill_engine_type="vllm", decode_engine_type="vllm"),
+        request_manager=RequestManager(config),
+        sampling_manager=sampling_manager,
+    )
+    router.set_render_client(render_client)
+
+    @asynccontextmanager
+    async def _client_for(resource: ScheduledResource):
+        yield p_client if resource.instance.role == PDRole.ROLE_P else d_client
+
+    monkeypatch.setattr(router, "_client_for", _client_for)
+    response = await router.handle_request()
+    body = json.loads(response.body)
+
+    assert len(sampling_manager.claim_calls) == 1
+    assert all("logprobs" not in request for request in d_client.requests)
+    assert not sampling_manager.samples
+    assert [choice["text"] for choice in body["choices"]] == ["result-0", "result-1"]
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_derender_timeout_does_not_repeat_decode(monkeypatch):
+    req_info = _render_info(
+        "root-derender-timeout",
+        api="v1/completions",
+        prompts=[[10], [20]],
+    )
+    render_client = AsyncMock()
+    render_client.derender.side_effect = RenderTimeoutError("Derender request timed out")
+    d_client = TokenOnlyEngineClient(PDRole.ROLE_D)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _run_vllm_handoff(
+            monkeypatch,
+            req_info,
+            TokenOnlyEngineClient(PDRole.ROLE_P),
+            d_client=d_client,
+            render_client=render_client,
+            enable_token_only_decode=True,
+        )
+
+    assert exc_info.value.status_code == 504
+    assert d_client.paths == ["/inference/v1/generate"] * 2
+    render_client.derender.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_unified_pd_vllm_rejects_missing_native_ticket_without_decode_or_peer_stop(
     monkeypatch,
 ):
@@ -608,6 +1558,75 @@ async def test_unified_pd_vllm_rejects_missing_native_ticket_without_decode_or_p
     assert len(p_client.requests) == 1
     assert d_client.requests == []
     assert scheduler.update_workload.await_count == 1
+    release = scheduler.update_workload.await_args.args[0]
+    assert release.role == PDRole.ROLE_P
+    assert release.workload_action == WorkloadAction.RELEASE_TOKENS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
+@pytest.mark.parametrize("prefill_body", [{}, {"kv_transfer_params": None}], ids=["missing", "null"])
+async def test_unified_pd_messages_missing_ticket_fails_without_retry_or_hybrid_fallback(
+    monkeypatch,
+    stream,
+    prefill_body,
+):
+    """A Messages P response without a handoff ticket must never reach another inference leg."""
+    req_info = RequestInfo(
+        req_id="root-messages-missing-ticket",
+        req_data={
+            "model": "m",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": stream,
+            "max_tokens": 8,
+        },
+        api="v1/messages",
+        entry_api="v1/messages",
+        req_len=10,
+    )
+    config = _config()
+    config.exception_config.max_retry = 3
+    config.exception_config.transport_max_retry = 3
+    scheduler = _Scheduler(prefill_engine_type="vllm", decode_engine_type="vllm")
+    scheduler.select_and_allocate = AsyncMock(side_effect=scheduler.select_and_allocate)
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=scheduler,
+        request_manager=RequestManager(config),
+    )
+    p_client = _HTTPErrorClient("prefill", 200, prefill_body)
+    d_client = _Client("decode")
+
+    @asynccontextmanager
+    async def _client_for(resource: ScheduledResource):
+        yield p_client if resource.instance.role == PDRole.ROLE_P else d_client
+
+    monkeypatch.setattr(router, "_client_for", _client_for)
+    for gate in (
+        "_should_use_hybrid_fallback_nonstream",
+        "_should_use_hybrid_fallback_stream_restart",
+        "_should_use_hybrid_fallback_stream_resume",
+    ):
+        monkeypatch.setattr(router, gate, AsyncMock(return_value=True))
+    build_hybrid = MagicMock(side_effect=RuntimeError("Unexpected hybrid fallback"))
+    monkeypatch.setattr(router, "_build_hybrid_fallback_router", build_hybrid)
+
+    if stream:
+        response = await router.handle_request()
+        messages = await asyncio.wait_for(_invoke_asgi_response(response), timeout=5)
+        assert messages[0]["status"] == 502
+    else:
+        with pytest.raises(UpstreamHTTPError) as exc_info:
+            await router.handle_request()
+        assert exc_info.value.status_code == 502
+
+    build_hybrid.assert_not_called()
+    assert len(p_client.requests) == 1
+    assert d_client.requests == []
+    scheduler.select_and_allocate.assert_awaited_once()
+    assert scheduler.select_and_allocate.await_args.args[0] == PDRole.ROLE_P
+    scheduler.update_workload.assert_awaited_once()
     release = scheduler.update_workload.await_args.args[0]
     assert release.role == PDRole.ROLE_P
     assert release.workload_action == WorkloadAction.RELEASE_TOKENS
@@ -670,8 +1689,10 @@ async def test_unified_pd_vllm_strips_native_internal_fields_from_nonstream_resp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("client_return_token_ids", [False, True])
 async def test_unified_pd_vllm_native_handoff_preserves_chat_output_budget_and_shape(
     monkeypatch,
+    client_return_token_ids,
 ):
     req_info = RequestInfo(
         req_id="root-native-chat",
@@ -680,10 +1701,12 @@ async def test_unified_pd_vllm_native_handoff_preserves_chat_output_budget_and_s
             "messages": [{"role": "user", "content": "hello"}],
             "stream": False,
             "max_completion_tokens": 6,
+            "return_token_ids": client_return_token_ids,
         },
         api="v1/chat/completions",
         entry_api="v1/chat/completions",
         req_len=10,
+        client_expects_token_ids=client_return_token_ids,
     )
     scheduler = _Scheduler(
         prefill_engine_type="vllm",
@@ -706,7 +1729,8 @@ async def test_unified_pd_vllm_native_handoff_preserves_chat_output_budget_and_s
                 status_code=200,
                 json={
                     "object": "text_completion",
-                    "choices": [{"text": "ok", "index": 0, "finish_reason": "stop"}],
+                    "choices": [{"text": "ok", "index": 0, "finish_reason": "stop", "token_ids": [3]}],
+                    "prompt_token_ids": [1, 2],
                 },
                 request=request,
             )
@@ -730,6 +1754,8 @@ async def test_unified_pd_vllm_native_handoff_preserves_chat_output_budget_and_s
     assert d_client.requests[0]["max_completion_tokens"] == 6
     assert body["object"] == "chat.completion"
     assert body["choices"][0]["message"] == {"role": "assistant", "content": "ok"}
+    assert body["prompt_token_ids"] == ([1, 2] if client_return_token_ids else None)
+    assert body["choices"][0]["token_ids"] == ([3] if client_return_token_ids else None)
 
 
 @pytest.mark.asyncio
@@ -1117,6 +2143,66 @@ async def test_unified_pd_sglang_decode_failure_cancels_prefill_without_peer_sto
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("abort_failure", [503, "connection", "timeout", "unexpected"])
+async def test_sglang_abort_failure_preserves_original_error_and_releases_both_legs(monkeypatch, abort_failure):
+    """Native stop is best effort: an abort failure cannot leak tasks or mask Decode's error."""
+    req_info = RequestInfo(
+        req_id="root-abort-failure",
+        req_data={"model": "m", "prompt": "hello", "stream": False, "max_tokens": 8},
+        api="v1/completions",
+        entry_api="v1/completions",
+        req_len=10,
+    )
+    config = _config()
+    scheduler = _Scheduler()
+    router = UnifiedPDRouter(req_info, config, scheduler=scheduler, request_manager=RequestManager(config))
+    prefill_started = asyncio.Event()
+    prefill_cancelled = asyncio.Event()
+    original_error = httpx.ConnectError("original decode failure")
+
+    class FailingAbortClient(_Client):
+        async def post(self, path, json=None, headers=None, timeout=None):
+            normalized_path = str(path).rstrip("/")
+            if normalized_path.endswith("abort_request"):
+                self.abort_requests.append((json, timeout))
+                if abort_failure == "connection":
+                    raise httpx.ConnectError("abort connection refused")
+                if abort_failure == "timeout":
+                    raise TimeoutError("abort timed out")
+                if abort_failure == "unexpected":
+                    raise ValueError("invalid abort response")
+                return httpx.Response(abort_failure, request=httpx.Request("POST", "http://engine/abort_request"))
+            assert normalized_path.endswith("v1/completions"), f"Unexpected request path: {path}"
+            if self.name == "prefill":
+                prefill_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    prefill_cancelled.set()
+            await prefill_started.wait()
+            raise original_error
+
+    p_client = FailingAbortClient("prefill")
+    d_client = FailingAbortClient("decode")
+
+    @asynccontextmanager
+    async def client_for(resource):
+        yield p_client if resource.instance.role == PDRole.ROLE_P else d_client
+
+    monkeypatch.setattr(router, "_client_for", client_for)
+    with pytest.raises(httpx.ConnectError) as exc_info:
+        await asyncio.wait_for(router.handle_request(), timeout=2)
+
+    assert exc_info.value is original_error
+    assert prefill_cancelled.is_set()
+    expected_abort = [({"rid": "root-abort-failure#a1"}, 1.0)]
+    assert p_client.abort_requests == expected_abort
+    assert d_client.abort_requests == expected_abort
+    assert scheduler.update_workload.await_count == 2
+    assert not router._release_inflight
+
+
+@pytest.mark.asyncio
 async def test_unified_pd_sglang_retry_uses_new_matched_bootstrap_room(
     monkeypatch,
 ):
@@ -1369,6 +2455,63 @@ async def test_unified_pd_release_inflight_deduplicates_same_action():
         assert scheduler.update_workload.await_count == 1
         assert attempt.release_flags.prefill_tokens
         assert not router._release_inflight
+    finally:
+        await request_manager.del_req_info(req_info.req_id)
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_release_finalize_failure_still_marks_released_and_is_not_resent():
+    """A finalize_release failure after a successful scheduler ACK must not leave the release
+    re-sendable, or a later re-enqueue would resend (double-subtract) the same delta.
+    """
+    req_info = RequestInfo(
+        req_id="root-release-finalize-failure",
+        req_data={"model": "m", "prompt": "hello", "stream": True, "max_tokens": 8},
+        api="v1/completions",
+        entry_api="v1/completions",
+        req_len=10,
+    )
+    config = _config()
+    request_manager = RequestManager(config)
+    scheduler = _Scheduler()
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=scheduler,
+        request_manager=request_manager,
+    )
+
+    await request_manager.add_req_info(req_info)
+    try:
+        attempt = await router._create_attempt(PDDispatchSession(req_info.req_id))
+        with patch.object(
+            router._workload_action_handler,
+            "finalize_release",
+            AsyncMock(side_effect=RuntimeError("finalize boom")),
+        ):
+            submitted = await router._release_attempt_resource(
+                attempt.prefill_resource,
+                attempt.attempt_seq,
+                WorkloadAction.RELEASE_TOKENS,
+                attempt,
+                wait=False,
+            )
+            assert submitted is True
+            await router._drain_release_tasks()
+
+        assert scheduler.update_workload.await_count == 1
+        assert attempt.release_flags.prefill_tokens  # marked despite finalize failing
+
+        # A later re-enqueue must short-circuit as already-marked and not call the scheduler again.
+        second = await router._release_attempt_resource(
+            attempt.prefill_resource,
+            attempt.attempt_seq,
+            WorkloadAction.RELEASE_TOKENS,
+            attempt,
+            wait=False,
+        )
+        assert second is False
+        assert scheduler.update_workload.await_count == 1
     finally:
         await request_manager.del_req_info(req_info.req_id)
 
@@ -1904,11 +3047,14 @@ async def test_unified_pd_stream_dispatches_context_and_yields_visible_chunk(
         req_len=10,
     )
     scheduler = _Scheduler()
+    config = _config()
+    config.exception_config.decode_first_token_timeout = 123
+    config.exception_config.infer_timeout = 456
     router = UnifiedPDRouter(
         req_info,
-        _config(),
+        config,
         scheduler=scheduler,
-        request_manager=RequestManager(_config()),
+        request_manager=RequestManager(config),
     )
     p_client = _Client("prefill")
     d_client = _StreamClient("decode")
@@ -1928,6 +3074,7 @@ async def test_unified_pd_stream_dispatches_context_and_yields_visible_chunk(
     assert chunks == [b'data: {"choices":[{"delta":{"content":"A"},"index":0}]}\n\n']
     assert len(p_client.requests) == 1
     assert len(d_client.requests) == 1
+    assert d_client.timeouts[0].read == 456
     assert d_client.requests[0]["rid"] == p_client.requests[0]["rid"]
     assert p_client.requests[0]["bootstrap_room"] == d_client.requests[0]["bootstrap_room"]
     assert scheduler.update_workload.await_count == 2
@@ -2223,6 +3370,50 @@ async def test_unified_pd_send_failure_closes_decode_and_releases_resources(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("engine", "requests_ids", "engine_fields", "expected_fields"),
+    [
+        ("vllm", False, {"token_ids": [30]}, {"token_ids": None}),
+        ("vllm", True, {"token_ids": [30]}, {"token_ids": [30]}),
+        ("vllm", False, {"token_ids": None}, {"token_ids": None}),
+        ("vllm", False, {}, {}),
+        ("vllm", True, {}, {}),
+        ("sglang", False, {"token_ids": [30]}, {}),
+        ("sglang", True, {"token_ids": [30]}, {}),
+    ],
+)
+async def test_unified_pd_rescheduled_chat_stream_token_ids(engine, requests_ids, engine_fields, expected_fields):
+    req = RequestInfo(
+        req_id="chat-retry",
+        req_data={"prompt": [10, 20], "stream": True},
+        api="v1/completions",
+        entry_api="v1/chat/completions",
+        req_len=2,
+        client_expects_chat_shape=True,
+        client_expects_token_ids=requests_ids,
+    )
+    config = _config()
+    config.exception_config.reschedule_enabled = True
+    scheduler = _Scheduler(decode_engine_type=engine)
+    router = UnifiedPDRouter(req, config, scheduler=scheduler, request_manager=RequestManager(config))
+    router.rescheduler.is_rescheduling = True
+    attempt = PDDispatchSession(req.req_id).new_attempt(None, ScheduledResource(instance=scheduler.d), config)
+
+    choice = {"index": 0, "text": "hello", **engine_fields}
+    payload = json.dumps({"object": "text_completion", "choices": [choice]}).encode()
+    queue = asyncio.Queue()
+    queue.put_nowait(b"data: " + payload + b"\n\n")
+    terminal = asyncio.get_running_loop().create_future()
+    terminal.set_result(("done", None))
+
+    [chunk] = [item async for item in router._iter_stream_decode_queue(attempt, queue, terminal, {})]
+    frame = json.loads(chunk.removeprefix(b"data: "))
+    assert frame["object"] == "chat.completion.chunk"
+    assert frame["choices"] == [{"index": 0, "delta": {"role": "assistant", "content": "hello"}, **expected_fields}]
+    assert req.cached_token_ids == (engine_fields.get("token_ids") or [])
+
+
+@pytest.mark.asyncio
 async def test_unified_pd_stream_error_after_visible_chunk_reschedules_with_token_replay(
     monkeypatch,
 ):
@@ -2495,7 +3686,11 @@ async def test_unified_pd_pool_node_fault_reschedules_without_peer_stop(
             await asyncio.sleep(0)
 
         first_pair_id = next(iter(d_client._cancellers))
-        await d_client.cancel_all()
+        pause_client = AsyncSchedulerClient(SchedulerClientConfig(tls_config=config.infer_tls_config))
+        scheduler.d.recovery_paused = True
+        await pause_client._cache.apply_add([scheduler.d])
+        await pause_client._notify_instance_refreshed()
+        scheduler.d.recovery_paused = False
 
         messages = await asyncio.wait_for(response_task, timeout=5)
         body = b"".join(message["body"] for message in messages if message["type"] == "http.response.body")
@@ -2504,8 +3699,8 @@ async def test_unified_pd_pool_node_fault_reschedules_without_peer_stop(
         assert len(prefill_calls) == 2
         assert len(decode_calls) == 2
         assert decode_calls[1]["prompt"] == [1, 2, 10]
-        assert b'"text":"A"' in body
-        assert b'"text":"B"' in body
+        assert decode_calls[0]["rid"] != decode_calls[1]["rid"]
+        assert body.count(b'"text":"A"') == body.count(b'"text":"B"') == 1
         assert req_info.state == ReqState.DECODE_END
     finally:
         await pool.close_client(
@@ -2649,10 +3844,19 @@ async def test_unified_pd_nonstream_falls_back_to_hybrid_when_decode_pool_exhaus
         scheduler=scheduler,
         request_manager=RequestManager(config),
     )
+    render_client = MagicMock()
+    router.set_render_client(render_client)
     p_client = _NativeHandoffPrefillClient("prefill")
     fallback_calls = []
+    fallback_render_clients = []
 
     class _FallbackRouter:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def set_render_client(self, client):
+            fallback_render_clients.append(client)
+
         async def handle_request(self, *, manage_request_context):
             fallback_calls.append(manage_request_context)
             return JSONResponse({"choices": [{"text": "hybrid"}]})
@@ -2663,12 +3867,13 @@ async def test_unified_pd_nonstream_falls_back_to_hybrid_when_decode_pool_exhaus
         yield p_client
 
     monkeypatch.setattr(router, "_client_for", _client_for)
-    monkeypatch.setattr(router, "_build_hybrid_fallback_router", _FallbackRouter)
+    monkeypatch.setattr("motor.coordinator.router.strategies.unified_pd.PDHybridRouter", _FallbackRouter)
 
     response = await router.handle_request()
 
     assert json.loads(response.body)["choices"][0]["text"] == "hybrid"
     assert fallback_calls == [False]
+    assert fallback_render_clients == [render_client]
     assert len(p_client.requests) == 1
     assert scheduler.select_and_allocate.await_count == 2
     await router._drain_release_tasks()
@@ -2822,6 +4027,8 @@ async def test_unified_pd_stream_resumes_on_hybrid_with_token_replay_after_commi
         scheduler=scheduler,
         request_manager=RequestManager(config),
     )
+    render_session = MagicMock()
+    router._streaming_render_session = render_session
     p_client = _NativeHandoffPrefillClient("prefill")
     d_client = _SequenceStreamClient(
         "decode",
@@ -2859,6 +4066,9 @@ async def test_unified_pd_stream_resumes_on_hybrid_with_token_replay_after_commi
     assert b'"text":"B"' in body
     assert len(fallback_calls) == 1
     assert fallback_calls[0]["is_resume"] is True
+    assert fallback_calls[0]["retry_plan"].prompt_token_ids == (1, 2, 10)
+    assert fallback_calls[0]["render_session"] is render_session
+    render_session.finish_attempt.assert_called_once_with(True)
     assert fallback_calls[0]["api"] == "v1/completions"
     assert fallback_calls[0]["req_data"]["prompt"] == [1, 2, 10]
     assert fallback_calls[0]["req_data"]["max_tokens"] == 7
@@ -2883,3 +4093,97 @@ def test_retry_plan_preserves_max_completion_tokens_precedence_for_completion_re
     assert "messages" not in decode_request
     assert "max_completion_tokens" not in decode_request
     assert decode_request["max_tokens"] == 7
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_create_attempt_releases_p_when_d_allocation_cancelled():
+    req_info = RequestInfo(
+        req_id="req-w1-cancel",
+        req_data={"model": "m", "prompt": "hi"},
+        api="v1/completions",
+        entry_api="v1/completions",
+        req_len=3,
+    )
+    config = _config()
+    scheduler = _Scheduler()
+    p_instance = scheduler.p
+    p_endpoint = next(iter(next(iter(p_instance.endpoints.values())).values()))
+
+    async def _select_and_allocate(role, req_info, **_kwargs):
+        if role == PDRole.ROLE_P:
+            return p_instance, p_endpoint, Workload(active_tokens=3)
+        raise asyncio.CancelledError()
+
+    scheduler.select_and_allocate = _select_and_allocate
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=scheduler,
+        request_manager=RequestManager(config),
+    )
+    router._pd_uses_trigger = False
+
+    with pytest.raises(asyncio.CancelledError):
+        await router._create_attempt(PDDispatchSession(req_info.req_id))
+
+    await asyncio.sleep(0)
+    scheduler.update_workload.assert_called()
+    params = scheduler.update_workload.call_args.args[0]
+    assert params.workload_change.active_tokens == -3
+    assert params.workload_action == WorkloadAction.RELEASE_TOKENS
+
+
+@pytest.mark.asyncio
+async def test_unified_pd_prepare_attempt_resource_rolls_back_when_bookkeeping_cancelled():
+    req_info = RequestInfo(
+        req_id="req-w2-cancel",
+        req_data={"model": "m", "prompt": "hi"},
+        api="v1/completions",
+        entry_api="v1/completions",
+        req_len=3,
+    )
+    config = _config()
+    scheduler = _Scheduler()
+    router = UnifiedPDRouter(
+        req_info,
+        config,
+        scheduler=scheduler,
+        request_manager=RequestManager(config),
+    )
+    router._request_manager.add_req_attempt_workload = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
+        await router._prepare_attempt_resource(PDRole.ROLE_P, 1)
+
+    scheduler.update_workload.assert_called_once()
+    params = scheduler.update_workload.call_args.args[0]
+    assert params.workload_change.active_tokens < 0
+
+
+@pytest.mark.asyncio
+async def test_runtime_guard_probe_does_not_retry_failed_decode_request(monkeypatch):
+    from motor.coordinator.fault_tolerance.probe.router_probe import InternalRouterProbe
+
+    config = _config()
+    config.exception_config.max_retry = 5
+    config.exception_config.transport_max_retry = 3
+    scheduler = _Scheduler()
+    manager = RequestManager(config)
+    prefill = _Client("prefill")
+    decode = _HTTPErrorClient("decode", 503, {"error": {"message": "unavailable"}})
+
+    @asynccontextmanager
+    async def client_for(_router, resource):
+        yield prefill if resource.instance.role == PDRole.ROLE_P else decode
+
+    monkeypatch.setattr(UnifiedPDRouter, "_client_for", client_for)
+    monkeypatch.setattr(
+        "motor.coordinator.router.dispatch.select_router_class", AsyncMock(return_value=UnifiedPDRouter)
+    )
+    probe = InternalRouterProbe(config, scheduler, manager)
+    outcome = await probe.run(
+        p_instance_id=None, d_instance_id=2, d_endpoint_id=2, model="m", max_attempts=1, timeout_seconds=1
+    )
+    assert outcome.failures == 1
+    assert len(decode.requests) == 1
+    assert config.exception_config.transport_retry_limit == 3

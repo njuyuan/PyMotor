@@ -42,7 +42,7 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
 Controller 侧:
   FaultManager (核心)
   ├── 硬件故障: ResourceMonitor → ConfigMap → _handle_fault_info_update()
-  ├── 软件故障: NodeManager/FaultReporter → HTTP API → report_software_fault()
+  ├── 软件故障: NodeManager/EngineFtManager → HTTP API → report_software_fault()
   ├── 故障评估: _refresh_instance_fault_level() → 综合硬件+软件故障等级
   ├── 策略中心: _ft_strategy_center() → 按 fault_level 生成/管理恢复策略
   ├── 节点交换: _swap_node_ownership() → 跨 job 实例间节点所有权交换
@@ -53,11 +53,11 @@ Controller 侧:
   └── Coordinator: 请求异常、熔断、实例隔离与恢复探测
 
 NodeManager 侧:
-  FaultReporter (Daemon 持有)
+  EngineFtManager (Daemon 持有)
   ├── HTTP 轮询 → GET {endpoint.business_port}/fault_tolerance/status (vLLM FT API)
   ├── 状态去重 → 仅上报 dead/unhealthy 变更
   ├── 连续 max_poll_failures 次轮询失败 → 按 dead 上报
-  ├── 引擎重拉期间由 Daemon 暂停/恢复（重拉后清空轮询状态重起启动宽限）
+  ├── 引擎重拉期间由 Daemon 暂停/恢复（重拉后清空轮询状态启动宽限）
   └── HTTP POST → Controller /controller/report_software_fault
 ```
 
@@ -66,13 +66,13 @@ NodeManager 侧:
 | 层级 | 来源 | 目标态要求 |
 |---|---|---|
 | 通用基线 | 原生进程状态、`/health`、请求 transport/5xx/协议异常、Coordinator 熔断、ConfigMap、Node Watch | 所有原生引擎部署必须保留 |
-| 引擎扩展 | vLLM `/fault_tolerance/status` | 启用 FaultReporter 时，目标引擎必须提供该 HTTP 接口 |
+| 引擎扩展 | vLLM `/fault_tolerance/status` | 启用 EngineFtManager 时，目标引擎必须提供该 HTTP 接口 |
 
 ## 原生引擎故障上报链路（端到端）
 
 ```text
-vllm EngineCore 异常 → 引擎状态变为 unhealthy/dead
-  → (HTTP) FaultReporter 轮询 GET /fault_tolerance/status (每 poll_interval_sec)
+vLLM EngineCore 异常 → 引擎状态变为 unhealthy/dead
+  → (HTTP) EngineFtManager 轮询 GET /fault_tolerance/status (每 poll_interval_sec)
     → 解析 engines[] 状态 → 去重后 (仅上报状态变更)
       → _send_fault_to_controller() 注入 pod_ip
         → ControllerApiClient.report_software_fault()
@@ -111,7 +111,7 @@ class FaultInfo(BaseModel):
 
 #### OriginFaultLevel → FaultLevel 静态映射
 
-`OriginFaultLevel` 是 mind-cluster 上游 ConfigMap 中的故障处理策略字符串，通过 `map_fault_level()` 映射为 MindIE Motor 内部的 `FaultLevel`：
+`OriginFaultLevel` 是 MindCluster 上游 ConfigMap 中的故障处理策略字符串，通过 `map_fault_level()` 映射为 MindIE Motor 内部的 `FaultLevel`：
 
 | OriginFaultLevel | FaultLevel | 语义 |
 |---|---|---|
@@ -122,11 +122,12 @@ class FaultInfo(BaseModel):
 | `FreeRestartNPU` | **L4** | 空闲时重启 NPU |
 | `RestartNPU` | **L5** | 立即重启 NPU → 触发实例隔离 |
 | `SeparateNPU` | **L6** | 隔离 NPU（致命）→ 触发实例隔离 |
+| `SeparateDPU` | **L6** | 隔离 DPU，与 `SeparateNPU` 相同 → 触发实例隔离 |
 | `PreSeparateNPU` | **L6** (静态) | 预隔离 NPU，**运行时动态降级**（见下文） |
 
 #### PreSeparateNPU 动态等级调整
 
-`PreSeparateNPU` 在 mind-cluster 中表示 NPU 进入预警状态（节点状态 `PreSeparate`，不同于 `UnHealthy`）：不给该 NPU 调度新任务，但现有任务可继续运行。因此 MindIE Motor 采用**运行时动态判定**而非静态映射：
+`PreSeparateNPU` 在 MindCluster 中表示 NPU 进入预警状态（节点状态 `PreSeparate`，不同于 `UnHealthy`）：不给该 NPU 调度新任务，但现有任务可继续运行。因此 MindIE Motor 采用**运行时动态判定**而非静态映射：
 
 ```text
 PreSeparateNPU 故障感知
@@ -144,7 +145,7 @@ PreSeparateNPU 故障感知
 - **ConfigMap 更新时** (`_handle_fault_info_update`)：首次接收故障即判定
 - **故障等级刷新时** (`_refresh_instance_fault_level`)：重新评估，覆盖"实例离开节点后无 ConfigMap 变更"的场景
 
-软件故障等级映射: `DEAD(1) → L2 (ENGINE_DEAD)`, `UNHEALTHY(2) → L2 (ENGINE_UNHEALTHY)`。软件故障会更新实例的 fault_level，但目前不触发自动恢复策略。
+软件故障等级映射: `DEAD(1) → L2 (ENGINE_DEAD)`, `UNHEALTHY(2) → L2 (ENGINE_UNHEALTHY)`。软件故障更新实例 fault_level，并由统一恢复规划器根据 DP 状态和功能开关选择快恢、缩容、重拉或重配置。
 
 ### NodeMetadata
 
@@ -177,11 +178,8 @@ class InstanceMetadata(BaseModel):
     lock: threading.Lock              # 互斥锁 (不可序列化)
 ```
 
-`strategy_fault_level` 用于：
-
-- **策略降级保护**: 新故障等级 < 当前策略等级时忽略
-- **同级去重**: 同等级不切换策略，避免 L2 内多策略互相抖动
-- **清理范围**: 策略完成后清除所有软件故障
+`strategy_fault_level` 记录当前策略启动时的故障等级，用于完成日志与状态清理。
+策略运行期间不抢占，新故障证据留待完成后重新规划；成功后清除软件故障并重新评估。
 
 ## 节点所有权交换
 
@@ -209,16 +207,14 @@ P2: job_name="prefill-2"    D2: job_name="decode-2"
 
 ### 交换流程
 
-在 `_add_new_instance_with_nodes` 中完成分类后，调用 `_swap_node_ownership`:
+在 `_add_new_instance_with_nodes` 中完成分类后，调用 `_swap_node_ownership`：
 
-```text
-1. [调用方] 遍历 self.nodes，将外来源节点和孤儿节点分别收集
-2. [调用方] foreign_nodes: node.job_name != new_job_name（被换入的节点）
-3. [调用方] orphaned_nodes: node.job_name == new_job_name 且不在新实例中（被换出的节点）
-4. [_swap_node_ownership] 等量配对: foreign.instance_id/job_name ↔ orphaned.instance_id/job_name
-5. [_swap_node_ownership] 剩余外来源: 单边接管（扩容场景）
-6. [_swap_node_ownership] 剩余孤儿: 保留原值，等对方实例认领
-```
+1. [调用方] 遍历 self.nodes，将外来源节点和孤儿节点分别收集。
+2. [调用方] foreign_nodes: node.job_name != new_job_name（被换入的节点）。
+3. [调用方] orphaned_nodes: node.job_name == new_job_name 且不在新实例中（被换出的节点）。
+4. [_swap_node_ownership] 等量配对: foreign.instance_id/job_name ↔ orphaned.instance_id/job_name。
+5. [_swap_node_ownership] 剩余外来源: 单边接管（扩容场景）。
+6. [_swap_node_ownership] 剩余孤儿: 保留原值，等对方实例认领。
 
 ### 场景示例
 
@@ -235,7 +231,7 @@ D1(id=6, job="decode-1"): d1_1, d1_2, d1_3(L6故障), d1_4(L6故障)
 D2(id=7, job="decode-2"): d2_1, d2_2, d2_3(L6故障), d2_4
 ```
 
-**Step 1 — 故障触发**: D1 故障 2 个节点, D2 故障 1 个节点。均触发 L6 → `scale_p2d`。
+**Step 1 — 故障触发**: D1 故障 2 个节点，D2 故障 1 个节点，均触发 L6 → `scale_p2d`。
 
 - D1 需要释放 2 个 Prefill 实例 → 选中 P1、P2
 - D2 需要释放 1 个 Prefill 实例 → 选中 P3
@@ -256,7 +252,7 @@ P5'(id=14, job="prefill-5"): p_5                       (未参与交换)
 
 **Step 3 — D1'(id=8, job="decode-1") 的 INITIAL 处理**:
 
-遍历节点 `{d1_1, d1_2, p_1, p_2}`:
+遍历节点 `{d1_1, d1_2, p_1, p_2}`：
 
 ```text
 d1_1: node.job_name = "decode-1" → 同 job ✓
@@ -292,7 +288,7 @@ p_5:  job_name = "prefill-5" → 跳过
 
 **Step 4 — D2'(id=9, job="decode-2") 的 INITIAL 处理**:
 
-遍历 `{d2_1, d2_2, d2_4, p_3}`:
+遍历 `{d2_1, d2_2, d2_4, p_3}`：
 
 ```text
 d2_1, d2_2, d2_4: node.job_name = "decode-2" → 同 job ✓
@@ -315,15 +311,15 @@ p_4, p_5: prefill → 跳过
 
 交换: `d2_3(inst=7) ↔ p_3(inst=3)`
 
-**Step 5 — P1'(id=10, job="prefill-1") 的 INITIAL 处理**:
+**Step 5 — P1'(id=10, job="prefill-1") 的 INITIAL 处理**：
 
-遍历 `{d1_3}`:
+遍历 `{d1_3}`：
 
 ```text
 d1_3: 当前 job_name = "prefill-1" (已被 D1' 的 swap 更新) → 同 job ✓
 ```
 
-没有外来源，直接更新 `instance_id = 10`。P2', P3' 同理。
+没有外来源，直接更新 `instance_id = 10`。P2'、P3' 同理。
 
 **最终状态**:
 
@@ -338,11 +334,11 @@ self.nodes:
   p_5: inst=14                    (P5')
 ```
 
-- D1 的 L6 故障跟随 `d1_3`, `d1_4` → P1', P2'，不再触发 D1 的策略
+- D1 的 L6 故障跟随 `d1_3`、`d1_4` → P1'、P2'，不再触发 D1 的策略
 - D2 的 L6 故障跟随 `d2_3` → P3'，不再触发 D2 的策略
 - 整个过程**与 INSTANCE_INITIAL 到达顺序无关**：唯一 `job_name` 天然保证每个实例的孤儿搜索只命中自己的节点
 
-### 边界情况: 一方延迟超过 20 分钟
+### 边界情况：一方延迟超过 20 分钟
 
 如果 `d1_3` 的硬件故障需要超过 20 分钟才能恢复，旧 P1(id=1) 从 InstanceManager 中删除。届时 P1' 创建时：
 
@@ -362,25 +358,20 @@ d1_3: job_name="" (旧节点无 job_name) → 跳过外来源检测 (node_job �
 
 ## 策略中心核心逻辑
 
-`_process_instance_strategy()` 按 fault_level 比较决定策略行为：
+`_build_recovery_context()` 共用 120 秒软件状态收集窗口：全 UNHEALTHY 选择快恢；至少一个 DEAD 且其余存活 DP 全 UNHEALTHY 选择缩容；超时未收齐则重配置。策略执行前只做一次实时校验，不重复等待。`_process_instance_strategy()` 通过统一恢复规划器选择策略。一轮恢复执行期间保留新证据，等待当前策略结束后再评估，避免重叠恢复。
 
-| 条件 | 行为 | 说明 |
-|---|---|---|
-| `new_level > current_level` | **升级** | 停止旧策略，启动新策略 |
-| `new_level == current_level` | **同级保持** | 不切换，避免同类内策略抖动 |
-| `new_level < current_level` | **降级忽略** | 保护高优先级策略继续运行 |
-| 策略完成 | **清理** | 清除实例全部软件故障 → 重新评估故障等级 |
+规划器使用 `ScaleDownContext.hardware_fault_codes` 保存本实例当前硬件码集合，按 HBM（1801）、灵衢（00F1FEF5 / 08520003）、未命中专用码且无严重硬件阻断的 OOM 三类选择具体策略；1801 优先于灵衢码，其他非阻断告警不影响选择。三种分支的开关、下发参数和收尾矩阵见 [快恢策略](overview.md)。
 
-L2 策略按 fault_code 分发:
+- HBM 的清码阶段与引擎恢复独立，引擎恢复失败也执行清码；失败且清码成功时保存 `EngineRelaunchStrategy` 作为后续策略，否则重配置。
+- `_complete_finished_strategy()` 保留具体策略给出的失败后续动作；即使故障等级已恢复 HEALTHY，也必须完成 HBM 失败后的重拉或重配置。
+- 成功时只确认本次绑定的硬件故障身份，清理软件故障，再重新评估路由；迟到硬件仍保留，执行下发和收尾会复核其是否与当前分支兼容。
+- L4–L6 严重硬件故障、DEAD 和缩容继续走原有处理。
 
-- 软件故障（`ENGINE_DEAD`, `ENGINE_UNHEALTHY`）→ 暂不实现自动恢复，仅更新实例故障等级
-- 白名单硬件码 `0x00F1FEF5`, `0x08520003` → TokenReinferenceStrategy
-- PreSeparateNPU 动态降级到 L2（有活跃业务）→ 走 L2 正常分发
-- 其它 → None
+L4/L5 → Decode → ScaleP2DStrategy
 
-L4/L5/L6 → 根据实例角色 (decode) → ScaleP2DStrategy
+L6 → A2 隔离码集合的 Prefill / Decode / 多 Pod union → NmSuicideStrategy；其他 Decode L6 → ScaleP2DStrategy。
 
-> **注意**: PreSeparateNPU 在无活跃业务时，故障在 Step 2（故障评估流程）被排除，不会到达 L6 的策略分发 —— 因此不会触发 ScaleP2D。
+> **注意**: 非 A2 的 PreSeparateNPU 在仍有活跃业务时会被动态降到 L2。A2 隔离码集合（`A2_PD_ISOLATION_FAULT_CODES`，当前仅 `0x81078603`）保持 L6，按实例占用的 NPU 归属隔离（无 `device_id` 的实例 fail-closed，不隔离），再走 NmSuicide。单 Pod union 仍降 L2。非隔离码 / 非 A2 的 Prefill L6 策略层仍为空操作。
 
 ### 策略与故障解耦
 
@@ -430,16 +421,16 @@ L4/L5/L6 → 根据实例角色 (decode) → ScaleP2DStrategy
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `enable_fault_tolerance` | bool | 是否启用故障容错。默认: `true` |
-| `strategy_center_check_interval` | int | 策略中心检查间隔(秒)。默认: `1` |
-| `enable_scale_p2d` | bool | 是否启用 Scale P2D 策略。默认: `true` |
-| `enable_token_reinference` | bool | 是否启用 Token Reinference 策略。默认: `true` |
+| enable_fault_tolerance | bool | 是否启用故障容错。默认: `true` |
+| strategy_center_check_interval | int | 策略中心检查间隔(秒)。默认: `1` |
+| enable_scale_p2d | bool | 是否启用 ScaleP2D 策略。默认: `true` |
+| enable_fast_recovery | bool | 快恢总开关，开启后由分支开关决定策略。默认: `false` |
 
 ### NodeManager 侧 (FaultToleranceConfig)
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `enable_fault_tolerance` | bool | 显式启用故障上报线程；引擎 user config 检测到 FT 时自动启用。默认: `false` |
-| `poll_interval_sec` | float | 轮询引擎 FT 状态接口的间隔 (秒)。默认: `5.0` |
-| `poll_timeout_sec` | float | 单次轮询的 HTTP 超时 (秒)。默认: `5.0` |
-| `max_poll_failures` | int | 连续轮询失败阈值，达到后按 `dead` 上报。默认: `3` |
+| enable_fault_tolerance | bool | 显式启用故障上报线程；引擎 user config 检测到 FT 时自动启用。默认: false |
+| poll_interval_sec | float | 轮询引擎 FT 状态接口的间隔 (秒)。默认: 1.0 |
+| poll_timeout_sec | float | 单次轮询的 HTTP 超时 (秒)。默认: 5.0 |
+| max_poll_failures | int | 连续轮询失败阈值，达到后按 `dead` 上报。默认: 3 |

@@ -1,6 +1,8 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
-# MindIE is licensed under Mulan PSL v2.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
@@ -101,10 +103,13 @@ _VLLM_METRIC_REGISTRY: dict[str, MetricSemanticConfig] = {
         semantic=MetricSemantic.HISTOGRAM_LATENCY,
         metadata={"quantiles": [0.5, 0.95, 0.99]},
     ),
-    # -- Other histograms (no quantile metadata → no quantile output) --------
+    # -- Prefill-side latency histogram (quantiles scoped to prefill) ----------
     "vllm:request_prefill_time_seconds": MetricSemanticConfig(
         semantic=MetricSemantic.HISTOGRAM_LATENCY,
+        role_scope="prefill",
+        metadata={"quantiles": [0.5, 0.95, 0.99]},
     ),
+    # -- Other histograms (no quantile metadata → no quantile output) ----------
     "vllm:request_decode_time_seconds": MetricSemanticConfig(
         semantic=MetricSemantic.HISTOGRAM_LATENCY,
     ),
@@ -222,6 +227,142 @@ _VLLM_METRIC_REGISTRY: dict[str, MetricSemanticConfig] = {
     ),
     "motor:generation_tokens_per_second": MetricSemanticConfig(
         semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:request_rate": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    # -- Coordinator-side (HPA capacity planning contract) --------------------
+    "motor:prefill_utilization": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:decode_utilization": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:prefill_replicas_required": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:decode_replicas_required": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:prefill_capacity_tps": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:decode_capacity_tps": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:prefill_demand_tps": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:decode_demand_tps": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:kv_demand_tokens": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:capacity_calibrated": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:pd_ratio_current": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:pd_ratio_suggested": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:coordinator_requests_received_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_requests_admitted_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_requests_rejected_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_requests_completed_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_requests_in_flight": MetricSemanticConfig(
+        semantic=MetricSemantic.STATE_GAUGE,
+    ),
+    "motor:coordinator_requests_queued": MetricSemanticConfig(
+        semantic=MetricSemantic.QUEUE_GAUGE,
+    ),
+    "motor:coordinator_requests_executing": MetricSemanticConfig(
+        semantic=MetricSemantic.STATE_GAUGE,
+    ),
+    "motor:coordinator_requests_terminal_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_request_receive_rate": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:coordinator_request_admit_rate": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:coordinator_request_reject_rate": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:coordinator_request_complete_rate": MetricSemanticConfig(
+        semantic=MetricSemantic.METADATA_GAUGE,
+    ),
+    "motor:coordinator_request_queue_duration_seconds": MetricSemanticConfig(
+        semantic=MetricSemantic.HISTOGRAM_LATENCY,
+    ),
+    "motor:coordinator_request_duration_seconds": MetricSemanticConfig(
+        semantic=MetricSemantic.HISTOGRAM_LATENCY,
+    ),
+    "motor:coordinator_request_attempts_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_request_retries_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_request_retry_recovered_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_request_retry_duration_seconds": MetricSemanticConfig(
+        semantic=MetricSemantic.HISTOGRAM_LATENCY,
+    ),
+    "motor:coordinator_resource_release_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_resource_release_retries_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:coordinator_resource_release_duration_seconds": MetricSemanticConfig(
+        semantic=MetricSemantic.HISTOGRAM_LATENCY,
+    ),
+    "motor:scheduler_select_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:scheduler_select_duration_seconds": MetricSemanticConfig(
+        semantic=MetricSemantic.HISTOGRAM_LATENCY,
+    ),
+    "motor:scheduler_allocate_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:scheduler_allocate_duration_seconds": MetricSemanticConfig(
+        semantic=MetricSemantic.HISTOGRAM_LATENCY,
+    ),
+    "motor:scheduler_degradation_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:scheduler_degradation_duration_seconds": MetricSemanticConfig(
+        semantic=MetricSemantic.HISTOGRAM_LATENCY,
+    ),
+    "motor:kv_cache_miss_attribution_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:kv_cache_predicted_cached_tokens_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:kv_cache_actual_cached_tokens_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:kv_cache_actual_recompute_tokens_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
+    ),
+    "motor:kv_conductor_query_timeouts_total": MetricSemanticConfig(
+        semantic=MetricSemantic.COUNTER,
     ),
 }
 

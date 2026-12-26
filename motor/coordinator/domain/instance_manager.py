@@ -1,6 +1,8 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
-# MindIE is licensed under Mulan PSL v2.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
@@ -32,7 +34,9 @@ class InstanceIdConflictError(ValueError):
     """Raised when an instance ID is already owned by a different instance identity."""
 
 
-def _endpoint_identity(instance: Instance) -> tuple[tuple[str, int, str, str, int | None, bool], ...]:
+def _endpoint_identity(
+    instance: Instance,
+) -> tuple[tuple[str, int, str, str, int | None, int | None, int | None, bool], ...]:
     """Return stable endpoint structural fields, excluding runtime health and workload state."""
     return tuple(
         sorted(
@@ -42,12 +46,25 @@ def _endpoint_identity(instance: Instance) -> tuple[tuple[str, int, str, str, in
                 endpoint.ip,
                 str(endpoint.business_port),
                 endpoint.bootstrap_port,
+                endpoint.kv_events_port,
+                endpoint.kv_replay_port,
                 endpoint.headless,
             )
             for pod_ip, pod_endpoints in (instance.endpoints or {}).items()
             for endpoint in (pod_endpoints or {}).values()
         )
     )
+
+
+def _update_recovery_policy(existing: Instance, new: Instance) -> bool:
+    """Publish policy-only changes without resetting endpoint workload or circuit state."""
+    changed = False
+    for name in ("recovery_paused", "cancel_inflight"):
+        value = getattr(new, name)
+        if getattr(existing, name) != value:
+            setattr(existing, name, value)
+            changed = True
+    return changed
 
 
 def _same_add_identity(existing: Instance, new: Instance) -> bool:
@@ -223,6 +240,15 @@ class InstanceManager:
                 *self._paused_pool.values(),
             ]
 
+    def get_tracked_instance_pool(self, instance_id: int) -> str | None:
+        if instance_id in self._available_pool:
+            return "available"
+        if instance_id in self._unavailable_pool:
+            return "unavailable"
+        if instance_id in self._paused_pool:
+            return "paused"
+        return None
+
     async def validate_refresh_instances(self, event_type: EventType, instances: list[Instance]) -> None:
         """Validate an instance refresh without modifying pools."""
         async with self._lock:
@@ -293,7 +319,6 @@ class InstanceManager:
     def get_endpoint_workload_sync(self, instance_id: int, endpoint_id: int) -> tuple[PDRole | None, Workload | None]:
         """
         Get role and workload for endpoint by instance_id and endpoint_id.
-        Used by WorkloadSharedMemoryWriter.write_single_entry for incremental write.
 
         Returns:
             (role, workload): (instance.role, endpoint.workload) if found;
@@ -318,7 +343,6 @@ class InstanceManager:
     async def get_endpoint_workload(self, instance_id: int, endpoint_id: int) -> tuple[PDRole | None, Workload | None]:
         """
         Get role and workload for endpoint by instance_id and endpoint_id.
-        Used by WorkloadSharedMemoryWriter.write_single_entry for incremental write.
 
         Returns:
             (role, workload): (instance.role, endpoint.workload) if found;
@@ -392,8 +416,15 @@ class InstanceManager:
                 self._unavailable_pool[instance_id] = instance
                 logger.info("Instance ID %s updated to unavailable successfully", instance_id)
 
-    async def refresh_instances(self, event_type: EventType, instances: list[Instance]) -> bool:
-        """Apply instance refresh; return True if pools were modified (for Scheduler notify)."""
+    async def refresh_instances(self, event_type: EventType, instances: list[Instance]) -> tuple[bool, list[int]]:
+        """Apply instance refresh.
+
+        Returns:
+            (changed, set_removed_ids): ``set_removed_ids`` is non-empty only for SET — instance
+            IDs **absent from the SET payload** that were removed from pools (true delete; not
+            same-id structural refresh or unavailable/paused → available moves).
+        """
+        set_removed_ids: list[int] = []
         async with self._lock:
             self._validate_refresh_instances(event_type, instances)
             # Log instance change summary: event type, count, and instance ids
@@ -411,8 +442,8 @@ class InstanceManager:
                 result = self._delete_instances(instances)
                 self._register_kv_instance(instances, False)
             elif event_type == EventType.SET:
-                result = self._apply_set_diff(instances)
-                # The _register_kv_instance function is called in _add_instances.
+                result, set_removed_ids = self._apply_set_diff(instances)
+                # The _register_kv_instance function is called in _apply_set_diff / _add_instances.
             elif event_type == EventType.PAUSE:
                 result = self._pause_instances(instances)
             elif event_type == EventType.RESUME:
@@ -427,7 +458,7 @@ class InstanceManager:
                 len(self._decode_pool),
                 len(self._hybrid_pool),
             )
-            return result
+            return result, set_removed_ids
 
     def _find_available_pool(self, instance_id: int) -> dict[int, Instance] | None:
         # This is a private method that should only be called within locked contexts
@@ -450,11 +481,56 @@ class InstanceManager:
         if len(instance_ids) != len(set(instance_ids)):
             raise ValueError("duplicate instance IDs in one request")
 
+        if event_type in (EventType.ADD, EventType.SET, EventType.RESUME):
+            # Reject unmappable roles up front. The role is otherwise resolved in
+            # _add_instance_to_available_pool, i.e. while the list is being applied, so a
+            # single bad entry used to leave the earlier entries of the same request in
+            # the pools while the caller only saw a bare 400. RESUME re-inserts into a role
+            # pool as well, so it takes part in the same all-or-nothing check.
+            for instance in instances:
+                self._resolve_refresh_role(instance)
+
         if event_type == EventType.ADD:
+            # ADD final topology = untouched pools + this batch. Same-ID updates replace
+            # the old instance, so the replaced engine must not count toward the final set.
+            replaced_ids: set[int] = set()
             for instance in instances:
                 existing = self._find_instance_by_id(instance.id)
-                if existing is not None and not _same_add_identity(existing, instance):
-                    raise InstanceIdConflictError(f"instance ID {instance.id} already belongs to another instance")
+                if existing is not None:
+                    if not _same_add_identity(existing, instance):
+                        raise InstanceIdConflictError(f"instance ID {instance.id} already belongs to another instance")
+                    replaced_ids.add(instance.id)
+            # P/D pairing requires both engines to match (dispatch.py pairs only same-engine
+            # instances), so the final pool must contain at most one engine family.
+            final_engines = {
+                str(getattr(existing, "engine_type", "") or "").strip().lower()
+                for pool in (self._available_pool, self._unavailable_pool, self._paused_pool)
+                for instance_id, existing in pool.items()
+                if instance_id not in replaced_ids and str(getattr(existing, "engine_type", "") or "").strip()
+            }
+            final_engines.update(
+                str(getattr(instance, "engine_type", "") or "").strip().lower()
+                for instance in instances
+                if str(getattr(instance, "engine_type", "") or "").strip()
+            )
+            if len(final_engines) > 1:
+                raise ValueError(
+                    f"cannot add instances: final pool would contain engine_type={sorted(final_engines)}; "
+                    "P/D pairing requires a single engine family"
+                )
+        elif event_type == EventType.SET:
+            # SET replaces the whole snapshot. Validate only the incoming snapshot so an
+            # entire pool may switch from one engine family to another.
+            set_engines = {
+                str(getattr(instance, "engine_type", "") or "").strip().lower()
+                for instance in instances
+                if str(getattr(instance, "engine_type", "") or "").strip()
+            }
+            if len(set_engines) > 1:
+                raise ValueError(
+                    f"cannot set a snapshot containing mixed engine_type={sorted(set_engines)}; "
+                    "P/D pairing requires a single engine family"
+                )
         elif event_type == EventType.DEL:
             for instance in instances:
                 existing = self._find_instance_by_id(instance.id)
@@ -462,6 +538,21 @@ class InstanceManager:
                     continue
                 if not _same_delete_identity(existing, instance):
                     raise InstanceIdConflictError(f"instance ID {instance.id} does not match the registered instance")
+
+    def _resolve_refresh_role(self, instance: Instance) -> PDRole:
+        """Resolve a submitted role to a role-pool key, failing with the offending instance ID.
+
+        ``_role_to_pdrole`` returns non-``str`` values unchanged, so a value that never came from
+        JSON (e.g. ``None``) would otherwise slip through to ``_add_instance_to_available_pool``,
+        which only logs ``Unknown role`` and reports success to the caller.
+        """
+        try:
+            role = _role_to_pdrole(instance.role)
+        except ValueError as exc:
+            raise ValueError(f"instance ID {instance.id} has an invalid role {instance.role!r}: {exc}") from exc
+        if not isinstance(role, PDRole) or role not in self._available_role_pools:
+            raise ValueError(f"instance ID {instance.id} has an invalid role {instance.role!r}")
+        return role
 
     def _register_kv_instance(self, instances: list[Instance], is_register: bool = True) -> None:
         """Only the Mgmt process registers KV instances (Scheduler/Obs are mirrors)."""
@@ -506,6 +597,8 @@ class InstanceManager:
             if existing_by_id is not None:
                 if not _same_add_identity(existing_by_id, instance):
                     raise InstanceIdConflictError(f"instance ID {instance.id} already belongs to another instance")
+                if _update_recovery_policy(existing_by_id, instance):
+                    modified = True
                 logger.warning(
                     "Instance ID %d (role: %s, job_name: %s) already exists in instance pool, cannot add again",
                     instance.id,
@@ -635,13 +728,22 @@ class InstanceManager:
         if existing_nms != new_nms:
             return True
 
-        # Compare endpoints structurally: (pod_ip, endpoint_id, ip, business_port).
+        # Compare endpoints structurally: (pod_ip, endpoint_id, ip, business_port, kv_events_port,
+        # kv_replay_port, bootstrap_port).
         # Runtime fields (workload, hb_timestamp, status) are ignored.
         def _ep_sig(eps: dict[str, dict[int, object]] | None) -> set[tuple]:
             if not eps:
                 return set()
             return {
-                (pod_ip, ep.id, ep.ip, ep.business_port)
+                (
+                    pod_ip,
+                    ep.id,
+                    ep.ip,
+                    ep.business_port,
+                    ep.kv_events_port,
+                    ep.kv_replay_port,
+                    getattr(ep, "bootstrap_port", None),
+                )
                 for pod_ip, pod_eps in eps.items()
                 for ep in (pod_eps or {}).values()
             }
@@ -711,18 +813,76 @@ class InstanceManager:
 
         return (to_add, to_remove)
 
-    def _apply_set_diff(self, instances: list[Instance]) -> bool:
-        """Apply SET as diff: delete removed, add new; return True if any change."""
+    def _apply_set_diff(self, instances: list[Instance]) -> tuple[bool, list[int]]:
+        """Apply SET as diff: delete removed, add new."""
+        pause_changed = False
+        for instance in instances:
+            existing = self._find_instance_by_id(instance.id)
+            if existing is not None and _update_recovery_policy(existing, instance):
+                pause_changed = True
         to_add, to_remove = self._compute_set_diff(instances)
+        new_ids = {inst.id for inst in instances}
+        # CB cleanup applies only to ids dropped from the Controller snapshot, not in-place refresh.
+        removed_ids = [inst.id for inst in to_remove if inst.id not in new_ids]
         if not to_remove and not to_add:
             logger.debug("SET: no diff, instance set unchanged")
-            return False
+            return pause_changed, removed_ids
+        replacements = {instance.id: instance for instance in to_add}
+        in_place = []
+        for old in to_remove:
+            new = replacements.get(old.id)
+            if (
+                new is not None
+                and old.id in self._available_pool
+                and old.job_name == new.job_name
+                and old.role == new.role
+                and not self._instance_needs_update(old, new.model_copy(update={"endpoints": old.endpoints}))
+            ):
+                # Keep the instance and survivor endpoint objects: active requests and
+                # token release still refer to these objects during a topology update.
+                previous = {ep.id: ep for ep in old.get_all_endpoints(True)}
+                endpoints = {}
+                for pod_ip, pod_endpoints in new.endpoints.items():
+                    endpoints[pod_ip] = {}
+                    for key, endpoint in pod_endpoints.items():
+                        prior = previous.get(endpoint.id)
+                        endpoints[pod_ip][key] = (
+                            prior
+                            if prior is not None
+                            and (
+                                prior.ip,
+                                prior.business_port,
+                                prior.kv_events_port,
+                                prior.kv_replay_port,
+                                prior.bootstrap_port,
+                                prior.headless,
+                            )
+                            == (
+                                endpoint.ip,
+                                endpoint.business_port,
+                                endpoint.kv_events_port,
+                                endpoint.kv_replay_port,
+                                endpoint.bootstrap_port,
+                                endpoint.headless,
+                            )
+                            else endpoint
+                        )
+                self._register_kv_instance([old], False)
+                old.endpoints = endpoints
+                old.invalidate_endpoints_cache()
+                _update_recovery_policy(old, new)
+                self._endpoint_id_cache.pop(old.id, None)
+                self._register_kv_instance([old])
+                in_place.append(old.id)
+        to_remove = [instance for instance in to_remove if instance.id not in in_place]
+        to_add = [instance for instance in to_add if instance.id not in in_place]
         if to_remove:
             logger.info("SET: removing %d instance(s), adding %d", len(to_remove), len(to_add))
             self._delete_instances(to_remove)
+            self._register_kv_instance(to_remove, False)
         if to_add:
             self._add_instances(to_add)
-        return True
+        return True, removed_ids
 
     def _pause_instances(self, instances: list[Instance]) -> bool:
         """Move instances from available pool to paused pool.
@@ -761,9 +921,15 @@ class InstanceManager:
             if instance.id not in self._paused_pool:
                 logger.warning("Instance ID %d not in paused pool, cannot resume", instance.id)
                 continue
-            del self._paused_pool[instance.id]
+            paused = self._paused_pool.pop(instance.id)
             if not self._add_instance_to_available_pool(instance):
-                logger.error("Failed to add instance ID %d back to available pool", instance.id)
+                # Never drop an instance out of every pool: put the paused entry back so the
+                # caller can retry instead of ending up with an instance that no pool tracks.
+                self._paused_pool[instance.id] = paused
+                logger.error(
+                    "Failed to add instance ID %d back to available pool, restored it to paused pool",
+                    instance.id,
+                )
                 continue
             modified = True
             logger.info(

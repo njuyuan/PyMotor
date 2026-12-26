@@ -10,7 +10,7 @@
 
 [package]
 name = "kv-conductor"
-description = "KV Conductor - Radix tree based KV cache indexer for MindIE-PyMotor"
+description = "KV Conductor - Radix tree based KV cache indexer for MindIE-Motor"
 version = "0.1.0"
 edition = "2021"
 authors = ["MindIE Team"]
@@ -45,3 +45,6 @@ tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rstest = "0.18"
 serde-transcode = "1.1.1"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

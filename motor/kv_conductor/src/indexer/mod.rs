@@ -40,8 +40,12 @@ use serde::Serialize;
 use crate::concurrent_tree::{ConcurrentRadixTree, PrefixMatch, WorkerLookup};
 use crate::error::KvConductorError;
 use crate::hashing::compute_block_hash_for_seq;
-use crate::lower_tier::{ContiguousHit, LowerTierContinuation, LowerTierIndexer};
+use crate::identity::{CacheIdentity, IdentityConfig};
+use crate::lower_tier::{ContiguousHit, GlobalWalkResult, LowerTierContinuation, LowerTierIndexer};
+use crate::metrics::QueryObservation;
 use crate::protocols::*;
+
+mod root_identity;
 
 /// TTL for stale pending pool entries (60 seconds).
 const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -76,6 +80,77 @@ struct MediumEnds {
     npu: u32,
     cpu: u32,
     disk: u32,
+    /// Last sequence hash at the local CPU/Disk coverage end. The global walk
+    /// resumes from here instead of re-walking the locally covered prefix.
+    cpu_last: Option<SequenceBlockHash>,
+    disk_last: Option<SequenceBlockHash>,
+    /// Pool-global absolute coverage ends, ignoring worker ownership. These
+    /// include blocks stored by other nodes of the same shared pool.
+    cpu_global: u32,
+    disk_global: u32,
+    /// When global coverage is enabled (`include_global = true`), exact count
+    /// of blocks owned locally by this DP inside the valid pool-global
+    /// continuous prefix (`[npu, cpu_global)` for CPU; non-overlapping local
+    /// contiguous Disk in `[npu, min(disk_end, disk_base))` plus locally owned
+    /// Disk blocks in `[disk_base, disk_global)` for Disk). `None` when
+    /// `include_global = false`.
+    cpu_local_in_global: Option<u32>,
+    disk_local_in_global: Option<u32>,
+}
+
+/// Tracks which walked chain won global coverage so local-in-global counts can
+/// be derived without re-walking `LowerTierIndexer`.
+enum GlobalChainSource {
+    /// Local contiguous prefix already covers `[0, end_pos)`.
+    LocalFull,
+    /// A single global walk (from root or an HBM/upstream breakpoint).
+    Walk(Arc<GlobalWalkResult>),
+    /// Local contiguous prefix `[0, local_end)` followed by a global tail walk.
+    LocalThenTail {
+        local_end: usize,
+        tail: Arc<GlobalWalkResult>,
+    },
+}
+
+impl GlobalChainSource {
+    /// Count blocks owned by `(instance_id, dp_rank)` in `[min_pos, max_pos)`.
+    fn count_in_range(
+        &self,
+        instance_id: &str,
+        dp_rank: DpRank,
+        min_pos: usize,
+        max_pos: usize,
+    ) -> usize {
+        if min_pos >= max_pos {
+            return 0;
+        }
+        match self {
+            Self::LocalFull => max_pos.saturating_sub(min_pos),
+            Self::Walk(walk) => walk.count_in_range(instance_id, dp_rank, min_pos, max_pos),
+            Self::LocalThenTail { local_end, tail } => {
+                let prefix_end = (*local_end).min(max_pos);
+                let prefix_local = prefix_end.saturating_sub(min_pos);
+                let tail_start = (*local_end).max(min_pos);
+                let tail_local = if tail_start < max_pos {
+                    tail.count_in_range(instance_id, dp_rank, tail_start, max_pos)
+                } else {
+                    0
+                };
+                prefix_local.saturating_add(tail_local)
+            }
+        }
+    }
+}
+
+/// Pool-root global coverage (blocks) shared by every DP.
+///
+/// Used as the Coordinator fallback for DPs that have no local entry in the
+/// query response: such a DP has no HBM/local breakpoint, so its global
+/// coverage is exactly the root walk.
+#[derive(Debug, Clone, Copy, Default)]
+struct PoolRootHits {
+    cpu: u32,
+    disk: u32,
 }
 
 /// Upstream-tier match breakpoint used to continue into the next lower tier.
@@ -89,12 +164,25 @@ struct TierBreakpoint {
     last_seq: SequenceBlockHash,
 }
 
+impl TierBreakpoint {
+    /// Continue only onto the same engine DP.
+    ///
+    /// HBM vs CPU/Disk differ in `medium` / `backend_id`, so identity is
+    /// `(instance_id, dp_rank)`. IpOnly replicas share the same CPU/Disk
+    /// edges across ranks; without this check another DP would resume at
+    /// this breakpoint and inflate exclusive `cpu_blocks` /
+    /// `disk_blocks` via absolute `end_pos`.
+    fn same_engine_dp(&self, worker: &WorkerKey) -> bool {
+        worker.instance_id == self.instance_id && worker.dp_rank == self.dp_rank
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Two-phase offload/pool matching protocol
 // ---------------------------------------------------------------------------
 
 /// Hash content shared by the timed offload and retained-content caches.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockContent {
     pub(crate) tokens_hash: u64,
     pub(crate) parent_hash: Option<u64>,
@@ -208,6 +296,7 @@ pub struct IndexerEntry {
     pub(crate) offload_pool_state: Arc<RwLock<OffloadPoolState>>,
 
     maintenance: CacheMaintenanceConfig,
+    identity_state: RwLock<root_identity::RootIdentityState>,
 }
 
 impl Default for IndexerEntry {
@@ -229,6 +318,7 @@ impl IndexerEntry {
             disk_tiers: Arc::new(LowerTierIndexer::new()),
             offload_pool_state: Arc::new(RwLock::new(OffloadPoolState::default())),
             maintenance,
+            identity_state: RwLock::new(root_identity::RootIdentityState::default()),
         }
     }
 
@@ -255,7 +345,9 @@ impl IndexerEntry {
     }
 
     pub fn find_matches_by_hash(&self, block_hashes: &[LocalBlockHash]) -> OverlapBlocks {
-        self.find_matches_with_coverage(block_hashes).0
+        // Diagnostic API returns only local overlap; do not pay for the global
+        // walk when the default service mode has it disabled.
+        self.find_matches_with_coverage(block_hashes, false, None).0
     }
 
     /// Query with per-DP absolute coverage ends per medium (in blocks).
@@ -266,13 +358,23 @@ impl IndexerEntry {
     fn find_matches_with_coverage(
         &self,
         block_hashes: &[LocalBlockHash],
-    ) -> (OverlapBlocks, FxHashMap<(String, DpRank), MediumEnds>) {
+        include_global: bool,
+        mut obs: Option<&mut QueryObservation>,
+    ) -> (
+        OverlapBlocks,
+        FxHashMap<(String, DpRank), MediumEnds>,
+        PoolRootHits,
+    ) {
         let mut overlap = OverlapBlocks::default();
         let mut medium_ends: FxHashMap<(String, DpRank), MediumEnds> = FxHashMap::default();
 
         // 1) HBM prefix match.
+        let t_hbm = std::time::Instant::now();
         let hbm: FxHashMap<WorkerKey, PrefixMatch> =
             self.hbm_tree.find_matches_detailed(block_hashes);
+        if let Some(o) = obs.as_mut() {
+            o.hbm_secs = t_hbm.elapsed().as_secs_f64();
+        }
         for (worker, m) in &hbm {
             if m.depth == 0 {
                 continue;
@@ -284,6 +386,7 @@ impl IndexerEntry {
                 worker.dp_rank,
                 StorageMedium::Npu,
                 m.depth,
+                m.last_seq_hash,
             );
         }
 
@@ -301,9 +404,11 @@ impl IndexerEntry {
             })
             .collect();
 
-        // 2) CPU: continue from HBM breakpoints; root walk runs for every
-        //    worker owning the first edge so longer lower-tier replicas are
-        //    never hidden by a shorter upstream hit.
+        // 2) CPU: continue from HBM breakpoints on the same
+        //    (instance_id, dp_rank); root walk runs for every worker owning
+        //    the first edge so longer lower-tier replicas are never hidden
+        //    by a shorter upstream hit.
+        let t_cpu = std::time::Instant::now();
         let cpu_hits = self.lower_tier_lookup(
             block_hashes,
             &hbm_breaks,
@@ -311,6 +416,9 @@ impl IndexerEntry {
             &mut overlap,
             &mut medium_ends,
         );
+        if let Some(o) = obs.as_mut() {
+            o.cpu_local_secs = t_cpu.elapsed().as_secs_f64();
+        }
 
         let cpu_breaks: Vec<TierBreakpoint> = cpu_hits
             .iter()
@@ -328,6 +436,7 @@ impl IndexerEntry {
         // 3) Disk: continue from max(HBM, CPU) per DP (CPU wins when it
         //    extends further — matches vLLM lookup: CPU then Disk after NPU).
         let disk_breaks = Self::merge_tier_breakpoints(&hbm_breaks, &cpu_breaks);
+        let t_disk = std::time::Instant::now();
         self.lower_tier_lookup(
             block_hashes,
             &disk_breaks,
@@ -335,8 +444,294 @@ impl IndexerEntry {
             &mut overlap,
             &mut medium_ends,
         );
+        if let Some(o) = obs.as_mut() {
+            o.disk_local_secs = t_disk.elapsed().as_secs_f64();
+        }
 
-        (overlap, medium_ends)
+        let t_global = std::time::Instant::now();
+        let pool_roots = if include_global {
+            self.annotate_global_coverage(block_hashes, &hbm_breaks, &mut medium_ends)
+        } else {
+            PoolRootHits::default()
+        };
+        if let Some(o) = obs.as_mut() {
+            o.global_secs = t_global.elapsed().as_secs_f64();
+        }
+        (overlap, medium_ends, pool_roots)
+    }
+
+    /// Annotate per-DP pool-global coverage and return the root-only hits.
+    ///
+    /// Local matching requires the querying DP to own every block. The global
+    /// view drops that requirement: an edge exists while *any* worker still
+    /// holds the block, which is exactly the shared-pool reachability the
+    /// engine's store connector sees. Per-DP continuation still starts from
+    /// that DP's HBM/CPU/local-Disk breakpoint, so a DP with a shorter local
+    /// prefix cannot borrow another DP's later breakpoint.
+    ///
+    /// The global walk resumes from the local coverage end whenever possible
+    /// (tail seeding): the locally covered prefix is already known, so only
+    /// the part beyond it is walked globally.
+    fn annotate_global_coverage(
+        &self,
+        block_hashes: &[LocalBlockHash],
+        hbm_breaks: &[TierBreakpoint],
+        medium_ends: &mut FxHashMap<(String, DpRank), MediumEnds>,
+    ) -> PoolRootHits {
+        let len = block_hashes.len();
+        let mut cpu_walker = self.cpu_tiers.global_walker(block_hashes);
+        let cpu_root_walk = cpu_walker.root();
+        let cpu_root = cpu_root_walk.hit;
+        let mut disk_walker = self.disk_tiers.global_walker(block_hashes);
+        let disk_root_walk = disk_walker.root();
+        let mut disk_root_win = Arc::clone(&disk_root_walk);
+        if let Some((pos, hash)) = Self::hit_start(&cpu_root) {
+            if Self::should_walk_seed(&disk_root_win.hit, pos, hash) {
+                let tail = disk_walker.tail(pos, hash);
+                if tail.hit.count > 0 && tail.hit.end_pos() >= disk_root_win.hit.end_pos() {
+                    disk_root_win = tail;
+                }
+            }
+        }
+        let disk_root = disk_root_win.hit;
+        let pool_roots = PoolRootHits {
+            cpu: cpu_root.end_pos() as u32,
+            disk: disk_root.end_pos().saturating_sub(cpu_root.end_pos()) as u32,
+        };
+
+        // Ensure every DP that owns at least one effective block along the
+        // winning root-accessible global CPU/Disk prefix has an entry in
+        // `medium_ends`, even when block 0 landed on another node (common under
+        // multi-node random placement). Skip shadowed Disk owners whose
+        // positions all fall below `cpu_root.end_pos()` so zero-local-hit DPs
+        // are never spuriously emitted into `QueryResponse`.
+        let missing_owners: Vec<(String, DpRank)> = {
+            let mut seen: FxHashSet<(&str, DpRank)> = medium_ends
+                .keys()
+                .map(|(iid, dp)| (iid.as_str(), *dp))
+                .collect();
+            let mut missing = Vec::new();
+            cpu_root_walk.for_each_owner_from(0, |iid, dp| {
+                if seen.insert((iid, dp)) {
+                    missing.push((iid.to_string(), dp));
+                }
+            });
+            disk_root_win.for_each_owner_from(cpu_root.end_pos(), |iid, dp| {
+                if seen.insert((iid, dp)) {
+                    missing.push((iid.to_string(), dp));
+                }
+            });
+            missing
+        };
+        for key in missing_owners {
+            medium_ends.insert(key, MediumEnds::default());
+        }
+
+        let mut hbm_break_map: FxHashMap<(&str, DpRank), &TierBreakpoint> = FxHashMap::default();
+        for b in hbm_breaks {
+            let key = (b.instance_id.as_str(), b.dp_rank);
+            match hbm_break_map.get(&key) {
+                // Duplicate HBM workers for the same DP are possible via
+                // per-event backend IDs; keep the farthest breakpoint and
+                // retain the existing hash on ties.
+                Some(existing) if existing.end_pos >= b.end_pos => {}
+                _ => {
+                    hbm_break_map.insert(key, b);
+                }
+            }
+        }
+
+        for ((instance_id, dp_rank), ends) in medium_ends.iter_mut() {
+            let hbm_break = hbm_break_map
+                .get(&(instance_id.as_str(), *dp_rank))
+                .copied();
+            let npu = ends.npu as usize;
+
+            // CPU: local full coverage wins; otherwise resume globally from
+            // the local end, and from the HBM breakpoint when it is farther.
+            let (mut cpu_global, mut cpu_source) = if ends.cpu as usize >= len {
+                (
+                    Self::full_hit(len, ends.cpu_last),
+                    GlobalChainSource::LocalFull,
+                )
+            } else {
+                (
+                    cpu_root,
+                    GlobalChainSource::Walk(Arc::clone(&cpu_root_walk)),
+                )
+            };
+            if cpu_global.end_pos() < len {
+                if let Some(last) = ends.cpu_last {
+                    let pos = ends.cpu as usize;
+                    if Self::should_walk_seed(&cpu_global, pos, last) {
+                        let tail = cpu_walker.tail(pos, last);
+                        if tail.hit.count > 0 && tail.hit.end_pos() >= cpu_global.end_pos() {
+                            cpu_global = tail.hit;
+                            cpu_source = GlobalChainSource::LocalThenTail {
+                                local_end: pos,
+                                tail,
+                            };
+                        }
+                    }
+                }
+                if cpu_global.end_pos() < len {
+                    if let Some(b) = hbm_break {
+                        if Self::should_walk_seed(&cpu_global, b.end_pos, b.last_seq) {
+                            let tail = cpu_walker.tail(b.end_pos, b.last_seq);
+                            if tail.hit.count > 0 && tail.hit.end_pos() >= cpu_global.end_pos() {
+                                cpu_global = tail.hit;
+                                cpu_source = GlobalChainSource::Walk(tail);
+                            }
+                        }
+                    }
+                }
+            }
+            // The global view is a superset of the local view; a snapshot
+            // change or a missed seed must not report less than the local end.
+            if (ends.cpu as usize) > cpu_global.end_pos() {
+                cpu_global = Self::prefix_hit(ends.cpu as usize, ends.cpu_last);
+                cpu_source = GlobalChainSource::LocalFull;
+            }
+            let cpu_end_pos = cpu_global.end_pos();
+            ends.cpu_global = cpu_end_pos as u32;
+
+            let raw_cpu_local = cpu_source.count_in_range(instance_id, *dp_rank, npu, cpu_end_pos);
+            let cpu_global_hit = cpu_end_pos.saturating_sub(npu);
+            let cpu_local = raw_cpu_local
+                .max((ends.cpu as usize).saturating_sub(npu))
+                .min(cpu_global_hit);
+            ends.cpu_local_in_global = Some(cpu_local as u32);
+
+            // Disk: local/root full coverage wins; otherwise resume from the
+            // farthest of HBM, global CPU, and local Disk.
+            let disk_base = npu.max(cpu_end_pos);
+            let (mut disk_global, mut disk_source) = if cpu_end_pos >= len {
+                (
+                    Self::full_hit(len, ends.disk_last.or(disk_root.last_matched_hash)),
+                    GlobalChainSource::Walk(Arc::clone(&disk_root_win)),
+                )
+            } else if ends.disk as usize >= len {
+                (
+                    Self::full_hit(len, ends.disk_last),
+                    GlobalChainSource::LocalFull,
+                )
+            } else if disk_root.end_pos() >= len {
+                (
+                    Self::full_hit(len, disk_root.last_matched_hash),
+                    GlobalChainSource::Walk(Arc::clone(&disk_root_win)),
+                )
+            } else {
+                (
+                    disk_root,
+                    GlobalChainSource::Walk(Arc::clone(&disk_root_win)),
+                )
+            };
+            if disk_global.end_pos() < len {
+                if let Some((pos, hash)) =
+                    Self::disk_global_start(hbm_break, &cpu_global, ends.disk, ends.disk_last)
+                {
+                    if Self::should_walk_seed(&disk_global, pos, hash) {
+                        let tail = disk_walker.tail(pos, hash);
+                        if tail.hit.count > 0 && tail.hit.end_pos() >= disk_global.end_pos() {
+                            disk_global = tail.hit;
+                            let seeded_from_local_disk = pos == ends.disk as usize
+                                && ends.disk_last == Some(hash)
+                                && pos > disk_base;
+                            disk_source = if seeded_from_local_disk {
+                                GlobalChainSource::LocalThenTail {
+                                    local_end: pos,
+                                    tail,
+                                }
+                            } else {
+                                GlobalChainSource::Walk(tail)
+                            };
+                        }
+                    }
+                }
+            }
+            // Same floor as CPU: local Disk coverage is always reachable.
+            if (ends.disk as usize) > disk_global.end_pos() {
+                disk_global = Self::prefix_hit(ends.disk as usize, ends.disk_last);
+                disk_source = GlobalChainSource::LocalFull;
+            }
+            let disk_end_pos = disk_global.end_pos();
+            ends.disk_global = disk_end_pos as u32;
+
+            let raw_disk_local =
+                disk_source.count_in_range(instance_id, *dp_rank, disk_base, disk_end_pos);
+            let disk_global_hit = disk_end_pos.saturating_sub(disk_base);
+            // Local contiguous Disk coverage sitting below `disk_base` (under
+            // remote global CPU, in `[npu, min(ends.disk, disk_base))`) remains
+            // locally reachable on this node for any block not already covered
+            // by local CPU within that exact sub-range.
+            let local_disk_cap = (ends.disk as usize).min(disk_base);
+            let cpu_in_local_disk = cpu_source
+                .count_in_range(instance_id, *dp_rank, npu, local_disk_cap)
+                .max((ends.cpu as usize).min(local_disk_cap).saturating_sub(npu))
+                .min(local_disk_cap.saturating_sub(npu));
+            let local_disk_under_cpu = local_disk_cap
+                .saturating_sub(npu)
+                .saturating_sub(cpu_in_local_disk);
+            let disk_local =
+                local_disk_under_cpu.saturating_add(raw_disk_local.min(disk_global_hit));
+            ends.disk_local_in_global = Some(disk_local as u32);
+        }
+
+        pool_roots
+    }
+
+    fn prefix_hit(end: usize, last: Option<SequenceBlockHash>) -> ContiguousHit {
+        ContiguousHit {
+            count: end,
+            start_pos: 0,
+            last_matched_hash: last,
+        }
+    }
+
+    fn full_hit(len: usize, last: Option<SequenceBlockHash>) -> ContiguousHit {
+        Self::prefix_hit(len, last)
+    }
+
+    fn hit_start(hit: &ContiguousHit) -> Option<(usize, SequenceBlockHash)> {
+        hit.last_matched_hash.map(|hash| (hit.end_pos(), hash))
+    }
+
+    /// Walk a seed when it is beyond the baseline, or when it ends at the same
+    /// position but from a different chain hash. Equal-position chains are
+    /// possible in legacy identity mode (token-only local hashes vs engine
+    /// sequence hashes with extra keys); callers still reject a zero-count walk.
+    fn should_walk_seed(baseline: &ContiguousHit, pos: usize, hash: SequenceBlockHash) -> bool {
+        match pos.cmp(&baseline.end_pos()) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => baseline.last_matched_hash != Some(hash),
+        }
+    }
+
+    fn disk_global_start(
+        hbm_break: Option<&TierBreakpoint>,
+        cpu_global: &ContiguousHit,
+        disk_end: u32,
+        disk_last: Option<SequenceBlockHash>,
+    ) -> Option<(usize, SequenceBlockHash)> {
+        let mut best: Option<(usize, SequenceBlockHash)> = None;
+        let mut consider = |pos: usize, hash: SequenceBlockHash| {
+            if best.is_none_or(|(best_pos, _)| pos >= best_pos) {
+                best = Some((pos, hash));
+            }
+        };
+        if let Some(b) = hbm_break {
+            consider(b.end_pos, b.last_seq);
+        }
+        if let Some(hash) = cpu_global.last_matched_hash {
+            // CPU wins ties over HBM, matching merge_tier_breakpoints.
+            consider(cpu_global.end_pos(), hash);
+        }
+        if let Some(hash) = disk_last {
+            // Local Disk wins ties: it is the chain this tier already walked.
+            consider(disk_end as usize, hash);
+        }
+        best
     }
 
     #[inline]
@@ -346,6 +741,7 @@ impl IndexerEntry {
         dp_rank: DpRank,
         medium: StorageMedium,
         end: u32,
+        last: Option<SequenceBlockHash>,
     ) {
         let entry = medium_ends
             .entry((instance_id.to_string(), dp_rank))
@@ -355,10 +751,16 @@ impl IndexerEntry {
                 entry.npu = entry.npu.max(end);
             }
             StorageMedium::Cpu => {
-                entry.cpu = entry.cpu.max(end);
+                if end > entry.cpu {
+                    entry.cpu = end;
+                    entry.cpu_last = last;
+                }
             }
             StorageMedium::Disk => {
-                entry.disk = entry.disk.max(end);
+                if end > entry.disk {
+                    entry.disk = end;
+                    entry.disk_last = last;
+                }
             }
         }
     }
@@ -373,14 +775,34 @@ impl IndexerEntry {
     ) -> Vec<TierBreakpoint> {
         let mut best: HashMap<(String, DpRank), TierBreakpoint> = HashMap::new();
         for b in fallback {
-            best.insert((b.instance_id.clone(), b.dp_rank), b.clone());
-        }
-        for b in preferred {
             let key = (b.instance_id.clone(), b.dp_rank);
             match best.get(&key) {
-                Some(existing) if b.end_pos < existing.end_pos => {}
+                // Duplicate HBM workers for one DP: keep the farthest.
+                Some(existing) if existing.end_pos >= b.end_pos => {}
                 _ => {
                     best.insert(key, b.clone());
+                }
+            }
+        }
+
+        // Collapse duplicate CPU breakpoints per DP first, keeping the
+        // farthest (and the first hash on ties), then let CPU win ties
+        // against HBM.
+        let mut cpu_best: HashMap<(String, DpRank), TierBreakpoint> = HashMap::new();
+        for b in preferred {
+            let key = (b.instance_id.clone(), b.dp_rank);
+            match cpu_best.get(&key) {
+                Some(existing) if existing.end_pos >= b.end_pos => {}
+                _ => {
+                    cpu_best.insert(key, b.clone());
+                }
+            }
+        }
+        for (key, b) in cpu_best {
+            match best.get(&key) {
+                Some(existing) if existing.end_pos > b.end_pos => {}
+                _ => {
+                    best.insert(key, b);
                 }
             }
         }
@@ -392,8 +814,9 @@ impl IndexerEntry {
     /// - Root walks run for **every** worker owning the first edge so a
     ///   longer replica on this tier is never hidden by an upstream
     ///   (possibly shorter) hit.
-    /// - Continuation starts from each upstream ``TierBreakpoint``; a worker
-    ///   may hold several candidates (root + breakpoints), and the one with
+    /// - Continuation starts from each upstream ``TierBreakpoint``, but only
+    ///   for workers on the same ``(instance_id, dp_rank)``. A worker may
+    ///   hold several candidates (root + breakpoints), and the one with
     ///   the farthest absolute end wins inside
     ///   [`LowerTierIndexer::query_contiguous_hits`].
     fn lower_tier_lookup(
@@ -408,25 +831,32 @@ impl IndexerEntry {
             return FxHashMap::default();
         }
 
-        let mut continuations: FxHashMap<WorkerKey, Vec<LowerTierContinuation>> =
-            FxHashMap::default();
-
-        // Root walk: unconditional, so a longer replica on this tier is never
-        // hidden by an upstream (possibly shorter) hit.
-        for w in tiers.root_workers(block_hashes[0]) {
-            continuations
-                .entry(w)
-                .or_default()
-                .push(LowerTierContinuation::from_root(0));
-        }
+        // Root walk: one chain pass with an active-owner intersection, so a
+        // longer replica on this tier is never hidden by a shorter upstream
+        // hit and each block is looked up once instead of once per owner.
+        let mut hits = tiers.query_root_hits(block_hashes);
 
         // Continue from each upstream breakpoint (candidate list — the walk
-        // keeps the farthest end per worker).
+        // keeps the farthest end per worker). Only the same engine DP may
+        // inherit the breakpoint; root walks stay unfiltered.
+        let mut continuations: FxHashMap<WorkerKey, Vec<LowerTierContinuation>> =
+            FxHashMap::default();
         for b in upstream_breaks {
             if b.end_pos >= block_hashes.len() {
                 continue;
             }
             for w in tiers.edge_owners(Some(b.last_seq), block_hashes[b.end_pos]) {
+                if !b.same_engine_dp(&w) {
+                    continue;
+                }
+                // A root walk that already covers the whole query cannot be
+                // improved by a later breakpoint.
+                if hits
+                    .get(&w)
+                    .is_some_and(|h| h.end_pos() >= block_hashes.len())
+                {
+                    continue;
+                }
                 continuations
                     .entry(w)
                     .or_default()
@@ -434,11 +864,25 @@ impl IndexerEntry {
             }
         }
 
-        if continuations.is_empty() {
-            return FxHashMap::default();
+        if !continuations.is_empty() {
+            let bp_hits = tiers.query_contiguous_hits(block_hashes, &continuations);
+            for (worker, hit) in bp_hits {
+                // An edge can disappear between owner lookup and the walk; a
+                // zero-match breakpoint must not displace a valid root hit.
+                if hit.count == 0 {
+                    continue;
+                }
+                match hits.get(&worker) {
+                    // Ties prefer the breakpoint candidate, matching the
+                    // previous "later candidate wins" order.
+                    Some(existing) if existing.end_pos() > hit.end_pos() => {}
+                    _ => {
+                        hits.insert(worker, hit);
+                    }
+                }
+            }
         }
 
-        let hits = tiers.query_contiguous_hits(block_hashes, &continuations);
         for (worker, hit) in &hits {
             if hit.count > 0 {
                 overlap.add_blocks(worker.clone(), hit.count as u32);
@@ -448,6 +892,7 @@ impl IndexerEntry {
                     worker.dp_rank,
                     worker.medium,
                     hit.end_pos() as u32,
+                    hit.last_matched_hash,
                 );
             }
         }
@@ -503,12 +948,16 @@ impl IndexerEntry {
                             },
                         ));
                     }
+                } else if let Some(existing) = state.content.get_mut(&block_hash) {
+                    // Already confirmed previously (e.g. another node re-offloaded
+                    // the same block hash). Refresh content in-place instead of
+                    // demoting back into `offload`: preserves `offload ∩ content = ∅`,
+                    // keeps CPU->Disk migration alive across `CONTENT_TTL`, and
+                    // ensures an eviction on one node cannot wipe metadata needed
+                    // by another node's in-flight `pool_stored`.
+                    existing.content = cache_entry.content;
+                    existing.inserted_at = std::time::Instant::now();
                 } else {
-                    // If this hash was previously confirmed
-                    // and re-offloaded, drop the stale content mapping to keep
-                    // the offload/content invariant — the tier still carries
-                    // the mapping for later pool events.
-                    state.content.remove(&block_hash);
                     state.offload.insert(block_hash, cache_entry);
                 }
             }
@@ -617,19 +1066,32 @@ impl IndexerEntry {
     /// Evict blocks from pending caches (for removal events).
     ///
     /// Returns `block_hashes` that need lower-tier / tree removal — already
-    /// confirmed into a tier, or with no matching pending state for this
-    /// worker (tier removal is a no-op if the hash never entered a tier).
-    /// Unconfirmed `offload` / `pending_pool`-only entries are dropped
-    /// without tier removal. Retained `content` is left for the migration
-    /// window (bounded by [`CONTENT_TTL`]) and may resolve a later Disk store.
+    /// confirmed into a tier, unconfirmed `offload` entries (tier removal is
+    /// an O(1) no-op if never stored, while guarding against ghosts after
+    /// `CONTENT_TTL` expiry + re-offload), or entries with no matching pending
+    /// state for this worker. `pending_pool`-only entries (where `content` has
+    /// no confirmed record) are dropped without tier removal. Retained
+    /// `content` is left for the migration window (bounded by [`CONTENT_TTL`])
+    /// and may resolve a later Disk store or another node's pool confirmation.
     pub fn evict_pending_blocks(&self, block_hashes: &[u64], worker: &WorkerKey) -> Vec<u64> {
+        // HBM evictions only affect `hbm_tree` and must never wipe in-flight
+        // lower-tier offload metadata or skip tree removal when an offload
+        // confirmation is still in flight.
+        if matches!(worker.medium, StorageMedium::Npu | StorageMedium::Unknown) {
+            return block_hashes.to_vec();
+        }
+
         let mut state = self.offload_pool_state.write();
         let mut need_tree_removal = Vec::new();
 
         for &bh in block_hashes {
-            // Unconfirmed offload — never entered a tier.
+            // Unconfirmed offload — remove pending offload entry, and still
+            // allow tier removal (an O(1) no-op if never stored, while
+            // preventing ghost entries on multi-DP nodes when a previously
+            // confirmed block is re-offloaded and then evicted).
             if state.offload.remove(&bh).is_some() {
                 state.content.remove(&bh);
+                need_tree_removal.push(bh);
                 continue;
             }
             // Pool-first pending for this worker — may or may not be in a tier.
@@ -747,12 +1209,14 @@ impl IndexerEntry {
 
     /// Run one complete maintenance pass for this model/tenant index.
     pub fn maintenance(&self) -> usize {
+        let mut identity_state = self.identity_state.write();
         let mut pruned = self.sweep_stale_caches(
             self.maintenance.pending_ttl,
             self.maintenance.content_ttl,
             self.maintenance.offload_ttl,
         );
         pruned += self.hbm_tree.sweep_stale_nodes();
+        self.prune_identity_state(&mut identity_state);
         pruned
     }
 
@@ -830,6 +1294,7 @@ impl IndexerEntry {
     /// Remove all cache entries for a given instance and DP rank across
     /// **all** storage media.
     pub fn remove_worker_all_media(&self, instance_id: &str, dp_rank: u32) {
+        let mut identity_state = self.identity_state.write();
         // HBM tree
         {
             let mut lookups = self.lookups.write();
@@ -867,12 +1332,45 @@ impl IndexerEntry {
                 !entries.is_empty()
             });
         }
+        self.prune_identity_state(&mut identity_state);
     }
 
     /// Get the total number of cached blocks across all workers and media.
     pub fn total_blocks(&self) -> usize {
+        let (hbm, cpu, disk) = self.tier_block_counts();
+        hbm + cpu + disk
+    }
+
+    /// Per-tier cached block counts: `(hbm, cpu, disk)`.
+    pub fn tier_block_counts(&self) -> (usize, usize, usize) {
         let hbm = self.lookups.read().values().map(|l| l.len()).sum::<usize>();
-        hbm + self.cpu_tiers.total_blocks() + self.disk_tiers.total_blocks()
+        let cpu = self.cpu_tiers.total_blocks();
+        let disk = self.disk_tiers.total_blocks();
+        (hbm, cpu, disk)
+    }
+
+    /// Two-phase offload/pool matching cache counts: `(offload, content, pending_pool)`.
+    pub fn offload_cache_counts(&self) -> (usize, usize, usize) {
+        let state = self.offload_pool_state.read();
+        let pending: usize = state.pending_pool.values().map(|s| s.len()).sum();
+        (state.offload.len(), state.content.len(), pending)
+    }
+
+    /// Count distinct `(instance_id, dp_rank)` workers that hold at least one indexed block.
+    pub fn effective_worker_dps(&self) -> FxHashSet<(String, DpRank)> {
+        let mut dps: FxHashSet<(String, DpRank)> = FxHashSet::default();
+        for (wk, lookup) in self.lookups.read().iter() {
+            if !lookup.is_empty() {
+                dps.insert((wk.instance_id.clone(), wk.dp_rank));
+            }
+        }
+        for wk in self.cpu_tiers.worker_keys() {
+            dps.insert((wk.instance_id, wk.dp_rank));
+        }
+        for wk in self.disk_tiers.worker_keys() {
+            dps.insert((wk.instance_id, wk.dp_rank));
+        }
+        dps
     }
 
     /// Get all registered worker keys.
@@ -888,6 +1386,7 @@ impl IndexerEntry {
 pub struct Indexer {
     entries: DashMap<IndexerKey, Arc<IndexerEntry>>,
     maintenance: CacheMaintenanceConfig,
+    identity_config: IdentityConfig,
 }
 
 impl Indexer {
@@ -897,10 +1396,22 @@ impl Indexer {
     }
 
     pub fn with_config(maintenance: CacheMaintenanceConfig) -> Self {
+        Self::with_identity_config(maintenance, IdentityConfig::default())
+    }
+
+    pub fn with_identity_config(
+        maintenance: CacheMaintenanceConfig,
+        identity_config: IdentityConfig,
+    ) -> Self {
         Self {
             entries: DashMap::new(),
             maintenance,
+            identity_config,
         }
+    }
+
+    pub fn identity_config(&self) -> IdentityConfig {
+        self.identity_config
     }
 
     /// Get or create an indexer entry for the given model and tenant.
@@ -974,49 +1485,96 @@ impl Indexer {
         token_ids: &[i64],
         block_size: u32,
     ) -> Result<QueryResponse, KvConductorError> {
-        let t0 = std::time::Instant::now();
+        self.query_profiled(model_name, tenant_id, token_ids, block_size)
+            .0
+    }
 
-        let entry = self
-            .get(model_name, tenant_id)
-            .ok_or_else(|| KvConductorError::NoIndexer {
-                model_name: model_name.to_string(),
-                tenant_id: tenant_id.to_string(),
-            })?;
+    /// Profiled variant of [`Self::query`] returning stage durations and hit observations.
+    pub fn query_profiled(
+        &self,
+        model_name: &str,
+        tenant_id: &str,
+        token_ids: &[i64],
+        block_size: u32,
+    ) -> (Result<QueryResponse, KvConductorError>, QueryObservation) {
+        self.query_profiled_with_global(model_name, tenant_id, token_ids, block_size, true)
+    }
+
+    pub fn query_profiled_with_global(
+        &self,
+        model_name: &str,
+        tenant_id: &str,
+        token_ids: &[i64],
+        block_size: u32,
+        include_global: bool,
+    ) -> (Result<QueryResponse, KvConductorError>, QueryObservation) {
+        if self.identity_config.enabled() {
+            return (
+                Err(KvConductorError::InvalidIdentity(
+                    "use an identity-bearing query in v1 mode".into(),
+                )),
+                QueryObservation::default(),
+            );
+        }
+        let t0 = std::time::Instant::now();
 
         let t_hash = std::time::Instant::now();
         let block_hashes = compute_block_hash_for_seq(token_ids, block_size);
-        let hash_us = t_hash.elapsed().as_micros();
-        let (overlap, medium_ends) = entry.find_matches_with_coverage(&block_hashes);
+        let hash_elapsed = t_hash.elapsed();
+        let hash_us = hash_elapsed.as_micros();
+        let head16: Vec<i64> = token_ids.iter().copied().take(16).collect();
+        let first_hash = block_hashes.first().map(|h| h.0);
         tracing::debug!(
+            model = %model_name,
+            tenant = %tenant_id,
             num_tokens = token_ids.len(),
             block_size,
-            num_hashes = block_hashes.len(),
-            hash_us,
-            matched_workers = overlap.blocks.len(),
-            "hash_computed"
+            ?head16,
+            ?first_hash,
+            "conductor query tokens"
         );
-        let t_tree = t0.elapsed();
 
-        let resp = self.build_response(&overlap, &medium_ends, model_name, tenant_id, block_size);
-        let total = t0.elapsed();
+        let mut obs = QueryObservation {
+            hash_secs: hash_elapsed.as_secs_f64(),
+            query_tokens: token_ids.len() as u64,
+            ..Default::default()
+        };
 
-        // Longest per-medium coverage across workers, in blocks.
-        let npu_blocks = medium_ends.values().map(|m| m.npu).max().unwrap_or(0);
-        let cpu_blocks = medium_ends.values().map(|m| m.cpu).max().unwrap_or(0);
-        let disk_blocks = medium_ends.values().map(|m| m.disk).max().unwrap_or(0);
+        let Some(entry) = self.get(model_name, tenant_id) else {
+            return (
+                Err(KvConductorError::NoIndexer {
+                    model_name: model_name.to_string(),
+                    tenant_id: tenant_id.to_string(),
+                }),
+                obs,
+            );
+        };
 
+        let resp = self.match_and_build_profiled(
+            &entry,
+            &block_hashes,
+            model_name,
+            tenant_id,
+            block_size,
+            include_global,
+            &mut obs,
+        );
         tracing::debug!(
             num_tokens = token_ids.len(),
             block_size,
             hash_us,
-            match_us = t_tree.as_micros(),
-            total_us = total.as_micros(),
-            npu_blocks,
-            cpu_blocks,
-            disk_blocks,
+            match_us = (obs.match_secs * 1e6) as u64,
+            hbm_us = (obs.hbm_secs * 1e6) as u64,
+            cpu_local_us = (obs.cpu_local_secs * 1e6) as u64,
+            disk_local_us = (obs.disk_local_secs * 1e6) as u64,
+            global_us = (obs.global_secs * 1e6) as u64,
+            total_us = t0.elapsed().as_micros(),
+            npu_blocks = obs.best_hbm_blocks,
+            cpu_blocks = obs.best_cpu_blocks,
+            disk_blocks = obs.best_disk_blocks,
             "query profile"
         );
-        resp
+        (resp, obs)
     }
 
     /// Query matched block counts using pre-computed `LocalBlockHash` values.
@@ -1026,17 +1584,147 @@ impl Indexer {
         tenant_id: &str,
         block_hashes: &[LocalBlockHash],
     ) -> Result<QueryResponse, KvConductorError> {
-        let entry = self
-            .get(model_name, tenant_id)
-            .ok_or_else(|| KvConductorError::NoIndexer {
-                model_name: model_name.to_string(),
-                tenant_id: tenant_id.to_string(),
-            })?;
+        self.query_by_hash_profiled(model_name, tenant_id, block_hashes)
+            .0
+    }
 
-        let (overlap, medium_ends) = entry.find_matches_with_coverage(block_hashes);
-        // Default to 1 token per hash (no scaling) since we don't know the
-        // original block_size from the hash alone.
-        self.build_response(&overlap, &medium_ends, model_name, tenant_id, 1)
+    /// Profiled variant of [`Self::query_by_hash`] returning stage durations and hit observations.
+    pub fn query_by_hash_profiled(
+        &self,
+        model_name: &str,
+        tenant_id: &str,
+        block_hashes: &[LocalBlockHash],
+    ) -> (Result<QueryResponse, KvConductorError>, QueryObservation) {
+        self.query_by_hash_profiled_with_global(model_name, tenant_id, block_hashes, true)
+    }
+
+    pub fn query_by_hash_profiled_with_global(
+        &self,
+        model_name: &str,
+        tenant_id: &str,
+        block_hashes: &[LocalBlockHash],
+        include_global: bool,
+    ) -> (Result<QueryResponse, KvConductorError>, QueryObservation) {
+        if self.identity_config.enabled() {
+            return (
+                Err(KvConductorError::InvalidIdentity(
+                    "use an identity-bearing query in v1 mode".into(),
+                )),
+                QueryObservation::default(),
+            );
+        }
+        let mut obs = QueryObservation {
+            query_tokens: block_hashes.len() as u64,
+            ..Default::default()
+        };
+
+        let Some(entry) = self.get(model_name, tenant_id) else {
+            return (
+                Err(KvConductorError::NoIndexer {
+                    model_name: model_name.to_string(),
+                    tenant_id: tenant_id.to_string(),
+                }),
+                obs,
+            );
+        };
+
+        let resp = self.match_and_build_profiled(
+            &entry,
+            block_hashes,
+            model_name,
+            tenant_id,
+            1,
+            include_global,
+            &mut obs,
+        );
+        (resp, obs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_and_build_profiled(
+        &self,
+        entry: &IndexerEntry,
+        hashes: &[LocalBlockHash],
+        model: &str,
+        tenant: &str,
+        block_size: u32,
+        include_global: bool,
+        obs: &mut QueryObservation,
+    ) -> Result<QueryResponse, KvConductorError> {
+        let t_match = std::time::Instant::now();
+        let (overlap, ends, pool_roots) =
+            entry.find_matches_with_coverage(hashes, include_global, Some(obs));
+        obs.match_secs = t_match.elapsed().as_secs_f64();
+        tracing::debug!(
+            num_tokens = obs.query_tokens,
+            block_size,
+            num_hashes = hashes.len(),
+            hash_us = (obs.hash_secs * 1e6) as u64,
+            matched_workers = overlap.blocks.len(),
+            "hash_computed"
+        );
+
+        let t_build = std::time::Instant::now();
+        let resp = self.build_response(&overlap, &ends, &pool_roots, model, tenant, block_size);
+        obs.build_secs = t_build.elapsed().as_secs_f64();
+
+        // Longest per-medium coverage across workers, capped at the query length.
+        for end in ends.values() {
+            obs.best_hbm_blocks = obs.best_hbm_blocks.max(u64::from(end.npu));
+            obs.best_cpu_blocks = obs.best_cpu_blocks.max(u64::from(end.cpu));
+            obs.best_disk_blocks = obs.best_disk_blocks.max(u64::from(end.disk));
+        }
+        obs.best_any_blocks = obs
+            .best_hbm_blocks
+            .max(obs.best_cpu_blocks)
+            .max(obs.best_disk_blocks);
+        let covered_tokens = |blocks: u64| {
+            blocks
+                .saturating_mul(u64::from(block_size))
+                .min(obs.query_tokens)
+        };
+        obs.best_hbm_tokens = covered_tokens(obs.best_hbm_blocks);
+        obs.best_cpu_tokens = covered_tokens(obs.best_cpu_blocks);
+        obs.best_disk_tokens = covered_tokens(obs.best_disk_blocks);
+        obs.best_any_tokens = covered_tokens(obs.best_any_blocks);
+        resp
+    }
+
+    /// Snapshot indexer-wide block, cache, and active-worker counts for Prometheus gauges.
+    pub fn metrics_snapshot(&self) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+        let mut index_entries = 0usize;
+        let mut hbm_blocks = 0usize;
+        let mut cpu_blocks = 0usize;
+        let mut disk_blocks = 0usize;
+        let mut offload_entries = 0usize;
+        let mut content_entries = 0usize;
+        let mut pending_pool_entries = 0usize;
+        let mut effective_dps: FxHashSet<(String, DpRank)> = FxHashSet::default();
+
+        for entry in self.entries.iter() {
+            index_entries += 1;
+            let value = entry.value();
+            let (hbm, cpu, disk) = value.tier_block_counts();
+            hbm_blocks += hbm;
+            cpu_blocks += cpu;
+            disk_blocks += disk;
+            let (offload, content, pending) = value.offload_cache_counts();
+            offload_entries += offload;
+            content_entries += content;
+            pending_pool_entries += pending;
+            effective_dps.extend(value.effective_worker_dps());
+        }
+
+        (
+            index_entries,
+            effective_dps.len(),
+            hbm_blocks,
+            cpu_blocks,
+            disk_blocks,
+            offload_entries,
+            content_entries,
+            pending_pool_entries,
+        )
     }
 
     /// Build a `QueryResponse` from per-DP absolute medium ends.
@@ -1048,11 +1736,12 @@ impl Indexer {
         &self,
         overlap: &OverlapBlocks,
         medium_ends: &FxHashMap<(String, DpRank), MediumEnds>,
+        pool_roots: &PoolRootHits,
         model_name: &str,
         tenant_id: &str,
         block_size: u32,
     ) -> Result<QueryResponse, KvConductorError> {
-        if overlap.is_empty() {
+        if overlap.is_empty() && medium_ends.is_empty() {
             return Err(KvConductorError::NoWorkers {
                 model_name: model_name.to_string(),
                 tenant_id: tenant_id.to_string(),
@@ -1063,9 +1752,17 @@ impl Indexer {
 
         for ((instance_id, dp_rank), ends) in medium_ends {
             let npu = ends.npu;
-            let cpu = ends.cpu.saturating_sub(ends.npu);
-            let disk = ends.disk.saturating_sub(ends.npu.max(ends.cpu));
+            let cpu = ends
+                .cpu_local_in_global
+                .unwrap_or_else(|| ends.cpu.saturating_sub(ends.npu));
+            let disk = ends
+                .disk_local_in_global
+                .unwrap_or_else(|| ends.disk.saturating_sub(ends.npu.max(ends.cpu)));
             let covered = npu.saturating_add(cpu).saturating_add(disk);
+            let cpu_global_hit = ends.cpu_global.saturating_sub(ends.npu);
+            let disk_global_hit = ends
+                .disk_global
+                .saturating_sub(ends.npu.max(ends.cpu_global));
 
             let dp_rank_str = dp_rank.to_string();
             let imd = instance_data.entry(instance_id.clone()).or_default();
@@ -1073,10 +1770,17 @@ impl Indexer {
             dp_match.npu_blocks = npu;
             dp_match.cpu_blocks = cpu;
             dp_match.disk_blocks = disk;
+            dp_match.npu_end = ends.npu;
+            dp_match.cpu_end = ends.cpu;
+            dp_match.disk_end = ends.disk;
+            dp_match.cpu_global_hit = cpu_global_hit;
+            dp_match.disk_global_hit = disk_global_hit;
             dp_match.matched_tokens = covered.saturating_mul(block_size);
         }
 
         for imd in instance_data.values_mut() {
+            imd.cpu_global_hit = pool_roots.cpu;
+            imd.disk_global_hit = pool_roots.disk;
             imd.longest_matched = imd.dp.values().map(|d| d.matched_tokens).max().unwrap_or(0);
         }
 

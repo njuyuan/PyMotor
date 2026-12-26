@@ -6,9 +6,9 @@
 
 目标：
 
-- 支持通过 **InferServiceSet CRD**（`mindcluster.huawei.com/v1`）统一拉起 controller、coordinator、prefill、decode（PD 分离）或 union（PD 混部）等角色对应的 pod。
+- 支持通过 **InferServiceSet CRD**（`mindcluster.huawei.com/v1`）统一拉起 Controller、Coordinator、Prefill、Decode（PD 分离）或 union（PD 混部）等角色对应的 Pod。
 - 使用 `infer_service_init.yaml` 作为 init 模板，经 deploy.py 根据 `user_config.json` 实例化后输出可用的 `infer_service.yaml`。
-- 默认采用 InferServiceSet 方式部署；在 `user_config.json` 的 `motor_deploy_config.deploy_mode` 中配置为 `multi_deployment` 可切换回传统的多 yaml Deployment 方式。扩缩容与 CM 刷新时从集群 ConfigMap 读取当前部署方式。
+- 默认采用 InferServiceSet 方式部署；在 `user_config.json` 的 `motor_deploy_config.deploy_mode` 中配置为 `multi_deployment` 可切换回传统的多 YAML Deployment 方式。扩缩容与 ConfigMap 刷新时从集群 ConfigMap 读取当前部署方式。
 - CRD 方式下，扩缩容通过重新生成并 apply InferServiceSet 实现，由 CRD controller 负责 pod 的创建与更新。
 
 ## 设计概述
@@ -39,13 +39,13 @@ deploy.py 的 `generate_yaml_infer_service_set` 根据 user_config 对模板进�
 - **replicas**：每 role 有两处 replicas
   - `role.replicas`：实例数目（controller/coordinator 固定为 1；prefill 为 `p_instances_num`；decode 为 `d_instances_num`；PD 混部时 union 为 `hybrid_instances_num`，prefill/decode 置 0）
   - `role.spec.replicas`：对应 multi_yaml 下每个 Deployment 的 pod 数（controller/coordinator 主备时为 2；prefill 为 `single_p_instance_pod_num`；decode 为 `single_d_instance_pod_num`；union 为 `single_hybrid_instance_pod_num`）
-- **image**：取自 `motor_deploy_config.image_name`
+- **image**：Controller / Coordinator / Prefill / Decode 优先用各自配置里的 `image_name`；不填则回落到 `motor_deploy_config.image_name`
 - **InferServiceSet metadata.name**：用于 prefill/decode 的 app label、container name、JOB_NAME 基、服务域名构建等
 - **role.services**：不添加 metadata，由 CRD controller 按命名规则创建 K8s Service
 - **env**：ROLE、JOB_NAME、CONTROLLER_SERVICE、COORDINATOR_SERVICE 等
   - prefill/decode 的 **JOB_NAME**：deploy.py 设置初值为 `{namespace}-{InferServiceSet.metadata.name}`；pod 启动后 CRD 会注入 `INFER_SERVICE_INDEX`、`INSTANCE_INDEX`，boot.sh 中会据此刷新为 `{namespace}-{InferServiceSet_name}-{INFER_SERVICE_INDEX}-p/d{INSTANCE_INDEX}`
 - **NPU 资源**：根据 `p_pod_npu_num`、`d_pod_npu_num` 配置
-- **nodeSelector**：根据 `hardware_type`（800I_A2 / 800I_A3）
+- **nodeSelector**：Atlas 800I A2推理服务器/Atlas 800I A3超节点服务器为 `accelerator: huawei-Ascend910` + `accelerator-type`（Atlas 800I A2推理服务器、Atlas 800I A3超节点服务器的 accelerator 相同，须用 accelerator-type 区分，取值由集群节点标签解析）；Ascend 950PR&950DT系列产品（`Ascend950`）为 `accelerator: huawei-npu`，不带 accelerator-type，可选 `huawei.com/npu.chip.name`
 - **RBAC**：ServiceAccount 的 `metadata.namespace`、ClusterRoleBinding 的 `metadata.namespace` 及 `subjects[].namespace` 更新为部署 namespace
 
 ### ConfigMap 策略
@@ -94,7 +94,7 @@ flowchart TD
     H --> I[结束]
 ```
 
-### 3. 部署模式与 CM 校验
+### 3. 部署模式与 ConfigMap 校验
 
 - 首次部署时从 `user_config.json` 的 `motor_deploy_config.deploy_mode` 读取模式（缺省为 `infer_service_set`）。
 - 扩缩容时从集群 ConfigMap 的 baseline 读取当前 `deploy_mode`，按该模式执行扩缩，无需用户再次指定。
@@ -111,6 +111,8 @@ flowchart TD
 - `examples/deployer/yaml_template/` 下 infer_service 相关模板存在且格式正确。
 
 ### 应用场景
+
+执行下表的 `deploy.py` 验证命令时，请同时传入 `--config_dir` 指定配置目录，并参照[部署前安全预检](../user_guide/deployment/k8s/README.md#deployment-security-precheck)准备安全配置。
 
 | 场景 | 步骤 | 预期 |
 |------|------|------|

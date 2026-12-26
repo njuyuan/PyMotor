@@ -1,4 +1,13 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 #
 # MindIE is licensed under both the Mulan PSL v2 and the Apache License, Version 2.0.
 # You may choose to use this software under the terms of either license.
@@ -20,7 +29,9 @@
 # See the respective licenses for more details.
 
 import asyncio
+import os
 import string
+import time
 import uuid
 from functools import wraps
 
@@ -31,7 +42,12 @@ from fastapi.responses import Response
 from motor.config.coordinator import CoordinatorConfig
 from motor.common.resources.instance import PDRole
 from motor.coordinator.models.constants import OpenAIField
-from motor.coordinator.models.request import RequestInfo
+from motor.coordinator.models.cache_identity import resolve_request_cache_identity
+from motor.coordinator.models.request import RequestInfo, ReqState
+from motor.coordinator.render.api_spec import get_render_api_spec
+from motor.coordinator.render.image_obfuscation_service import ImageObfuscationError
+from motor.coordinator.render.obfuscation_library import is_obfuscation_enabled
+from motor.coordinator.render.token_obfuscation_service import TokenObfuscationError
 from motor.coordinator.tracer.tracing import TracerManager
 from motor.coordinator.domain.request_manager import RequestManager
 from motor.coordinator.domain.agent_hint import (
@@ -39,9 +55,16 @@ from motor.coordinator.domain.agent_hint import (
     parse_agent_hint,
     ensure_minimum_messages_for_session_edits,
 )
+from motor.coordinator.domain.agent_hint import apply_strict_priority_trust
+from motor.coordinator.domain.agent_hint_wire import (
+    apply_agent_hint_header,
+    apply_spec_cache_control_to_engine_body,
+)
 from motor.coordinator.router.adapters.pd_protocol import trim_vllm_engine_request_id
 from motor.coordinator.router.dispatch_session import AttemptContext
+from motor.coordinator.router.token_only import parse_token_only_request_id
 from motor.coordinator.router.strategies.base import BaseRouter
+from motor.coordinator.domain.routing_availability import evaluate_routing_availability
 from motor.coordinator.router.strategies.pd_hybrid import PDHybridRouter
 from motor.coordinator.router.strategies.unified_pd import UnifiedPDRouter
 from motor.coordinator.scheduler.policy.kv_cache_affinity import adapt_context_budget
@@ -59,6 +82,12 @@ from motor.common.http.security_utils import (
 from motor.common.logger import get_logger
 import motor.common.utils.error as cancel_error
 from motor.common.utils.error import RequestCancelledError
+from motor.coordinator.metrics.request_lifecycle_metrics import (
+    get_tracker_from_request,
+)
+from motor.coordinator.scheduler.runtime.scheduling_obs_metrics import (
+    get_scheduling_obs_metrics,
+)
 
 logger = get_logger(__name__)
 
@@ -151,6 +180,9 @@ def with_cancellation(handler_func):
                 await _cancel_tasks_and_wait(*pending)
                 return handler_task.result()
             else:
+                tracker = get_tracker_from_request(request)
+                if tracker is not None:
+                    tracker.set_terminal_hint("client_disconnect")
                 await _cancel_tasks_and_wait(*pending, reason=cancel_error.CLIENT_DISCONNECT)
                 logger.info("Client disconnected; cancelling in-flight request with HTTP 499")
                 raise HTTPException(
@@ -166,14 +198,60 @@ def with_cancellation(handler_func):
     return wrapper
 
 
-def _is_pd_hybrid_deploy(config: CoordinatorConfig | None) -> bool:
-    deploy_config = getattr(config, "deploy_config", None)
-    return getattr(deploy_config, "hybrid_instances_num", None) is not None
+def _attach_hint_block_offsets(req_info: RequestInfo, request_json: dict) -> None:
+    """Translate message indices to block coordinates for legacy manage requests.
+
+    ``attach_block_offsets`` used to be reachable only through the
+    kv_cache_affinity policy, so a ``manage_request`` routed by load_balance
+    reached the engine without ``block_start/block_end``. The same translation
+    is also required for ordinary requests that carry a ``cache_control``
+    declaration (whole-context TTL / pin). Best-effort: a missing tokenizer only
+    leaves ``target="messages"`` edits without coordinates (the engine rejects
+    them, and KVC logs the reason).
+    """
+    try:
+        from motor.coordinator.domain.block_offset_translator import (
+            attach_block_offsets,
+        )
+        from motor.coordinator.scheduler.policy.kv_cache_affinity import (
+            TokenizerManager,
+        )
+
+        tokenizer = getattr(TokenizerManager(), "tokenizer", None)
+        attach_block_offsets(
+            req_info,
+            request_json.get(OpenAIField.MESSAGES),
+            request_json.get(OpenAIField.TOOLS),
+            tokenizer=tokenizer,
+        )
+        # Mark the hint as translated so the scheduling policy does not tokenize
+        # and rebuild the same offset table again on the request path. Skip the
+        # marker when no tokenizer was available: the policy can still lazy-load
+        # one, and marking here would suppress that retry.
+        if tokenizer is not None:
+            req_info._hint_block_offsets_attached = True
+    except Exception as e:  # noqa: BLE001 — management translation must not fail the request
+        logger.warning("manage-request block offset translation failed, skipping: %s", e)
 
 
-def _is_pd_separation_fallback_to_hybrid_enabled(config: CoordinatorConfig | None) -> bool:
-    scheduler_config = getattr(config, "scheduler_config", None)
-    return bool(getattr(scheduler_config, "enable_pd_separation_fallback_to_hybrid", True))
+def _apply_routing_decision_side_effects(decision, req_info: RequestInfo | None, started_at: float) -> None:
+    """Log, trace, and count a routing decision. Readiness probes must not call this."""
+    emit_warning = decision.warning is not None and (req_info is not None or not decision.warning_requires_request)
+    if emit_warning:
+        logger.warning("%s", decision.warning)
+    if req_info is not None and decision.trace_message:
+        req_info.trace_obj.set_trace_error_message(decision.trace_message)
+        if decision.route_degradation:
+            req_info.trace_obj.route_degradation = decision.route_degradation
+    emit_degradation = decision.degradation_reason is not None and (
+        req_info is not None or not decision.degradation_requires_request
+    )
+    if emit_degradation:
+        get_scheduling_obs_metrics().record_degradation(
+            PDRole.ROLE_D if decision.degradation_reason == "pd_to_decode_colocation" else PDRole.ROLE_U,
+            decision.degradation_reason,
+            time.perf_counter() - started_at,
+        )
 
 
 async def select_router_class(
@@ -186,70 +264,18 @@ async def select_router_class(
     Routing is derived from the live roles and circuit-breaker state. Native protocol
     selection happens inside UnifiedPDRouter from the selected instance engine_type.
     Shared by user traffic and the internal precision probe so both route identically.
+    Readiness and inference availability use the same evaluate_routing_availability result.
 
     Raises HTTPException(503) when no routable topology is available.
     """
-    roles = await scheduler.get_available_instance_roles()
-    has_pd_roles = PDRole.ROLE_P in roles and PDRole.ROLE_D in roles
-    has_routable_pd_pair = has_pd_roles
-    if has_pd_roles:
-        get_unblocked = getattr(scheduler, "get_unblocked_instances", None)
-        if get_unblocked is not None:
-            unblocked_p = await get_unblocked(PDRole.ROLE_P)
-            unblocked_d = await get_unblocked(PDRole.ROLE_D)
-            has_routable_pd_pair = bool(unblocked_p and unblocked_d)
-
-    if has_routable_pd_pair:
+    started_at = time.perf_counter()
+    decision = await evaluate_routing_availability(scheduler, config)
+    _apply_routing_decision_side_effects(decision, req_info, started_at)
+    if decision.router_name == "unified_pd":
         return UnifiedPDRouter
-
-    # Degrade to hybrid mode if any unblocked instance is available
-    get_unblocked = getattr(scheduler, "get_unblocked_instances", None)
-    has_unblocked = False
-    if get_unblocked is not None:
-        for role in (PDRole.ROLE_U, PDRole.ROLE_P, PDRole.ROLE_D):
-            if await get_unblocked(role):
-                has_unblocked = True
-                break
-    else:
-        has_unblocked = PDRole.ROLE_U in roles or PDRole.ROLE_P in roles or PDRole.ROLE_D in roles
-
-    if not has_unblocked:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="No routable inference topology is currently available: all instances are circuit-broken or absent",
-        )
-
-    fallback_enabled = _is_pd_separation_fallback_to_hybrid_enabled(config)
-    is_hybrid_deploy = _is_pd_hybrid_deploy(config)
-    if not fallback_enabled and not is_hybrid_deploy:
-        if has_pd_roles:
-            message = "PD separate service has no circuit-breaker-available P/D pair and fallback is disabled"
-        else:
-            message = "PD separate service is unavailable and fallback to hybrid is disabled"
-        if req_info is not None:
-            req_info.trace_obj.set_trace_error_message(message)
-        logger.warning("PD separate service cannot route request because hybrid fallback is disabled: %s", message)
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=message)
-
-    if PDRole.ROLE_U in roles or PDRole.ROLE_P in roles:
-        if has_pd_roles and not has_routable_pd_pair and PDRole.ROLE_U in roles:
-            message = "P/D instances are unavailable; falling back to PDHybridRouter via union instances"
-            if req_info is not None:
-                req_info.trace_obj.set_trace_error_message(message)
-            logger.warning(message)
-        elif has_pd_roles and not has_routable_pd_pair and req_info is not None:
-            error_message = "PD separate service degraded to hybrid: P or D instances are circuit-broken"
-            req_info.trace_obj.set_trace_error_message(error_message)
-            logger.warning(error_message)
-        elif req_info is not None and PDRole.ROLE_U not in roles:
-            error_message = "PD separate service degraded to hybrid: only prefill instances available"
-            req_info.trace_obj.set_trace_error_message(error_message)
-            logger.warning(error_message)
+    if decision.router_name == "hybrid":
         return PDHybridRouter
-    raise HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail="No routable inference topology is currently available",
-    )
+    raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=decision.detail)
 
 
 @with_cancellation
@@ -275,7 +301,14 @@ async def handle_request(
         HTTPException: If request body is empty or request fail
     """
 
-    req_info = await __create_request_info(raw_request, request_manager, request_json=request_json)
+    tracker = get_tracker_from_request(raw_request)
+    if tracker is not None:
+        tracker.mark_admitted()
+        tracker.enter_queue()
+
+    req_info = await __create_request_info(raw_request, request_manager, request_json=request_json, config=config)
+    if tracker is not None:
+        req_info._lifecycle_tracker = tracker
 
     if TracerManager().contains_trace_headers(raw_request.headers):
         req_info.trace_obj.parent_context = TracerManager().extract_trace_context(raw_request.headers)
@@ -286,7 +319,42 @@ async def handle_request(
             detail="Scheduler (SchedulingFacade) is required and must be injected by the server",
         )
 
+    tokenization_service = getattr(raw_request.app.state, "tokenization_service", None)
+    obfuscation_service = getattr(raw_request.app.state, "token_obfuscation_service", None)
+    image_obfuscation_service = getattr(raw_request.app.state, "image_obfuscation_service", None)
+    req_info._token_obfuscation_service = obfuscation_service
+    if is_obfuscation_enabled(obfuscation_service, image_obfuscation_service):
+        # Obfuscation requires the complete token-only/Derender contract.
+        spec = get_render_api_spec(req_info.effective_entry_api())
+        if spec is None or not spec.supports_derender:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail=(
+                    "Token-obfuscated inference does not support "
+                    f"{req_info.effective_entry_api()}; use /v1/chat/completions or /v1/completions"
+                ),
+            )
+    tokenized_requests = None
+    if tokenization_service is not None:
+        try:
+            tokenized_requests = await tokenization_service.tokenize(
+                req_info.req_id,
+                req_info.api,
+                req_info.req_data,
+            )
+        except TokenObfuscationError as error:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
+        except ImageObfuscationError as error:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(error)) from error
+        if tokenized_requests is not None:
+            req_info.tokenized_requests = list(tokenized_requests)
+            longest_prompt = max(tokenized_requests, key=lambda item: len(item.prompt_token_ids))
+            req_info.token_ids = list(longest_prompt.prompt_token_ids)
+            req_info.engine_token_ids = list(longest_prompt.physical_prompt_token_ids)
+
     adapt_context_budget(req_info, config)
+    if tokenized_requests is not None:
+        tokenization_service.sync_sampling_params(req_info.req_data, tokenized_requests)
 
     router_impl_class = await select_router_class(scheduler, req_info=req_info, config=config)
 
@@ -298,10 +366,15 @@ async def handle_request(
         request_manager=request_manager,
         sampling_manager=sampling_manager,
     )
+    set_render_client = getattr(router_impl, "set_render_client", None)
+    if callable(set_render_client):
+        set_render_client(tokenization_service.render_client if tokenization_service is not None else None)
 
     try:
         return await router_impl.handle_request()
     except UpstreamHTTPError as e:
+        if tracker is not None:
+            tracker.set_terminal_hint("timeout" if e.status_code in (408, 504) else "failed")
         req_info.trace_obj.set_trace_error_message(f"Proxy endpoint {req_info.api} failed: {e}")
         logger.warning(
             "Upstream inference request failed api=%s status_code=%s phase=%s",
@@ -311,10 +384,19 @@ async def handle_request(
         )
         return render_upstream_error(e)
     except httpx.RequestError as e:
+        if tracker is not None:
+            tracker.set_terminal_hint("timeout" if isinstance(e, httpx.TimeoutException) else "failed")
         req_info.trace_obj.set_trace_error_message(f"Proxy endpoint {req_info.api} failed: {e}")
         logger.warning("Upstream inference transport failed api=%s error=%s", req_info.api, e)
         return render_transport_error(e)
     except RequestCancelledError as e:
+        if tracker is not None:
+            if e.reason == cancel_error.CLIENT_DISCONNECT:
+                tracker.set_terminal_hint("client_disconnect")
+            elif e.reason == cancel_error.INFER_TIMEOUT:
+                tracker.set_terminal_hint("timeout")
+            else:
+                tracker.set_terminal_hint("cancelled")
         req_info.trace_obj.set_trace_error_message(str(e))
         logger.debug(
             "Request cancelled api=%s req_id=%s reason=%s",
@@ -327,14 +409,28 @@ async def handle_request(
         if e.reason == cancel_error.CLIENT_DISCONNECT:
             raise HTTPException(status_code=499, detail=safe_error_msg) from e
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=safe_error_msg) from e
-    except Exception as e:
+    except HTTPException as e:
+        if tracker is not None:
+            if e.status_code == 499:
+                tracker.set_terminal_hint("client_disconnect")
+            elif e.status_code in (408, 504):
+                tracker.set_terminal_hint("timeout")
+            else:
+                tracker.set_terminal_hint("failed")
         req_info.trace_obj.set_trace_error_message(f"Proxy endpoint {req_info.api} failed: {e}")
         logger.error(
             f"Error occurred in proxy server endpoint: {req_info.api}, error: {str(e)}",
             exc_info=True,
         )
-        if isinstance(e, HTTPException):
-            raise e
+        raise
+    except Exception as e:
+        if tracker is not None:
+            tracker.set_terminal_hint("timeout" if isinstance(e, TimeoutError) else "failed")
+        req_info.trace_obj.set_trace_error_message(f"Proxy endpoint {req_info.api} failed: {e}")
+        logger.error(
+            f"Error occurred in proxy server endpoint: {req_info.api}, error: {str(e)}",
+            exc_info=True,
+        )
         safe_error_msg = sanitize_error_message(str(e))
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=safe_error_msg) from e
 
@@ -342,7 +438,10 @@ async def handle_request(
 def _parse_trigger_attempt_seq(raw_request: Request) -> int:
     raw_value = raw_request.query_params.get("attempt")
     if raw_value is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing attempt query parameter")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing attempt query parameter",
+        )
     try:
         return int(raw_value)
     except (TypeError, ValueError) as exc:
@@ -369,7 +468,8 @@ async def handle_metaserver_request(
     if not isinstance(body, dict) or not body:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Empty request json")
 
-    request_id = trim_vllm_engine_request_id(str(body.get("request_id") or ""))
+    engine_request_id = trim_vllm_engine_request_id(str(body.get("request_id") or ""))
+    request_id, id_attempt_seq, generation, prompt_index = parse_token_only_request_id(engine_request_id)
     if not request_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing request_id")
     req_info = await request_manager.get_req_info(request_id)
@@ -384,7 +484,38 @@ async def handle_metaserver_request(
     if not isinstance(attempt, AttemptContext):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trigger attempt not found")
     if attempt.attempt_seq != attempt_seq:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Stale trigger attempt callback")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Stale trigger attempt callback",
+        )
+    if id_attempt_seq is not None and id_attempt_seq != attempt_seq:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Stale trigger attempt callback",
+        )
+    plan = attempt.render_plan
+    if generation is not None and (plan is None or generation != plan.generation):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Stale trigger generation callback",
+        )
+    if plan is None:
+        if prompt_index is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Invalid trigger prompt callback",
+            )
+    else:
+        if prompt_index is None or not 0 <= prompt_index < len(plan.prompts):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Invalid trigger prompt callback",
+            )
+        if engine_request_id != plan.prompts[prompt_index].engine_request_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Invalid trigger prompt callback",
+            )
 
     if scheduler is None:
         raise HTTPException(
@@ -399,7 +530,7 @@ async def handle_metaserver_request(
         request_manager=request_manager,
     )
     try:
-        return await router_impl.handle_metaserver_request(body)
+        return await router_impl.handle_metaserver_request(body, prompt_index=prompt_index)
     except HTTPException:
         raise
     except Exception as e:
@@ -412,6 +543,7 @@ async def __create_request_info(
     raw_request: Request,
     request_manager: RequestManager,
     request_json: dict | None = None,
+    config: CoordinatorConfig | None = None,
 ) -> RequestInfo:
     request_body = await raw_request.body()
     if not request_body:
@@ -433,18 +565,50 @@ async def __create_request_info(
     req_len = len(request_body)
     api = validate_and_sanitize_path(raw_request.url.path)
 
-    req_data = request_json.copy()
     client_expects_token_ids = bool(request_json.get("return_token_ids", False))
 
+    # Merge the X-Agent-Hint legacy-representable fields into the body hint and
+    # keep the decoded header payload for parse_agent_hint, so spec-form blocks
+    # (session{}, agent_status, prediction, strict_priority, spec cache_control)
+    # come from the header only and are not parsed from the request body.
+    # Merge BEFORE copying req_data: otherwise a header-only hint (no body
+    # ``agent_hint`` key) lands only on ``request_json`` and never reaches the
+    # engine (E2E: header-only sessions got 0 blocks on vLLM).
+    header_hint = apply_agent_hint_header(request_json, dict(raw_request.headers))
     apply_session_control_autofill(request_json)
+    req_data = request_json.copy()
+    cache_identity = None
+    if config is not None and config.scheduler_config.kv_conductor_config.identity_mode == "v1":
+        try:
+            cache_identity = resolve_request_cache_identity(req_data, config.request_model_map)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid cache identity fields",
+            ) from exc
+    # The engine view gets a private agent_hint dict: the spec cache_control is
+    # translated for the engine here, while request_json stays header-only for
+    # parse_agent_hint (body fields still win).
+    if isinstance(req_data.get("agent_hint"), dict):
+        req_data["agent_hint"] = dict(req_data["agent_hint"])
+    apply_spec_cache_control_to_engine_body(req_data, header_hint)
     ensure_minimum_messages_for_session_edits(request_json, req_data)
     agent_hint_info = parse_agent_hint(
         request_json,
         headers=dict(raw_request.headers),
+        header_hint=header_hint,
     )
-    return RequestInfo(
+    # WP-E2: entry trust gate — strip untrusted strict_priority before any
+    # consumer can see it (anti-forgery; enabled-off means always stripped).
+    apply_strict_priority_trust(
+        agent_hint_info,
+        dict(raw_request.headers),
+        getattr(config, "strict_priority_config", None),
+    )
+    req_info = RequestInfo(
         req_id=req_id,
         req_data=req_data,
+        cache_identity=cache_identity,
         api=api,
         req_len=req_len,
         entry_api=api,
@@ -452,3 +616,20 @@ async def __create_request_info(
         client_expects_chat_shape=(OpenAIField.MESSAGES in request_json),
         agent_hint_info=agent_hint_info,
     )
+    context_management = getattr(agent_hint_info, "context_management", None)
+    manage_request = context_management is not None and bool(getattr(context_management, "manage_request", False))
+    cache_control = getattr(agent_hint_info, "cache_control", None)
+    if manage_request or cache_control is not None:
+        # Tokenizing a long prompt is CPU-bound; keep it off the event loop.
+        await asyncio.to_thread(_attach_hint_block_offsets, req_info, request_json)
+    # Motor-side affinity can consume hints while the engine keeps its normal
+    # prefix cache (no session block pinning). Manage requests must keep the
+    # hint or the engine cannot resolve the target session.
+    if not manage_request and os.getenv("MOTOR_ENGINE_AGENT_HINT", "1").strip() == "0":
+        req_info.req_data.pop("agent_hint", None)
+    logger.info(
+        "Scheduling metric stage=request_arrive req_id=%s unix_ts=%.6f",
+        req_info.req_id,
+        req_info.status[ReqState.ARRIVE],
+    )
+    return req_info

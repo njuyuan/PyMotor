@@ -1,0 +1,123 @@
+{
+  "version": "v2.0",
+  "motor_deploy_config": {
+    "p_instances_num": 2,
+    "d_instances_num": 1,
+    "single_p_instance_pod_num": 1,
+    "single_d_instance_pod_num": 2,
+    "p_pod_npu_num": 8,
+    "d_pod_npu_num": 8,
+    "image_name": "<请按实际情况填写镜像名称>",
+    "job_id": "mindie-motor",
+    "hardware_type": "Ascend950",
+    "auto_gen_hccl_root_info": true,
+    "weight_mount_path": "<请填写GLM-5.1-w4a4c8-mxfp4权重目录>"
+  },
+  "motor_controller_config": {},
+  "motor_coordinator_config": {},
+  "motor_engine_prefill_config": {
+    "engine_type": "vllm",
+    "engine_config": {
+      "model": "<请填写GLM-5.1-w4a4c8-mxfp4权重目录>",
+      "prefill-context-parallel-size": 8,
+      "max-model-len": 135000,
+      "max-num-batched-tokens": 8192,
+      "served_model_name": "glm-5.1",
+      "gpu_memory_utilization": 0.95,
+      "enable_expert_parallel": true,
+      "max-num-seqs": 8,
+      "enable-prefix-caching": true,
+      "trust-remote-code": true,
+      "enforce-eager": true,
+      "quantization": "ascend",
+      "enable-auto-tool-choice": true,
+      "tool-call-parser": "glm47",
+      "reasoning-parser": "glm45",
+      "kv-cache-dtype": "fp8",
+      "attention_config": {
+        "indexer_kv_dtype": "fp8"
+      },
+      "speculative-config": {
+        "num_speculative_tokens": 1,
+        "method": "deepseek_mtp",
+        "enforce_eager": true
+      },
+      "hf-overrides": {
+        "use_index_cache": true,
+        "index_topk_freq": 4
+      },
+      "kv_transfer_config": {
+        "kv_connector": "MooncakeConnectorV1",
+        "kv_role": "kv_producer",
+        "kv_port": "30100",
+        "kv_connector_extra_config": {
+          "ascend_local_comm_res_path": "/etc/hixlep"
+        }
+      },
+      "additional-config": {
+        "enable_cpu_binding": "True",
+        "multistream_overlap_shared_expert": "True",
+        "recompute_scheduler_enable": "True",
+        "enable_flashcomm1": true
+      },
+      "data_parallel_size": 1,
+      "tensor_parallel_size": 1,
+      "pipeline_parallel_size": 1,
+      "data_parallel_rpc_port": 12325
+    }
+  },
+  "motor_engine_decode_config": {
+    "engine_type": "vllm",
+    "engine_config": {
+      "model": "<请填写GLM-5.1-w4a4c8-mxfp4权重目录>",
+      "max-model-len": 135000,
+      "max-num-batched-tokens": 240,
+      "served_model_name": "glm-5.1",
+      "gpu_memory_utilization": 0.95,
+      "enable_expert_parallel": true,
+      "max-num-seqs": 60,
+      "enable-prefix-caching": true,
+      "trust-remote-code": true,
+      "quantization": "ascend",
+      "enable-auto-tool-choice": true,
+      "tool-call-parser": "glm47",
+      "reasoning-parser": "glm45",
+      "kv-cache-dtype": "fp8",
+      "attention_config": {
+        "indexer_kv_dtype": "fp8"
+      },
+      "compilation-config": {
+        "cudagraph_mode": "FULL_DECODE_ONLY"
+      },
+      "speculative-config": {
+        "num_speculative_tokens": 3,
+        "method": "deepseek_mtp",
+        "enforce_eager": true
+      },
+      "hf-overrides": {
+        "use_index_cache": true,
+        "index_topk_freq": 4
+      },
+      "kv_transfer_config": {
+        "kv_connector": "MooncakeConnectorV1",
+        "kv_role": "kv_consumer",
+        "kv_port": "30300",
+        "kv_connector_extra_config": {
+          "ascend_local_comm_res_path": "/etc/hixlep"
+        }
+      },
+      "additional-config": {
+        "enable_cpu_binding": "True",
+        "multistream_overlap_shared_expert": "True",
+        "recompute_scheduler_enable": "True",
+        "finegrained_tp_config": {
+          "lmhead_tensor_parallel_size": 8
+        }
+      },
+      "data_parallel_size": 16,
+      "tensor_parallel_size": 1,
+      "pipeline_parallel_size": 1,
+      "data_parallel_rpc_port": 12325
+    }
+  }
+}

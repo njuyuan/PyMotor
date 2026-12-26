@@ -62,7 +62,7 @@ python3 $CONFIGMAP_PATH/prestop.py --max-wait 15 --poll-interval 3
 |------|------|
 | `POD_IP` | 本 Pod IP，用于访问 NodeManager |
 | `CONFIGMAP_PATH` | ConfigMap 挂载路径（如 `/mnt/configmap`） |
-| `CONFIG_PATH` | 运行时配置路径（如 `/usr/local/Ascend/pyMotor/conf`） |
+| `CONFIG_PATH` | 运行时配置路径（如 `/usr/local/Ascend/Motor/conf`） |
 
 NodeManager 端口从 `user_config.json` 读取，缺省为 **1026**。
 
@@ -77,7 +77,7 @@ NodeManager 端口从 `user_config.json` 读取，缺省为 **1026**。
 
 输出重定向到 PID 1 的 stdout，可通过 `kubectl logs <pod>` 查看，关键字：
 
-- `PRESTOP HOOK START` / `END`
+- `[prestop] Args:` / `[prestop] Exit code:`
 - `Found NM PID`
 - `active=`（每轮排队/运行请求数）
 - `All requests drained` 或 `Timeout`
@@ -86,5 +86,13 @@ NodeManager 端口从 `user_config.json` 读取，缺省为 **1026**。
 ## 测试
 
 ```bash
-python -m pytest tests/e2e/test_prestop_e2e.py -q
+bash tests/run_tests.sh tests/e2e/test_prestop_e2e.py
 ```
+
+## Standalone MemCache 缩容数据迁移
+
+主动缩容迁移的配置和操作步骤见[KV 池化迁移能力](../../../docs/zh/user_guide/features/inference_scheduling/kv_cache_store/kv_migration.md)。开启功能后，部署时同时应用 Controller 命名空间的只读 Role 和 RoleBinding，并确保同一池中有符合条件且会保留的实例。
+
+Pod 终止时，`preStop` 在摘流后尝试迁移。条件不满足时可能跳过提交，迁移失败或超时后 Pod 仍会退出。迁移预算由 `kv_migration_timeout_sec` 控制，默认 30 秒，与等待请求排空的 `--max-wait` 分开计算。
+
+验证结果时，从 `preStop` 日志中的 `drain_id` 查询作业结果。如果提交结果未知，保留 NodeManager 的作业记录，并先核对 MetaService 日志再考虑重试，以免重复提交。

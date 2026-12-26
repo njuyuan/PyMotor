@@ -47,6 +47,7 @@ class HeartbeatManager(ThreadSafeSingleton):
         self._role = "prefill"
         self._instance_id = -1
         self._endpoints: list[Endpoint] = []
+        self._retired_endpoint_ids: set[int] = set()
         self._heartbeat_report_thread = threading.Thread(
             target=self._report_heartbeat_loop,
             daemon=True,
@@ -65,6 +66,7 @@ class HeartbeatManager(ThreadSafeSingleton):
         self._is_started_after_restore = False
         self._started_after_restore_lock = threading.Lock()
         self._endpoints_generation = 0
+        self._heartbeat_frozen = threading.Event()
 
         self._initialized = True
         logger.info("HeartBeatManager module start.")
@@ -98,12 +100,42 @@ class HeartbeatManager(ThreadSafeSingleton):
             self.heartbeat_interval_seconds = config.basic_config.heartbeat_interval_seconds
             logger.info("HeartbeatManager configuration updated")
 
+    def freeze_heartbeat(self) -> None:
+        """Pause engine status probing and heartbeat reporting during role switch."""
+        self._heartbeat_frozen.set()
+        logger.info("Heartbeat reporting frozen")
+
+    def unfreeze_heartbeat(self) -> None:
+        """Resume engine status probing and heartbeat reporting."""
+        self._heartbeat_frozen.clear()
+        logger.info("Heartbeat reporting unfrozen")
+
+    def is_heartbeat_frozen(self) -> bool:
+        """Return True while heartbeat probing and reporting are frozen."""
+        return self._heartbeat_frozen.is_set()
+
+    def apply_role_switch_config(self, config: NodeManagerConfig, target_role: str) -> None:
+        """Apply reloaded config and clear old endpoints for the new role."""
+        with self.config_lock:
+            self._config = config
+            self.heartbeat_interval_seconds = config.basic_config.heartbeat_interval_seconds
+        with self._endpoint_lock:
+            self._job_name = config.basic_config.job_name
+            self._role = target_role
+            self._instance_id = -1
+            self._endpoints.clear()
+            self._retired_endpoint_ids.clear()
+            self._endpoints_generation += 1
+            self._is_within_grace_period = True
+        logger.info("HeartbeatManager configuration updated for role switch to %s", target_role)
+
     def update_endpoint(self, node_manager_info: StartCmdMsg) -> None:
         with self._endpoint_lock:
             self._job_name = node_manager_info.job_name
             self._role = node_manager_info.role
             self._instance_id = node_manager_info.instance_id
             self._endpoints.clear()
+            self._retired_endpoint_ids.clear()
             for item in node_manager_info.endpoints:
                 self._endpoints.append(item)
             self._endpoints_generation += 1
@@ -111,25 +143,44 @@ class HeartbeatManager(ThreadSafeSingleton):
         if self._thread_started:
             self._engine_status_thread_start_time = time.time()
 
+    def reset_after_engine_restart(self, endpoints: list[Endpoint]) -> None:
+        """Start a fresh heartbeat generation for the complete launch topology."""
+        with self._endpoint_lock:
+            self._retired_endpoint_ids.clear()
+            self._endpoints = [endpoint.model_copy(deep=True) for endpoint in endpoints]
+            for endpoint in self._endpoints:
+                endpoint.status = EndpointStatus.INITIAL
+                endpoint.engine_rank = None
+            self._endpoints_generation += 1
+            self._is_within_grace_period = True
+            self._engine_status_thread_start_time = time.time()
+
     def has_abnormal_endpoints(self) -> bool:
         """True when any managed endpoint is ABNORMAL.
 
-        State fact for the Daemon's suicide arbitration — the heartbeat
+        State fact for the Daemon's heartbeat arbitration — the heartbeat
         module only maintains endpoint state; the Daemon decides whether to
-        kill the pod.
+        report a fault.
         """
         with self._endpoint_lock:
-            return any(item.status == EndpointStatus.ABNORMAL for item in self._endpoints)
+            return any(
+                item.id not in self._retired_endpoint_ids and item.status == EndpointStatus.ABNORMAL
+                for item in self._endpoints
+            )
 
     def normal_endpoint_ids(self) -> list[int]:
         """Ids of the endpoints currently NORMAL.
 
-        State fact for the Daemon's suicide arbitration: an endpoint that was
+        State fact for the Daemon's heartbeat arbitration: an endpoint that was
         never NORMAL is still cold-starting (model loading) — its ABNORMAL
         observations must not be reported as engine death.
         """
         with self._endpoint_lock:
-            return [item.id for item in self._endpoints if item.status == EndpointStatus.NORMAL]
+            return [
+                item.id
+                for item in self._endpoints
+                if item.id not in self._retired_endpoint_ids and item.status == EndpointStatus.NORMAL
+            ]
 
     def abnormal_endpoint_ids(self) -> list[int]:
         """Ids of the endpoints currently ABNORMAL.
@@ -139,14 +190,51 @@ class HeartbeatManager(ThreadSafeSingleton):
         crash) — either way the engine is unusable and must be relaunched.
         """
         with self._endpoint_lock:
-            return [item.id for item in self._endpoints if item.status == EndpointStatus.ABNORMAL]
+            return [
+                item.id
+                for item in self._endpoints
+                if item.id not in self._retired_endpoint_ids and item.status == EndpointStatus.ABNORMAL
+            ]
+
+    def retire_endpoints(self, endpoint_ids: list[int]) -> None:
+        """Exclude committed scale-down ranks from heartbeat and arbitration facts."""
+        with self._endpoint_lock:
+            self._validate_retire_endpoints_locked(endpoint_ids)
+            self._retired_endpoint_ids.update(endpoint_ids)
+            self._endpoints_generation += 1
+        logger.info("Retired local DP ranks after scale-down commit: %s", sorted(endpoint_ids))
+
+    def validate_retire_endpoints(self, endpoint_ids: list[int]) -> None:
+        """Validate a retirement set without changing heartbeat state."""
+        with self._endpoint_lock:
+            self._validate_retire_endpoints_locked(endpoint_ids)
+
+    def _validate_retire_endpoints_locked(self, endpoint_ids: list[int]) -> None:
+        managed_ids = {item.id for item in self._endpoints}
+        missing = set(endpoint_ids) - managed_ids
+        if missing:
+            raise ValueError("cannot retire unmanaged endpoint ids: %s" % sorted(missing))
 
     def endpoints_generation(self) -> int:
-        """Incremented on every endpoint update (Daemon resets its suicide
+        """Incremented on every endpoint update (Daemon resets its arbitration
         count when this changes).
         """
         with self._endpoint_lock:
             return self._endpoints_generation
+
+    def get_endpoints(self, include_headless: bool = False) -> list[Endpoint]:
+        """Return a stable snapshot of all endpoints owned by this NodeManager."""
+        with self._endpoint_lock:
+            return [e for e in self._endpoints if include_headless or not e.headless]
+
+    def get_active_endpoints(self, include_headless: bool = False) -> list[Endpoint]:
+        """Return endpoints that have not been committed as retired."""
+        with self._endpoint_lock:
+            return [
+                endpoint
+                for endpoint in self._endpoints
+                if endpoint.id not in self._retired_endpoint_ids and (include_headless or not endpoint.headless)
+            ]
 
     def is_within_grace_period(self) -> bool:
         """True during the 120s cold-start window after endpoints were set."""
@@ -173,6 +261,8 @@ class HeartbeatManager(ThreadSafeSingleton):
             if not self._endpoints:
                 return False
             for endpoint in self._endpoints:
+                if endpoint.id in self._retired_endpoint_ids:
+                    continue
                 if endpoint.status == EndpointStatus.ABNORMAL:
                     return False
         return True
@@ -189,6 +279,8 @@ class HeartbeatManager(ThreadSafeSingleton):
                 logger.debug("[snapshot] No endpoints were pulled up yet")
                 return False
             for endpoint in self._endpoints:
+                if endpoint.id in self._retired_endpoint_ids:
+                    continue
                 if endpoint.status != EndpointStatus.NORMAL:
                     logger.warning(
                         "Endpoint %d at %s:%s is in status %s",
@@ -221,7 +313,11 @@ class HeartbeatManager(ThreadSafeSingleton):
         from motor.node_manager.core.daemon import Daemon  # pylint: disable=cyclic-import
 
         with self._endpoint_lock:
-            endpoints = [endpoint for endpoint in self._endpoints if not endpoint.headless]
+            endpoints = [
+                endpoint
+                for endpoint in self._endpoints
+                if endpoint.id not in self._retired_endpoint_ids and not endpoint.headless
+            ]
         daemon = Daemon()
         return [target for endpoint in endpoints if (target := daemon.get_engine_metrics_target(endpoint)) is not None]
 
@@ -261,6 +357,8 @@ class HeartbeatManager(ThreadSafeSingleton):
             self.stop_event.wait(1)
 
     def _refresh_native_engine_status(self) -> None:
+        if self._heartbeat_frozen.is_set():
+            return
         with self._endpoint_lock:
             endpoints_snapshot = list(self._endpoints)
             generation_at_start = self._endpoints_generation
@@ -277,6 +375,21 @@ class HeartbeatManager(ThreadSafeSingleton):
         daemon = Daemon()
         for item in endpoints_snapshot:
             original_status = item.status
+
+            if is_restored_from_host_side_snapshot() and (
+                not self.is_started_after_restore() or item.ip != self._config.api_config.pod_ip
+            ):
+                # Both IPs can still be stale and equal before registration preparation.
+                logger.debug(
+                    "[snapshot] Node manager is restored and continued from stale endpoints_snapshot query loop, "
+                    "keeping stale status: %s, old endpoint ip=%s, new endpoint ip=%s",
+                    item.status,
+                    item.ip,
+                    self._config.api_config.pod_ip,
+                )
+                updated_endpoints.append(item)
+                continue
+
             try:
                 runtime_state = daemon.get_engine_runtime_state(item, instance_id_at_start)
             except Exception as e:
@@ -294,11 +407,13 @@ class HeartbeatManager(ThreadSafeSingleton):
                 RuntimeState.STOPPED: EndpointStatus.ABNORMAL,
             }.get(runtime_state)
 
-            if is_restored_from_host_side_snapshot() and item.ip != self._config.api_config.pod_ip:
-                # If restored from host side snapshot and not started after restore(pod_ip do not refresh yet), keep original status
+            if is_restored_from_host_side_snapshot() and (
+                not self.is_started_after_restore() or item.ip != self._config.api_config.pod_ip
+            ):
+                # A probe can span restore; reject its result before restore start completes.
                 logger.info(
                     "[snapshot] Node manager is restored from host side snapshot and not started after restore, "
-                    "keeping stale status: %s, old endpoint ip=%s, new endpoint ip=%s",
+                    "ignore stale status: %s, old endpoint ip=%s, new endpoint ip=%s",
                     original_status,
                     item.ip,
                     self._config.api_config.pod_ip,
@@ -344,12 +459,29 @@ class HeartbeatManager(ThreadSafeSingleton):
 
     def _report_heartbeat_loop(self) -> None:
         while not self.stop_event.is_set():
+            if self._heartbeat_frozen.is_set():
+                with self.config_lock:
+                    sleep_interval = min(float(self.heartbeat_interval_seconds), 0.5)
+                self.stop_event.wait(sleep_interval)
+                continue
             is_normal = True
+            is_all_paused = False
+            sent_after_restore_start = False
             try:
-                with self._endpoint_lock:
-                    is_normal = all(item.status == EndpointStatus.NORMAL for item in self._endpoints)
+                # A stale heartbeat with stale ins_id will block next instance snapshot restore
+                # since controller set re-register flag for this instance
+                # stale heartbeat should be filtered by the boolean: sent_after_restore_start
+                if is_restored_from_host_side_snapshot():
+                    sent_after_restore_start = self.is_started_after_restore()
 
-                    endpoint_status_list = {item.id: item.status for item in self._endpoints}
+                with self._endpoint_lock:
+                    active_endpoints = [item for item in self._endpoints if item.id not in self._retired_endpoint_ids]
+                    is_normal = all(item.status == EndpointStatus.NORMAL for item in active_endpoints)
+                    is_all_paused = bool(active_endpoints) and all(
+                        item.status == EndpointStatus.PAUSED for item in active_endpoints
+                    )
+
+                    endpoint_status_list = {item.id: item.status for item in active_endpoints}
 
                 # If container snapshot enabled
                 # During cold start, when suspend done, node manager should not report heartbeat to controller until engine checkpoint is done
@@ -387,7 +519,11 @@ class HeartbeatManager(ThreadSafeSingleton):
                     logger.warning("[snapshot] Node manager is restored from host side snapshot, registering...")
                     self._register_after_restore()
                 elif "503" in str(e):
-                    if not is_restored_from_host_side_snapshot() or self.is_started_after_restore():
+                    if is_restored_from_host_side_snapshot() and not sent_after_restore_start:
+                        logger.info("[snapshot] Ignoring heartbeat 503 sent before restore start completed")
+                    elif self._heartbeat_frozen.is_set() or is_all_paused:
+                        logger.info("Ignoring heartbeat 503 while endpoints are paused or heartbeat is frozen")
+                    else:
                         logger.warning("Received 503, maybe controller has been restarted, reregistering...")
                         self._reregister()
                 else:
@@ -398,7 +534,7 @@ class HeartbeatManager(ThreadSafeSingleton):
                             window_sec=60,
                         )
 
-            # Suicide arbitration moved to the Daemon's process monitor:
+            # Heartbeat arbitration moved to the Daemon:
             # this module only reports the endpoint-state facts.
             with self.config_lock:
                 time.sleep(self.heartbeat_interval_seconds)

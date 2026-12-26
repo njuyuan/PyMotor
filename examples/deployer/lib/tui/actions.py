@@ -28,6 +28,10 @@ from .state import PodProgressState
 from .tui_utils import visible_length
 
 
+class DeployAborted(Exception):
+    """Deploy was aborted by the user (Ctrl-C) from an interactive TUI prompt."""
+
+
 class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outside-init
     """Mixin providing action methods for :class:`DeployInteractiveSession`.
 
@@ -47,6 +51,17 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
     # ------------------------------------------------------------------
     # Pod re-scan (picks up pods that appear after initial discovery)
     # ------------------------------------------------------------------
+
+    def _rbg_pods(self) -> dict[str, str] | None:
+        if self.user_config.get(C.MOTOR_DEPLOY_CONFIG, {}).get("deploy_mode") != C.DEPLOY_MODE_RBG:
+            return None
+
+        from lib.rbg.config import deployment_settings
+
+        from .step import engine_pods
+
+        settings = deployment_settings(self.user_config)
+        return engine_pods(self.namespace, settings["rbg_name"])
 
     @staticmethod
     def _pod_prefix(pod_name: str) -> str:
@@ -69,6 +84,16 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
         """
         from .step import shell_get_pod  # pylint: disable=import-outside-toplevel
 
+        try:
+            records = self._rbg_pods()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self._set_status(f"RBG Pod discovery failed: {exc}", 3.0)
+            return
+        if records is not None:
+            if records != getattr(self, "_rbg_pod_uids", {}):
+                # Cancel and join old tails before starting a same-name replacement Pod.
+                self._start_progress_monitor()
+            return
         new_pods = shell_get_pod(self.namespace)
         if not new_pods:
             return
@@ -218,15 +243,32 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
         if self._ctx is None:
             return
 
+        # Keep the current monitors alive if discovery is temporarily unavailable.
+        try:
+            records = self._rbg_pods()
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self._set_status(f"RBG Pod discovery failed: {exc}", 3.0)
+            return
+
         # Wipe stale state from any previous run.
         # _cleanup_monitors SETS the cancel event to stop old threads;
         # clear it AFTER so new threads start with a fresh event.
+        if records is not None:
+            old_threads = list(self._monitor_threads)
+            if hasattr(self, "_progress_monitor"):
+                self._progress_monitor.cancel()
         self._cleanup_monitors()
+        if records is not None and any(thread.is_alive() for thread in old_threads):
+            self._monitor_threads.extend(thread for thread in old_threads if thread.is_alive())
+            self._set_status("Waiting for previous Pod log monitors to stop", 2.0)
+            return
         self._cancel_event.clear()
 
-        list_pod = shell_get_pod(self.namespace)
+        if records is not None:
+            self._rbg_pod_uids = records
+        list_pod = list(records) if records is not None else shell_get_pod(self.namespace)
 
-        if not list_pod:
+        if not list_pod and records is None:
             self._set_status(
                 f"{C.Style.RED}✗ No pods found in {self.namespace}.{C.Style.RESET}",
                 2.0,
@@ -357,8 +399,24 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
         threading.Thread(target=_run, daemon=True).start()
         self._log_running = True  # optimistic; _run sets to False on real failure
 
+    def _log_collect_scope(self) -> tuple[str, str]:
+        """Namespace and optional service_name currently written in log_config.ini."""
+        namespace = self.namespace
+        service_name = ""
+        ini_path = os.path.join(self.deployer_dir, "log_collect", "log_config.ini")
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(ini_path)
+            namespace = (parser.get("LogSetting", "name_space", fallback=namespace) or namespace).strip() or namespace
+            service_name = (parser.get("LogSetting", "service_name", fallback="") or "").strip()
+        except (configparser.Error, OSError):
+            return namespace, ""
+        return namespace, service_name
+
     def _stop_log_collection(self) -> None:
-        stop_file = os.path.join(self.deployer_dir, "log_collect", f"stop_log_{self.namespace}")
+        namespace, service_name = self._log_collect_scope()
+        stop_name = f"stop_log_{namespace}_{service_name}" if service_name else f"stop_log_{namespace}"
+        stop_file = os.path.join(self.deployer_dir, "log_collect", stop_name)
         try:
             with open(stop_file, 'w', encoding='utf-8') as f:
                 f.write('stop')
@@ -377,8 +435,12 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
     # Text input (raw terminal mode)
     # ------------------------------------------------------------------
 
-    def _read_line(self, prompt: str, default: str = "") -> str | None:
+    def _read_line(self, prompt: str, default: str = "", *, ctrl_c_aborts: bool = False) -> str | None:
         """Read a line of text from the user.  Returns ``None`` on Escape.
+
+        ``ctrl_c_aborts=True`` turns Ctrl-C into :class:`DeployAborted` instead of
+        returning ``None``, so an inner prompt can abort the running operation the
+        way Ctrl-C aborts the CLI.
 
         Supports Tab path completion with bash-like behaviour:
         first Tab completes the common prefix; a second Tab (without
@@ -450,6 +512,8 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
             if code == 0x03:  # Ctrl-C
                 _clear_candidates()
                 ctx.write_at(input_row, 1, '\033[K')
+                if ctrl_c_aborts:
+                    raise DeployAborted('deploy aborted by user')
                 return None
             if code in (0x7F, 0x08):  # Backspace
                 if buffer:
@@ -527,7 +591,7 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
         )
 
         config_dir = self._read_line(
-            f"{C.Style.BOLD}Config dir:{C.Style.RESET} {C.Style.DIM}(e.g. ../infer_engines/vllm){C.Style.RESET}",
+            f"{C.Style.BOLD}Config dir:{C.Style.RESET} {C.Style.DIM}(e.g. ../../model_configs/vllm){C.Style.RESET}",
             default=self._last_config_dir,
         )
         self._status_msg = None
@@ -560,31 +624,52 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
 
         captured_log: str = ""
         try:
-            from lib.utils import read_json
-            from lib.config_validator import resolve_config_paths, validate_pd_hybrid_config
-            from lib.config_validator import validate_pd_hybrid_infer_service_template
+            from lib.config_validator import (
+                resolve_config_paths,
+                validate_pd_hybrid_config,
+                validate_pd_hybrid_infer_service_template,
+            )
+            from lib.container_snapshot import (
+                resolve_infer_service_template,
+                validate_container_snapshot_config,
+            )
             from lib.generator.engine import validate_instance_nums
-            from lib.generator.k8s_utils import set_user_config_path
+            from lib.generator.k8s_utils import get_deploy_mode_from_config, set_user_config_path
+            from lib.utils import read_json
 
             user_config_path, env_config_path = resolve_config_paths(config_dir, None, None)
             set_user_config_path(user_config_path)
             os.makedirs(C.OUTPUT_ROOT_PATH, exist_ok=True)
 
             user_config = read_json(user_config_path)
+            validate_container_snapshot_config(user_config)
 
             if C.HYBRID_INSTANCES_NUM in user_config.get(C.MOTOR_DEPLOY_CONFIG, {}):
                 from lib.utils import get_deploy_paths
 
                 validate_pd_hybrid_config(user_config)
-                paths = get_deploy_paths()
-                validate_pd_hybrid_infer_service_template(user_config, paths["infer_service_input_yaml"])
+                if get_deploy_mode_from_config(user_config[C.MOTOR_DEPLOY_CONFIG]) != C.DEPLOY_MODE_RBG:
+                    paths = get_deploy_paths()
+                    validate_pd_hybrid_infer_service_template(
+                        user_config, resolve_infer_service_template(paths, user_config)
+                    )
             validate_instance_nums(user_config)
 
             # Deploy
             self._set_status(f"{C.Style.BOLD}⏳ Deploying...{C.Style.RESET}", duration=60)
             import deploy as deploy_mod
+            from lib import nodeport_allocator
 
-            deploy_mod.deploy_services(user_config, env_config_path, dry_run=False, auto_log_collect=False)
+            # NodePort conflict prompts must go through the TUI reader: builtin
+            # input() cannot receive Enter while the terminal is in raw mode.
+            nodeport_allocator.set_conflict_prompt_reader(self._prompt_nodeport_conflict)
+            try:
+                deploy_mod.deploy_services(user_config, env_config_path, dry_run=False, auto_log_collect=False)
+            finally:
+                nodeport_allocator.set_conflict_prompt_reader(None)
+        except DeployAborted:
+            self._set_status(f"{C.Style.YELLOW}Deploy aborted by user.{C.Style.RESET}", 3.0)
+            return
         except Exception as e:
             root.handlers[:] = old_handlers
             self._set_status(f"{C.Style.RED}✗ Deploy failed: {e}{C.Style.RESET}", 3.0)
@@ -626,6 +711,26 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
             10.0,
         )
 
+    def _prompt_nodeport_conflict(self, prompt: str) -> str | None:
+        """Read a NodePort conflict answer through the TUI line editor.
+
+        ``deploy_services`` would ask with builtin ``input()``, which is unusable
+        while the TUI holds the terminal in raw mode: Enter arrives as CR (input()
+        waits for LF) and nothing is echoed. Reading through ``_read_line`` keeps
+        the prompt visible and responsive. ``None`` (Esc / empty Enter) keeps the
+        conflicting port, matching the empty answer in the CLI path; Ctrl-C raises
+        :class:`DeployAborted` so the deploy can be stopped like in the CLI.
+
+        Keys pressed while the deploy was running are dropped first: lingering
+        bytes would otherwise answer the prompt before the user sees it.
+        """
+        if self._ctx is None:
+            return None
+        self._ctx.flush_input()
+        answer = self._read_line(prompt, ctrl_c_aborts=True)
+        self._set_status(f"{C.Style.BOLD}⏳ Deploying...{C.Style.RESET}", duration=60)
+        return answer
+
     def _update_config(self) -> None:
         """Prompt for a config directory, then update ConfigMap."""
         ctx = self._ctx
@@ -643,7 +748,7 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
         )
 
         config_dir = self._read_line(
-            f"{C.Style.BOLD}Config dir:{C.Style.RESET} {C.Style.DIM}(e.g. ../infer_engines/vllm){C.Style.RESET}",
+            f"{C.Style.BOLD}Config dir:{C.Style.RESET} {C.Style.DIM}(e.g. ../../model_configs/vllm){C.Style.RESET}",
             default=self._last_config_dir,
         )
         self._status_msg = None
@@ -655,8 +760,8 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
         config_dir = config_dir.strip()
 
         try:
-            from lib.utils import read_json
             from lib.config_validator import resolve_config_paths
+            from lib.utils import read_json
 
             user_config_path, _ = resolve_config_paths(config_dir, None, None)
             user_config = read_json(user_config_path)
@@ -742,6 +847,16 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
 
     def _exec_delete(self, ns: str) -> None:
         """Run the delete.sh script and stream its output live below the box."""
+        if self.user_config.get(C.MOTOR_DEPLOY_CONFIG, {}).get("deploy_mode") == C.DEPLOY_MODE_RBG:
+            try:
+                from lib.rbg.lifecycle import delete_rbg
+
+                delete_rbg(self.user_config)
+            except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                self._set_status(f"RBG deletion failed: {exc}", 3.0)
+                return
+            self._reset_after_delete()
+            return
         ctx = self._ctx
         delete_sh = os.path.join(self.deployer_dir, "delete.sh")
         if not os.path.exists(delete_sh):
@@ -837,7 +952,10 @@ class _DeployActionsMixin:  # pylint: disable=no-member,attribute-defined-outsid
                 3.0,
             )
 
-        # After delete, reset to undeployed state and return to menu
+        self._reset_after_delete()
+
+    def _reset_after_delete(self) -> None:
+        """Clear the local deployment state and restore the deployment menu."""
         self._stop_progress_monitor()
         self._stop_pod_watcher()
         self._deployed = False

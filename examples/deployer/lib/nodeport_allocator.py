@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import yaml
@@ -39,6 +40,24 @@ _CONTAINER_PORT_COORD_METRICS = 1027
 
 _SHOWLOG_ROLE_COORDINATOR = "coordinator"
 _SHOWLOG_ROLE_CONTROLLER = "controller"
+
+# The interactive TUI keeps the terminal in raw mode, where builtin input() never
+# receives a line terminator (Enter arrives as CR, input() waits for LF) and keys
+# are not echoed. The TUI installs its own raw-mode line reader here while it runs
+# deploy, so conflict prompts stay usable inside the TUI.
+_conflict_prompt_reader: Callable[[str], str | None] | None = None
+
+
+def set_conflict_prompt_reader(reader: Callable[[str], str | None] | None) -> None:
+    """Install (or clear with ``None``) the reader used for conflict answers.
+
+    ``reader`` receives the prompt text and returns the raw answer, or ``None``
+    when the user cancels; cancelling keeps the conflicting port (same as ``N``).
+    Exceptions raised by the reader propagate, so a UI can abort the deploy the
+    same way Ctrl-C aborts the CLI (the TUI does this).
+    """
+    global _conflict_prompt_reader
+    _conflict_prompt_reader = reader
 
 
 @dataclass(frozen=True)
@@ -62,11 +81,29 @@ class ClusterNodePort:
     service_name: str
 
 
-def _purpose_for(service_name: str, container_port: int | None) -> str:
+def _purpose_for(
+    service_name: str,
+    container_port: int | None,
+    *,
+    role_name: str | None = None,
+    app_name: str | None = None,
+) -> str:
     name = str(service_name or "").lower()
+    role = str(role_name or "").lower()
+    app = str(app_name or "").lower()
+    obs_name = is_observability_service_name(name)
+    if role == "controller" or "controller" in app:
+        if obs_name:
+            return "Controller observability"
+        return f"Service {service_name or 'unknown'}"
+    if role == "coordinator" or "coordinator" in app:
+        if obs_name:
+            return "Coordinator metrics"
+        if "mgmt" in name or "management" in name:
+            return f"Service {service_name or 'unknown'}"
+        return "Coordinator infer"
     if "infer" in name or container_port == _CONTAINER_PORT_COORD_INFER:
         return "Coordinator infer"
-    obs_name = is_observability_service_name(name)
     if "controller" in name and obs_name:
         return "Controller observability"
     if obs_name and "coordinator" not in name and container_port == _CONTAINER_PORT_COORD_METRICS:
@@ -102,6 +139,7 @@ def _planned_from_service_spec(
     svc_spec: dict,
     infer_set_name: str | None = None,
     role_name: str | None = None,
+    app_name: str | None = None,
 ) -> list[PlannedNodePort]:
     planned: list[PlannedNodePort] = []
     for port_entry in (svc_spec or {}).get("ports") or []:
@@ -131,7 +169,7 @@ def _planned_from_service_spec(
                 yaml_path=yaml_path,
                 service_name=svc_name,
                 service_namespace=svc_ns,
-                purpose=_purpose_for(svc_name, container_port_i),
+                purpose=_purpose_for(svc_name, container_port_i, role_name=role_name, app_name=app_name),
                 container_port=container_port_i,
                 infer_set_name=infer_set_name,
                 role_name=role_name,
@@ -142,11 +180,14 @@ def _planned_from_service_spec(
 
 def _collect_from_service_doc(doc: dict, yaml_path: str) -> list[PlannedNodePort]:
     meta = doc.get("metadata") or {}
+    spec = doc.get("spec") or {}
+    selector = spec.get("selector") or {}
     return _planned_from_service_spec(
         yaml_path=yaml_path,
         svc_name=meta.get("name") or "",
         svc_ns=meta.get("namespace") or "",
-        svc_spec=doc.get("spec") or {},
+        svc_spec=spec,
+        app_name=selector.get("app"),
     )
 
 
@@ -424,9 +465,14 @@ def _log_conflict_guidance(item: PlannedNodePort, owner: ClusterNodePort) -> Non
 
 
 def _conflict_file_paths() -> tuple[str, str]:
-    os.makedirs(C.OUTPUT_ROOT_PATH, exist_ok=True)
-    coordinator_path = os.path.join(C.OUTPUT_ROOT_PATH, C.NODEPORT_CONFLICT_COORDINATOR_FILE)
-    controller_path = os.path.join(C.OUTPUT_ROOT_PATH, C.NODEPORT_CONFLICT_CONTROLLER_FILE)
+    # Must match where create_motor_config_configmap reads them from, which is the
+    # per-service output root once a service identity is set.
+    from lib.service_identity import output_root  # pylint: disable=import-outside-toplevel
+
+    out_root = output_root()
+    os.makedirs(out_root, exist_ok=True)
+    coordinator_path = os.path.join(out_root, C.NODEPORT_CONFLICT_COORDINATOR_FILE)
+    controller_path = os.path.join(out_root, C.NODEPORT_CONFLICT_CONTROLLER_FILE)
     return coordinator_path, controller_path
 
 
@@ -513,19 +559,25 @@ def _prompt_one_conflict(
     )
     logger.info("[NodePort] Suggested NodePort range: %d-%d", NODEPORT_MIN, NODEPORT_MAX)
 
-    if not sys.stdin.isatty():
+    reader = _conflict_prompt_reader
+    if reader is None and not sys.stdin.isatty():
         logger.error("[NodePort] stdin is not a TTY; treating as N for port %d.", item.port)
         _log_conflict_guidance(item, owner)
         return None
 
+    prompt = f"[NodePort] {item.port} ({item.purpose}) -> y / <port> / N: "
     while True:
         try:
-            answer = input(f"[NodePort] {item.port} ({item.purpose}) -> y / <port> / N: ").strip()
+            raw_answer = input(prompt) if reader is None else reader(prompt)
         except EOFError:
             logger.error("[NodePort] no interactive input; treating as N for port %d.", item.port)
             _log_conflict_guidance(item, owner)
             return None
 
+        if raw_answer is None:
+            _log_conflict_guidance(item, owner)
+            return None
+        answer = raw_answer.strip()
         lowered = answer.lower()
         if lowered in ("", "n", "no"):
             _log_conflict_guidance(item, owner)
@@ -694,3 +746,75 @@ def resolve_and_rewrite_nodeports(
 
     _log_final_port_summary(planned, remapping)
     return remapping
+
+
+def check_rbg_nodeports(services: list[dict], *, current: dict[str, dict]) -> None:
+    """Validate the RBG resource plan's NodePorts without allocating or changing them.
+
+    Current objects must already have passed the caller's deployment/owner checks.
+    Their UID is also checked against the cluster-wide occupancy response.
+    """
+    requested = {}
+    targets = set()
+    for service in services:
+        meta = service["metadata"]
+        target = (meta["namespace"], meta["name"])
+        if target in targets:
+            raise ValueError(f"Duplicate Service in NodePort plan: {target}")
+        targets.add(target)
+        for port in service["spec"].get("ports", []):
+            value = port.get("nodePort")
+            if value is None:
+                continue
+            if (not isinstance(value, int) or isinstance(value, bool)) or not 1 <= value <= 65535:
+                raise ValueError(f"Invalid nodePort for Service/{target}: {value!r}")
+            # Kubernetes allows sharing a nodePort across protocols in one Service.
+            key = (value, port.get("protocol", "TCP"))
+            if key in requested:
+                raise ValueError(f"Duplicate planned NodePort {key}: {requested[key]} and {target}")
+            if any(v == value and owner != target for (v, _), owner in requested.items()):
+                raise ValueError(f"NodePort {value} is shared by different planned Services")
+            requested[key] = target
+    if not requested:
+        return
+    try:
+        result = subprocess.run(
+            [_KUBECTL, "get", "services", "-A", "-o", "json"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"RBG NodePort query failed: {exc}") from exc
+    if result.returncode:
+        raise RuntimeError(f"RBG NodePort query failed: {result.stderr or result.stdout}")
+    try:
+        items = json.loads(result.stdout)["items"]
+        if not isinstance(items, list):
+            raise TypeError("items must be a list")
+        for obj in items:
+            meta = obj["metadata"]
+            target = (meta["namespace"], meta["name"])
+            for port in obj["spec"].get("ports", []):
+                value = port.get("nodePort")
+                if value is None:
+                    continue
+                if not isinstance(value, int) or isinstance(value, bool):
+                    raise ValueError("Invalid online nodePort")
+                if not any(v == value for v, _ in requested):
+                    continue
+                same_service = all(
+                    owner == target for (requested_port, _), owner in requested.items() if requested_port == value
+                )
+                own = current.get(meta["name"]) if same_service else None
+                if (
+                    not own
+                    or not meta.get("uid")
+                    or own["metadata"].get("uid") != meta["uid"]
+                    or own["metadata"].get("resourceVersion") != meta.get("resourceVersion")
+                    or own["metadata"].get("namespace") != meta["namespace"]
+                ):
+                    raise ValueError(f"NodePort {value} occupied by unverified Service/{target}")
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"RBG NodePort check failed: {exc}") from exc

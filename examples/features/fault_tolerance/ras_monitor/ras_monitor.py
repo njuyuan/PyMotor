@@ -1,7 +1,17 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 import getpass
 import ipaddress
 import json
+import re
 import shutil
 import subprocess
 import time
@@ -25,7 +35,11 @@ logging.basicConfig(
 )
 
 TEST_METRIC_NAME = "request_success_total"
+# Match the Coordinator registration client's 5s liveness timeout for management probes.
+READINESS_REQUEST_TIMEOUT = 5.0
+DEFAULT_COORDINATOR_MGMT_PORT = 1026
 _DEPLOY_NOSTEP_SUPPORTED = None
+_DEPLOY_SKIP_CHECK_SUPPORTED = None
 
 
 def format_address(host, port):
@@ -43,17 +57,42 @@ class CheckParams:
     model_name: str
     input_content: str
     coordinator_port: str
-    coordinator_manage_port: str
+    coordinator_obs_port: str
     namespace: str
+    coordinator_ip: str = ""
+    service_name: str = ""
+    coordinator_api_mgmt_port: str = str(DEFAULT_COORDINATOR_MGMT_PORT)
 
 
-def resolve_model_name(engine_section, default="Unknown"):
+def is_docker_only(params: CheckParams) -> bool:
+    return bool(params.coordinator_ip)
+
+
+def resolve_coordinator_ip(params: CheckParams) -> str:
+    if params.coordinator_ip:
+        return params.coordinator_ip
+    return fetch_ip_with_namespace_and_name(params.namespace, "coordinator", params.service_name)
+
+
+def resolve_model_name(user_config: dict, default: str = "Unknown") -> str:
     """Resolve model_name from engine_config (native) or model_config (legacy).
 
     Self-contained for independent release; does not depend on lib.utils.
     """
+    engine_section = user_config.get("motor_engine_prefill_config")
+    if not engine_section or "hybrid_instances_num" in user_config.get("motor_deploy_config", {}):
+        engine_section = user_config.get("motor_engine_union_config", {})
     engine_config = engine_section.get("engine_config", {})
     engine_type = engine_section.get("engine_type", "vllm")
+    if engine_type == "vllm":
+        legacy = engine_section.get("model_config", {}).get("model_name")
+        name = engine_config.get("served_model_name", engine_config.get("served-model-name", legacy))
+        if name is None or name == "" or name == []:
+            return engine_config.get("model") or default
+        names = [name] if isinstance(name, str) else name
+        if not isinstance(names, list) or any(not isinstance(n, str) or not n.strip() for n in names):
+            raise ValueError("served_model_name must be a string or a list of nonblank strings")
+        return names[0]
     if engine_type == "sglang":
         name = engine_config.get("served-model-name")
     else:
@@ -87,17 +126,55 @@ def deploy_supports_nostep():
     return _DEPLOY_NOSTEP_SUPPORTED
 
 
-def build_deploy_cmd(boot_args, *extra_args):
-    cmd = ["python3", "deploy.py"] + list(boot_args) + list(extra_args)
+def deploy_supports_skip_check():
+    """Return True when local deploy.py accepts --skip-check (for backward compatibility)."""
+    global _DEPLOY_SKIP_CHECK_SUPPORTED
+    if _DEPLOY_SKIP_CHECK_SUPPORTED is not None:
+        return _DEPLOY_SKIP_CHECK_SUPPORTED
+    result = subprocess.run(
+        [shutil.which("python3"), "deploy.py", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    help_text = f"{result.stdout or ''}{result.stderr or ''}"
+    _DEPLOY_SKIP_CHECK_SUPPORTED = "--skip-check" in help_text
+    if _DEPLOY_SKIP_CHECK_SUPPORTED:
+        logging.info("deploy.py supports --skip-check; ras_monitor will bypass the deployment security pre-check")
+    return _DEPLOY_SKIP_CHECK_SUPPORTED
+
+
+def build_deploy_cmd(boot_args):
+    cmd = ["python3", "deploy.py"] + list(boot_args)
     if deploy_supports_nostep() and "--nostep" not in cmd:
         cmd.append("--nostep")
+    if deploy_supports_skip_check() and "--skip-check" not in cmd:
+        cmd.append("--skip-check")
     return cmd
 
 
-def kubectl_get_pods_info():
-    return subprocess.run(
-        [shutil.which("kubectl"), "get", "pods", "-A", "-owide"], capture_output=True, text=True, check=True
-    ).stdout
+def kubectl_get_pods(namespace: str) -> list[dict]:
+    """Return the pods in one namespace as structured kubectl output."""
+    kubectl = shutil.which("kubectl")
+    if not kubectl:
+        raise RuntimeError("kubectl not found")
+    result = subprocess.run(
+        [kubectl, "get", "pods", "-n", namespace, "-o", "json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Cannot list pods in {namespace}: {detail}")
+    try:
+        payload = json.loads(result.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Cannot parse pod list in {namespace}") from exc
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise RuntimeError(f"Cannot parse pod list in {namespace}")
+    return items
 
 
 def load_cert():
@@ -135,21 +212,43 @@ def load_cert():
     return context
 
 
-def fetch_ip_with_namespace_and_name(namespace: str, name: str) -> str:
-    pods_info = kubectl_get_pods_info()
-    pod_info_lines = pods_info.split("\n")
-    ip_idx = pod_info_lines[0].find("IP")
-    namespace_idx = pod_info_lines[0].find("NAMESPACE")
-    ready_idx = pod_info_lines[0].find("READY")
-    for line in pod_info_lines:
-        if not line or len(line) <= namespace_idx:
+def pod_belongs_to_service(pod_name: str, service_name: str) -> bool:
+    """Empty service_name keeps the historical namespace-wide match."""
+    if not service_name:
+        return True
+    return pod_name.startswith(f"{service_name}-")
+
+
+def _pod_name(pod: dict) -> str:
+    metadata = pod.get("metadata")
+    name = metadata.get("name") if isinstance(metadata, dict) else ""
+    return name if isinstance(name, str) else ""
+
+
+def _pod_is_ready(pod: dict) -> bool:
+    status = pod.get("status")
+    containers = status.get("containerStatuses") if isinstance(status, dict) else None
+    return bool(containers) and all(
+        isinstance(container, dict) and container.get("ready") is True for container in containers
+    )
+
+
+def _pod_is_deleting(pod: dict) -> bool:
+    metadata = pod.get("metadata")
+    return isinstance(metadata, dict) and bool(metadata.get("deletionTimestamp"))
+
+
+def fetch_ip_with_namespace_and_name(namespace: str, name: str, service_name: str = "") -> str:
+    for pod in kubectl_get_pods(namespace):
+        pod_name = _pod_name(pod)
+        if name not in pod_name or not pod_belongs_to_service(pod_name, service_name):
             continue
-        if line[namespace_idx:].split()[0].strip() == namespace and name in line:
-            # Check if READY status is 1/1
-            if 0 <= ready_idx < len(line):
-                ready_status = line[ready_idx:].split()[0].strip()
-                if ready_status == "1/1":
-                    return line[ip_idx:].split()[0].strip()
+        if _pod_is_deleting(pod) or not _pod_is_ready(pod):
+            continue
+        status = pod.get("status")
+        pod_ip = status.get("podIP") if isinstance(status, dict) else ""
+        if isinstance(pod_ip, str) and pod_ip:
+            return pod_ip
     return ""
 
 
@@ -212,7 +311,7 @@ def fetch_user_config(user_config_path: str) -> dict:
 
 def check_service_status(http_pool_manager, params: CheckParams) -> bool:
     try:
-        ip = fetch_ip_with_namespace_and_name(params.namespace, "coordinator")
+        ip = resolve_coordinator_ip(params)
         if not ip:
             return False
         port = params.coordinator_port
@@ -264,15 +363,68 @@ def infer_with_retry(http_pool_manager, params: CheckParams, max_retries: int, i
     return False
 
 
-def is_mindie_service_detected(namespace: str) -> bool:
-    pod_status_info_list = kubectl_get_pods_info().split('\n')
-    namespace_idx = pod_status_info_list[0].find("NAMESPACE")
-    for line in pod_status_info_list:
-        if not line or len(line) <= namespace_idx:
-            continue
-        if line[namespace_idx:].split()[0].strip() == namespace:
-            return True
-    return False
+def is_mindie_service_detected(namespace: str, service_name: str = "") -> bool:
+    return any(pod_belongs_to_service(_pod_name(pod), service_name) for pod in kubectl_get_pods(namespace))
+
+
+def list_service_names(namespace: str) -> set[str]:
+    """Service identities still present, from the ownership label."""
+    kubectl = shutil.which("kubectl")
+    if not kubectl:
+        raise RuntimeError("kubectl not found")
+    result = subprocess.run(
+        [
+            kubectl,
+            "get",
+            "pods",
+            "-n",
+            namespace,
+            "--no-headers",
+            "-o",
+            r"custom-columns=SVC:.metadata.labels.motor\.mindie\.io/service",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"Cannot list service labels in {namespace}: {detail}")
+    names = set()
+    for column in result.stdout.split():
+        if column and column != "<none>":
+            names.add(column)
+    return names
+
+
+def choose_service_name(requested: str, present: set[str]) -> str:
+    """Pick the service this monitor owns.
+
+    One labeled service is selected automatically. Several require ``--service``,
+    because a namespace is no longer the service. No label keeps the old namespace-wide behavior.
+    """
+    requested = (requested or "").strip()
+    if requested:
+        return requested
+    if len(present) > 1:
+        names = ", ".join(sorted(present))
+        raise ValueError(f"namespace has more than one Motor service ({names}); pass --service")
+    if len(present) == 1:
+        return next(iter(present))
+    return ""
+
+
+def next_service_after_restart(before: set[str], removed: str, after: set[str]) -> str:
+    """Identity created by the redeploy, ignoring services that were left running."""
+    fresh = after - (before - {removed})
+    if not fresh:
+        return ""
+
+    def sort_key(name: str) -> int:
+        match = re.fullmatch(r"service([1-9][0-9]*)", name)
+        return int(match.group(1)) if match else -1
+
+    return max(fresh, key=sort_key)
 
 
 def get_metrics_values(http_pool_manager, params: CheckParams, *metric_names) -> tuple:
@@ -289,10 +441,10 @@ def get_metrics_values(http_pool_manager, params: CheckParams, *metric_names) ->
     """
     # Fetch metrics from API
     try:
-        coordinator_ip = fetch_ip_with_namespace_and_name(params.namespace, "coordinator")
+        coordinator_ip = resolve_coordinator_ip(params)
         if not coordinator_ip:
             return tuple(-1 for _ in metric_names)
-        host_port = format_address(coordinator_ip, params.coordinator_manage_port)
+        host_port = format_address(coordinator_ip, params.coordinator_obs_port)
         logging.info(f"Fetch coordinator ip successfully: {host_port}")
         http_prefix = "https" if params.with_cert else "http"
         response = http_pool_manager.request("GET", f"{http_prefix}://{host_port}/metrics")
@@ -313,7 +465,7 @@ def get_metrics_values(http_pool_manager, params: CheckParams, *metric_names) ->
             for line in resp_text.split('\n'):
                 stripped = line.strip()
                 if metric_name in line and not (stripped.startswith('#')):
-                    if metric_name == "request_success_total" and "length" not in line:
+                    if metric_name == "request_success_total" and 'finished_reason="stop"' not in line:
                         continue
                     metric_value = int(float(line.split(" ")[-1]))
                     logging.info(f"Successfully get metrics info from coordinator, {metric_name}: {metric_value}")
@@ -325,29 +477,135 @@ def get_metrics_values(http_pool_manager, params: CheckParams, *metric_names) ->
     return tuple(find_metric_value(metric_name) for metric_name in metric_names)
 
 
-def restart_service(namespace: str, boot_args):
-    # graceful exit
+def query_coordinator_ready(http_pool_manager: urllib3.PoolManager, params: CheckParams) -> bool | None:
+    """Return Coordinator's readiness decision, or None when the probe cannot determine it."""
+    try:
+        coordinator_ip = resolve_coordinator_ip(params)
+        if not coordinator_ip:
+            logging.warning("Coordinator readiness query could not resolve a target IP")
+            return None
+        host_port = format_address(coordinator_ip, params.coordinator_api_mgmt_port)
+        http_prefix = "https" if params.with_cert else "http"
+        response = http_pool_manager.request(
+            "GET",
+            f"{http_prefix}://{host_port}/readiness",
+            timeout=READINESS_REQUEST_TIMEOUT,
+            redirect=False,
+        )
+        if response.status != 200:
+            logging.warning("Coordinator readiness query returned HTTP %s", response.status)
+            return None
+        payload = json.loads(response.data)
+    except (urllib3.exceptions.HTTPError, OSError, RuntimeError, ValueError) as exc:
+        logging.warning("Failed to query or parse Coordinator readiness: %s", exc)
+        return None
+
+    ready = payload.get("ready") if isinstance(payload, dict) else None
+    if not isinstance(ready, bool):
+        logging.warning("Coordinator readiness response is missing a boolean ready field")
+        return None
+    return ready
+
+
+def metrics_probe_reason(previous: tuple[int, int, int], current: tuple[int, int, int]) -> str:
+    """Return why the observation window needs inference confirmation, or an empty string."""
+    last_success, last_failed, _ = previous
+    success, failed, running = current
+    if success < 0:
+        return "Success metrics unavailable"
+    if last_success < 0 or success < last_success:
+        # Unavailable baseline or counter reset: observe a fresh window.
+        return ""
+    if success > last_success:
+        return ""
+    delta_failed = failed - last_failed if failed >= 0 and last_failed >= 0 else -1
+    if delta_failed > 0:
+        return "Failure count increased without successful requests"
+    if (delta_failed == 0 or failed == -1) and running == 0:
+        return "Service is idle"
+    return ""
+
+
+def restart_service(namespace: str, boot_args, service_name: str = "") -> str:
+    """Restart one service. A named service is deleted alone; the redeploy's new identity is returned."""
     logging.info("Start to retain logs and restart service")
     subprocess.run([shutil.which("bash"), "show_log.sh"], check=False)
     if not os.path.exists(os.path.join(os.getcwd(), "delete.sh")):
         raise RuntimeError("delete.sh not found, couldn't exit gracefully!!!")
-    subprocess.run([shutil.which("bash"), "delete.sh", namespace], check=False)
+    before = list_service_names(namespace) if service_name else set()
+    delete_cmd = [shutil.which("bash"), "delete.sh", namespace]
+    if service_name:
+        delete_cmd.append(service_name)
+    delete_result = subprocess.run(delete_cmd, check=False)
+    if delete_result.returncode != 0:
+        raise RuntimeError(f"delete.sh failed for {namespace} {service_name} with exit code {delete_result.returncode}")
     while True:
-        if not is_mindie_service_detected(namespace):
+        if not is_mindie_service_detected(namespace, service_name):
             logging.info("Delete mindie subprocess successfully!")
             break
         logging.info("Waiting for mindie subprocess to terminate!!!")
         time.sleep(10)
 
-    # restart service
     subprocess.run(build_deploy_cmd(boot_args), check=False)
-    if is_mindie_service_detected(namespace):
-        logging.info("Restart service successfully!")
+    if not service_name:
+        if is_mindie_service_detected(namespace):
+            logging.info("Restart service successfully!")
+        return ""
+
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            adopted = next_service_after_restart(before, service_name, list_service_names(namespace))
+            if adopted and is_mindie_service_detected(namespace, adopted):
+                logging.info("Restart service successfully as %s", adopted)
+                return adopted
+        except RuntimeError as exc:
+            logging.warning("Waiting for restarted service in %s: %s", namespace, exc)
+        time.sleep(10)
+    raise RuntimeError(f"Restart did not produce a service to monitor in {namespace}")
+
+
+def record_docker_fault_and_exit(params: CheckParams, observation: str) -> None:
+    logging.error(
+        "Docker service is down, ras_monitor exits. "
+        f"observation: {observation}, "
+        f"coordinator_ip: {params.coordinator_ip}, "
+        f"coordinator_port: {params.coordinator_port}, "
+        f"coordinator_obs_port: {params.coordinator_obs_port}"
+    )
+    sys.exit(1)
+
+
+def parse_ras_monitor_args(argv=None):
+    parser = argparse.ArgumentParser(description="MindIE RAS Starter")
+    parser.add_argument(
+        "--coordinator-ip",
+        default=None,
+        help="Coordinator IP for Docker deployment; omit to discover via kubectl",
+    )
+    parser.add_argument(
+        "--service",
+        default="",
+        help="serviceN to monitor when the namespace has more than one Motor service",
+    )
+    ras_args, boot_args = parser.parse_known_args(argv)
+    return ras_args, boot_args
+
+
+def parse_coordinator_ip(raw):
+    if raw is None:
+        return ""
+    text = raw.strip().strip("[]")
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        logging.error(f"Invalid --coordinator-ip {raw!r}. Expected a valid IPv4 or IPv6 address.")
+        sys.exit(1)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="MindIE RAS Starter")
-    _, boot_args = parser.parse_known_args()
+    ras_args, boot_args = parse_ras_monitor_args()
+    coordinator_ip = parse_coordinator_ip(ras_args.coordinator_ip)
     user_config_path = resolve_user_config_path(boot_args)
 
     logging.info(f"Boot arguments: {boot_args}")
@@ -367,46 +625,71 @@ def main():
         logging.info("Sending requests to Coordinator without ssl!")
         http_pool_manager = urllib3.PoolManager(cert_reqs="CERT_NONE", timeout=http_timeout, retries=False)
     user_config = fetch_user_config(user_config_path)
-    prefill_section = user_config.get("motor_engine_prefill_config", {})
-    model_name = resolve_model_name(prefill_section)
+    model_name = resolve_model_name(user_config)
 
-    try:
-        coordinator_api_config = user_config["motor_coordinator_config"]["api_config"]
-        metric_port = coordinator_api_config["coordinator_api_mgmt_port"]
-        infer_port = coordinator_api_config["coordinator_api_infer_port"]
-    except Exception:
-        metric_port = 1027
-        infer_port = 1025
+    coordinator_config = user_config.get("motor_coordinator_config") or {}
+    coordinator_api_config = coordinator_config.get("api_config") or {}
+    obs_port = coordinator_api_config.get("coordinator_obs_port", 1027)
+    infer_port = coordinator_api_config.get("coordinator_api_infer_port", 1025)
+    mgmt_port = coordinator_api_config.get("coordinator_api_mgmt_port", DEFAULT_COORDINATOR_MGMT_PORT)
 
     params = CheckParams(
         with_cert=(cert_context is not None),
         model_name=model_name,
         input_content=input_content,
         coordinator_port=str(infer_port),
-        coordinator_manage_port=str(metric_port),
+        coordinator_obs_port=str(obs_port),
         namespace=user_config["motor_deploy_config"]["job_id"],
+        coordinator_ip=coordinator_ip,
+        coordinator_api_mgmt_port=str(mgmt_port),
     )
+    docker_only = is_docker_only(params)
 
-    # Check if service is deployed
-    while True:
-        if is_mindie_service_detected(params.namespace):
-            break
-        logging.info(f"Waiting for service {params.namespace} to be deployed...")
-        time.sleep(10)
-    logging.info(f"Service {params.namespace} is deployed!!!")
-
+    # The monitor may start before pods exist. Keep resolving until the target is visible,
+    # so an empty namespace is not locked in as "watch every pod".
+    if not docker_only:
+        requested = (ras_args.service or "").strip()
+        while True:
+            if requested:
+                params.service_name = requested
+            else:
+                try:
+                    params.service_name = choose_service_name("", list_service_names(params.namespace))
+                except (ValueError, RuntimeError) as exc:
+                    logging.error("%s", exc)
+                    sys.exit(1)
+            if is_mindie_service_detected(params.namespace, params.service_name):
+                break
+            watched = params.service_name or params.namespace
+            if requested:
+                try:
+                    present = list_service_names(params.namespace)
+                except RuntimeError as exc:
+                    logging.info(
+                        f"Waiting for service {watched} to be deployed... (present services unavailable: {exc})"
+                    )
+                else:
+                    present_text = ", ".join(sorted(present)) or "none"
+                    logging.info(f"Waiting for service {watched} to be deployed... (present: {present_text})")
+            else:
+                logging.info(f"Waiting for service {watched} to be deployed...")
+            time.sleep(10)
+        if params.service_name:
+            logging.info("Monitoring service %s in namespace %s", params.service_name, params.namespace)
+        logging.info(f"Service {params.service_name or params.namespace} is deployed!!!")
+        where = f"namespace: {params.namespace}"
+        if params.service_name:
+            where = f"{where}, service: {params.service_name}"
+    else:
+        where = f"coordinator_ip: {params.coordinator_ip}"
     logging.info(
-        f"Starting monitoring service with namespace: {params.namespace}, "
+        f"Starting monitoring service with {where}, "
         f"model_name: {params.model_name}, coordinator_port: "
-        f"{params.coordinator_port}, coordinator_manage_port: "
-        f"{params.coordinator_manage_port}"
+        f"{params.coordinator_port}, coordinator_obs_port: "
+        f"{params.coordinator_obs_port}, coordinator_api_mgmt_port: {params.coordinator_api_mgmt_port}"
     )
 
-    test_deploy = subprocess.run(build_deploy_cmd(boot_args, "--dry-run"), check=False)
-    if test_deploy.returncode:
-        logging.error(f"Deploy config failed! Please check boot_args: {boot_args}")
-        sys.exit(1)
-
+    restart_hint = "" if docker_only else ", restart service!"
     max_retry_time = 10240
     while max_retry_time > 0:
         # Check if service is ready
@@ -417,72 +700,39 @@ def main():
             logging.info("MindIE MS Coordinator is not ready...")
             time.sleep(10)
         max_retry_time -= 1
+        observation = ""
         while True:
-            time.sleep(10)
             logging.info(f"Start to monitor service, getting metrics with interval {probe_interval}s...")
-            last_success_count, last_failed_count, last_running_count = get_metrics_values(
+            previous_metrics = get_metrics_values(
                 http_pool_manager, params, "request_success_total", "request_failed_total", "num_requests_running"
             )
-
             time.sleep(probe_interval)
 
             logging.info("Start to examine service status...")
-            # Check if metrics are available by trying to get one metric value
-            (test_metric,) = get_metrics_values(http_pool_manager, params, TEST_METRIC_NAME)
-            if test_metric == -1:
-                logging.info("Metrics not available, doing virtual inference...")
-                if not infer_with_retry(http_pool_manager, params, do_inference_retries, do_inference_interval):
-                    logging.info("Virtual inference failed, restart service!")
-                    break
-                logging.info("Virtual inference succeeded, continue to monitor...")
-
-            cur_success_count, cur_failed_count, cur_running_count = get_metrics_values(
+            current_metrics = get_metrics_values(
                 http_pool_manager, params, "request_success_total", "request_failed_total", "num_requests_running"
             )
-
-            delta_success = (
-                cur_success_count - last_success_count if cur_success_count >= 0 and last_success_count >= 0 else -1
-            )
-            delta_failed = (
-                cur_failed_count - last_failed_count if cur_failed_count >= 0 and last_failed_count >= 0 else -1
-            )
-
-            if delta_success < 0:
-                logging.info("Metrics values decreased, continue to monitor...")
+            ready = query_coordinator_ready(http_pool_manager, params)
+            reasons = []
+            if ready is not True:
+                reasons.append("Coordinator is not ready" if ready is False else "Coordinator readiness is unknown")
+            metrics_reason = metrics_probe_reason(previous_metrics, current_metrics)
+            if metrics_reason:
+                reasons.append(metrics_reason)
+            if not reasons:
+                logging.info("Coordinator readiness and metrics allow continued monitoring")
                 continue
 
-            # Fault detection logic
-            if delta_success > 0:
-                logging.info("Success inference request count increased, continue to monitor...")
+            logging.warning("Starting virtual inference: %s", "; ".join(reasons))
+            if infer_with_retry(http_pool_manager, params, do_inference_retries, do_inference_interval):
                 continue
-            if delta_success == 0:
-                if delta_failed > 0:
-                    logging.info(
-                        f"Doing virtual inference in failure increase state, "
-                        f"start to retry {do_inference_retries} times with "
-                        f"interval {do_inference_interval}s"
-                    )
-                    if infer_with_retry(http_pool_manager, params, do_inference_retries, do_inference_interval):
-                        continue
-                    logging.info("Virtual inference failed in failure increase state, restart service!")
-                    break
-                if delta_failed == 0 or cur_failed_count == -1:
-                    if cur_running_count == 0:  # No requests, idle state
-                        logging.info(
-                            f"Doing virtual inference in idle state, "
-                            f"start to retry {do_inference_retries} times with "
-                            f"interval {do_inference_interval}s"
-                        )
-                        if infer_with_retry(http_pool_manager, params, do_inference_retries, do_inference_interval):
-                            continue
-                        logging.info("Virtual inference failed in idle state, restart service!")
-                        break
-                    if cur_running_count > 0:
-                        # running state, e.g. long sequence request
-                        logging.info("System is busy, continue to monitor...")
-                        continue
+            observation = "Virtual inference failed: " + "; ".join(reasons)
+            logging.info("%s%s", observation, restart_hint)
+            break
 
-        restart_service(params.namespace, boot_args)
+        if docker_only:
+            record_docker_fault_and_exit(params, observation)
+        params.service_name = restart_service(params.namespace, boot_args, params.service_name)
 
 
 if __name__ == '__main__':

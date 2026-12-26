@@ -8,18 +8,25 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+import ipaddress
+import os
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import requests
 
+from motor.common.discovery.errors import DiscoveryUnavailable
+from motor.common.discovery.monitor import EndpointMonitor
 from motor.common.resources import InsEventMsg
 from motor.common.http.http_client import ConnectionMode, SafeHTTPSClient
 from motor.common.logger import get_logger
 from motor.common.logger.rate_limited_logger import RateLimitedLogger
+from motor.common.utils.net import format_address
 from motor.config.controller import ControllerConfig
 from motor.config.coordinator import CoordinatorConfig, MGMT_API_KEY_HEADER
+from motor.config.service_discovery import ServiceDiscoveryConfig
 
 logger = get_logger(__name__)
 _rl = RateLimitedLogger(logger)
@@ -29,7 +36,20 @@ _REFRESH_CLIENT: SafeHTTPSClient | None = None
 _REFRESH_CLIENT_LOCK = threading.Lock()  # protects client creation / reset
 _REFRESH_REQUEST_LOCK = threading.Lock()  # serialises request+retry+reset on the shared client
 _REFRESH_TIMEOUT = 3  # per-request TCP timeout (seconds)
-_REFRESH_RETRY_DELAYS = (1, 2)  # back-off between retries (seconds)
+# After failover the Coordinator Service still points at the isolated old master
+# (or at no Ready endpoint). SET must go to the new master's pod IP until kubelet
+# updates endpoints. None means the configured Service DNS.
+_REFRESH_HOST_OVERRIDE: str | None = None
+_COORDINATOR_POD_LABEL = "app=mindie-motor-coordinator"
+_COORDINATOR_POD_PREFIX = "mindie-motor-coordinator"
+# Label distinguishing one Motor service from another inside a shared namespace.
+_MOTOR_SERVICE_LABEL = "motor.mindie.io/service"
+_POD_IP_CACHE_TTL_SEC = 5.0
+_POD_IP_CACHE_LOCK = threading.Lock()
+_POD_IP_CACHE_AT = 0.0
+_POD_IP_CACHE: tuple[str, ...] = ()
+_K8S_CLIENT = None
+_PUSH_TIMEOUT_SEC = 2.0
 
 
 def _get_refresh_client() -> SafeHTTPSClient:
@@ -67,74 +87,252 @@ def _reset_refresh_client() -> None:
             _REFRESH_CLIENT = None
 
 
+def _parse_refresh_host(host: str | None) -> str | None:
+    """Accept a pod IP (v4/v6). Service DNS and empty values are ignored."""
+    if not host:
+        return None
+    stripped = host.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        stripped = stripped[1:-1]
+    try:
+        ipaddress.ip_address(stripped)
+    except ValueError:
+        logger.warning("Ignoring non-IP Coordinator refresh host %r", host)
+        return None
+    return stripped
+
+
+def _k8s_client():
+    global _K8S_CLIENT
+    if _K8S_CLIENT is None:
+        from motor.controller.fault_tolerance.k8s.k8s_client import K8sClient
+
+        _K8S_CLIENT = K8sClient()
+    return _K8S_CLIENT
+
+
+def _list_coordinator_pod_ips() -> list[str]:
+    """Discover Coordinator pod IPs so SET/ADD can reach standby before it is Ready."""
+    global _POD_IP_CACHE_AT, _POD_IP_CACHE
+    now = time.monotonic()
+    with _POD_IP_CACHE_LOCK:
+        if _POD_IP_CACHE and now - _POD_IP_CACHE_AT < _POD_IP_CACHE_TTL_SEC:
+            return list(_POD_IP_CACHE)
+    namespace = os.getenv("POD_NAMESPACE", "").strip()
+    if not namespace:
+        return []
+    try:
+        k8s = _k8s_client()
+        # The deployer injects a service-scoped selector so that a sibling Motor service in
+        # the same namespace is never a candidate target.
+        label = os.getenv("COORDINATOR_POD_LABEL", "").strip() or _COORDINATOR_POD_LABEL
+        ips = k8s.list_pod_ips(namespace, label_selector=label)
+        if not ips and label == _COORDINATOR_POD_LABEL:
+            # Name-prefix is a fallback, not an ownership test ("a" also matches "ab"), so
+            # restrict it to pods outside the named-service label space.
+            ips = k8s.list_pod_ips(
+                namespace,
+                label_selector=f"!{_MOTOR_SERVICE_LABEL}",
+                name_prefix=_COORDINATOR_POD_PREFIX,
+            )
+    except Exception as e:
+        logger.warning("Failed to list Coordinator pod IPs: %s", e)
+        return []
+    unique = tuple(dict.fromkeys(ips))
+    with _POD_IP_CACHE_LOCK:
+        _POD_IP_CACHE_AT = now
+        _POD_IP_CACHE = unique
+    return list(unique)
+
+
+def _instance_refresh_hosts() -> list[str | None]:
+    """Targets for instance refresh: new-master override first, then every pod IP."""
+    monitor = CoordinatorApiClient._monitor
+    if CoordinatorApiClient.uses_probe_discovery():
+        return [endpoint.host for endpoint in monitor.members]
+    ordered: list[str] = []
+    override = _REFRESH_HOST_OVERRIDE
+    if override:
+        ordered.append(override)
+    for ip in _list_coordinator_pod_ips():
+        if ip not in ordered:
+            ordered.append(ip)
+    if ordered:
+        return ordered
+    return [None]
+
+
 class CoordinatorApiClient:
     controller_config = ControllerConfig.from_json()
     coordinator_config = CoordinatorConfig.from_json()
+    discovery_config = ServiceDiscoveryConfig.from_json()
+    _monitor: EndpointMonitor | None = None
+    _instance_refresh_filter: Callable[[InsEventMsg], InsEventMsg | None] | None = None
+
+    @classmethod
+    def register_instance_refresh_filter(cls, event_filter: Callable[[InsEventMsg], InsEventMsg | None]) -> None:
+        """Set the filter that can update or suppress each outgoing instance refresh."""
+        with _REFRESH_REQUEST_LOCK:
+            cls._instance_refresh_filter = event_filter
+
+    @classmethod
+    def _prepare_instance_refresh_for_send(cls, event_msg: InsEventMsg) -> InsEventMsg | None:
+        event_filter = cls._instance_refresh_filter
+        return event_filter(event_msg) if event_filter is not None else event_msg
+
+    @classmethod
+    def uses_probe_discovery(cls) -> bool:
+        return cls.discovery_config.uses_probe("coordinator")
+
+    @classmethod
+    def start_discovery(cls) -> None:
+        """Start this process's monitor before business modules begin sending."""
+        if not cls.uses_probe_discovery() or cls._monitor is not None:
+            return
+        if cls.controller_config.observability_config.observability_enable:
+            ports = cls.discovery_config.endpoints["coordinator"][0].ports
+            if "observability" not in ports:
+                raise ValueError("Coordinator endpoints require observability ports when observability is enabled")
+        cls._monitor = EndpointMonitor("coordinator", cls.discovery_config, cls.controller_config.mgmt_tls_config)
+        cls._monitor.start()
+
+    @staticmethod
+    def reset_refresh_client() -> None:
+        """Drop the shared instance-refresh Keep-Alive client.
+
+        Coordinator Service endpoints change after master/standby failover.
+        Reusing a TCP connection pinned to an isolated pod delays SET until that
+        connection times out.
+        """
+        _reset_refresh_client()
+
+    @staticmethod
+    def set_refresh_host(host: str | None) -> None:
+        """Send later instance-refresh POSTs to this Coordinator pod IP.
+
+        Pass None to go back to coordinator_api_dns. A non-IP string is ignored
+        and does not clear an already-set pod IP.
+        """
+        if CoordinatorApiClient.uses_probe_discovery():
+            return
+        global _REFRESH_HOST_OVERRIDE
+        if host is None:
+            parsed: str | None = None
+        else:
+            parsed = _parse_refresh_host(host)
+            if parsed is None:
+                return
+        changed = False
+        with _REFRESH_CLIENT_LOCK:
+            if _REFRESH_HOST_OVERRIDE != parsed:
+                _REFRESH_HOST_OVERRIDE = parsed
+                changed = True
+        if changed:
+            _reset_refresh_client()
+            if parsed:
+                logger.warning("Instance refresh target switched to new Coordinator master %s", parsed)
+
+    @staticmethod
+    def get_refresh_host() -> str | None:
+        if CoordinatorApiClient.uses_probe_discovery():
+            return None
+        return _REFRESH_HOST_OVERRIDE
+
+    @staticmethod
+    def clear_refresh_host(expected: str) -> bool:
+        """Clear the pod-IP pin only if it still matches ``expected``."""
+        global _REFRESH_HOST_OVERRIDE
+        with _REFRESH_CLIENT_LOCK:
+            if not expected or _REFRESH_HOST_OVERRIDE != expected:
+                return False
+            _REFRESH_HOST_OVERRIDE = None
+        _reset_refresh_client()
+        logger.warning("Coordinator pod %s unreachable; instance refresh falls back to Service DNS", expected)
+        return True
 
     @staticmethod
     def send_instance_refresh(event_msg: InsEventMsg) -> bool:
-        """Push an instance event to the Coordinator with retry on failure.
+        """Push an instance event to every reachable Coordinator.
 
-        Uses a persistent Keep-Alive connection.  On TCP-level failure the stale
-        client is discarded and up to two retries (1 s, 2 s back-off) are attempted.
-        Returns True on success, False after all attempts are exhausted.
-
-        The shared Keep-Alive client is guarded by a request lock so that
-        concurrent callers cannot interleave requests on the same connection
-        or reset the client while another thread is using it.
+        Standby must receive SET/ADD before it is Ready, otherwise it cannot
+        join the inference Service and the 30s check hits an empty window.
+        Isolated old-master IPs time out quickly and are skipped.
+        Returns True if at least one target accepted the event or the filter suppressed it.
         """
-        total_attempts = 1 + len(_REFRESH_RETRY_DELAYS)
+        hosts = _instance_refresh_hosts()
         last_error: Exception | None = None
-        client_args = CoordinatorApiClient._generate_client_args()
+        last_address = "unknown"
+        any_ok = False
 
-        for attempt in range(total_attempts):
+        for host in hosts:
             with _REFRESH_REQUEST_LOCK:
                 try:
-                    client = _get_refresh_client()
-                    response = client.post("/instances/refresh", data=event_msg.model_dump())
-                    response_text = response.get("text")
-
-                    if event_msg.instances and len(event_msg.instances) > 0:
-                        job_names = [instance.job_name for instance in event_msg.instances]
+                    outgoing = CoordinatorApiClient._prepare_instance_refresh_for_send(event_msg)
+                    if outgoing is None:
+                        return True
+                    args = CoordinatorApiClient._generate_client_args(host=host)
+                    last_address = args.get("address", "unknown")
+                    with SafeHTTPSClient(
+                        mode=ConnectionMode.SHORT,
+                        timeout=_PUSH_TIMEOUT_SEC,
+                        **args,
+                    ) as client:
+                        response = client.post("/instances/refresh", data=outgoing.model_dump())
+                    response_text = response.get("text") if isinstance(response, dict) else response
+                    if outgoing.instances:
+                        job_names = [instance.job_name for instance in outgoing.instances]
                         job_names_str = ", ".join(job_names)
                         logger.info(
-                            "Event pushed type: %s, job names: [%s], response: %s (attempt %d/%d)",
+                            "Event pushed type: %s, job names: [%s], response: %s address=%s",
                             event_msg.event,
                             job_names_str,
                             response_text,
-                            attempt + 1,
-                            total_attempts,
+                            last_address,
                         )
                     else:
                         logger.info(
-                            "Event pushed type: %s, push all instances, response: %s (attempt %d/%d)",
+                            "Event pushed type: %s, push all instances, response: %s address=%s",
                             event_msg.event,
                             response_text,
-                            attempt + 1,
-                            total_attempts,
+                            last_address,
                         )
-                    return True
-
+                    any_ok = True
                 except Exception as e:
                     last_error = e
+                    logger.warning(
+                        "Instance refresh to %s failed: %s",
+                        last_address if last_address != "unknown" else host or "service-dns",
+                        e,
+                    )
                     _reset_refresh_client()
-            # Lock released — sleep outside the critical section so other
-            # threads can push events between retry attempts.
-            if attempt < len(_REFRESH_RETRY_DELAYS):
-                delay = _REFRESH_RETRY_DELAYS[attempt]
-                logger.debug(
-                    "Instance refresh attempt %d/%d failed (%s), retrying in %ds...",
-                    attempt + 1,
-                    total_attempts,
-                    last_error,
-                    delay,
-                )
-                time.sleep(delay)
 
-        address = client_args.get("address", "unknown")
+        if any_ok:
+            return True
+
+        if not CoordinatorApiClient.uses_probe_discovery() and None not in hosts:
+            logger.warning("All Coordinator pod-IP refreshes failed; retrying via Service DNS")
+            with _REFRESH_REQUEST_LOCK:
+                try:
+                    outgoing = CoordinatorApiClient._prepare_instance_refresh_for_send(event_msg)
+                    if outgoing is None:
+                        return True
+                    args = CoordinatorApiClient._generate_client_args(host=None)
+                    last_address = args.get("address", "unknown")
+                    with SafeHTTPSClient(
+                        mode=ConnectionMode.SHORT,
+                        timeout=_PUSH_TIMEOUT_SEC,
+                        **args,
+                    ) as client:
+                        client.post("/instances/refresh", data=outgoing.model_dump())
+                    return True
+                except Exception as e:
+                    last_error = e
+                    logger.warning("Instance refresh via Service DNS failed: %s", e)
+                    _reset_refresh_client()
+
         _rl.error_window(
             "coordinator.send_instance_refresh",
-            "Exception occurred while pushing event to %s: %s" % (address, last_error),
+            "Exception occurred while pushing event to %s: %s" % (last_address, last_error),
             window_sec=60,
         )
         return False
@@ -145,7 +343,16 @@ class CoordinatorApiClient:
         d_instance_id: int,
     ) -> bool:
         """Ask Coordinator to drop precision alarm state for a PD group."""
-        client_args = CoordinatorApiClient._generate_client_args()
+        try:
+            client_args = CoordinatorApiClient._generate_client_args()
+        except DiscoveryUnavailable as e:
+            logger.warning(
+                "Coordinator precision alarm_cleared unavailable pd_group=(%s,%s): %s",
+                p_instance_id,
+                d_instance_id,
+                e,
+            )
+            return False
         payload = {
             "p_instance_id": p_instance_id,
             "d_instance_id": d_instance_id,
@@ -198,8 +405,12 @@ class CoordinatorApiClient:
 
     @staticmethod
     def query_status(params: dict[str, str] | None = None) -> dict[str, str]:
+        monitor = CoordinatorApiClient._monitor
+        if CoordinatorApiClient.uses_probe_discovery():
+            return {"ready": monitor.select("management").ready}
+        client_ars = CoordinatorApiClient._generate_client_args(include_mgmt_api_key=False)
+        address = client_ars.get("address", "unknown")
         try:
-            client_ars = CoordinatorApiClient._generate_client_args(include_mgmt_api_key=False)
             client = SafeHTTPSClient(**client_ars, timeout=3)
             response = client.get("/readiness", params=params)
             _rl.record_success("controller.coordinator.query_status")
@@ -210,7 +421,6 @@ class CoordinatorApiClient:
             )
             return response
         except Exception as e:
-            address = CoordinatorApiClient._generate_client_args(include_mgmt_api_key=False).get("address", "unknown")
             # Rate-limit: the heartbeat detector runs frequently and repeated
             # connection failures flood the log.  Collapse into periodic summaries.
             _rl.error_window(
@@ -228,6 +438,7 @@ class CoordinatorApiClient:
         Returns Prometheus text, or None on failure.
         """
         client = None
+        address = "unknown"
         try:
             client_ars = CoordinatorApiClient._generate_obs_client_args()
             address = client_ars.get("address", "unknown")
@@ -263,7 +474,6 @@ class CoordinatorApiClient:
             )
             return None
         except Exception as e:
-            address = CoordinatorApiClient._generate_obs_client_args().get("address", "unknown")
             logger.error(
                 "Controller->Coordinator get_metrics failed. address=%s, "
                 "metrics_type=%s, role=%s, error=%s. "
@@ -281,10 +491,26 @@ class CoordinatorApiClient:
                 client.close()
 
     @classmethod
-    def _generate_client_args(cls, include_mgmt_api_key: bool = True) -> dict[str, Any]:
+    def _generate_client_args(
+        cls,
+        include_mgmt_api_key: bool = True,
+        host: str | None = None,
+    ) -> dict[str, Any]:
         tls_config = cls.controller_config.mgmt_tls_config
-        api_config = cls.coordinator_config.api_config
-        address = f"{api_config.coordinator_api_dns}:{api_config.coordinator_api_mgmt_port}"
+        monitor = cls._monitor
+        if cls.uses_probe_discovery():
+            if host is not None:
+                endpoint = next(item for item in monitor.members if item.host == host)
+                address = endpoint.address("management")
+            else:
+                address = monitor.select("management").address
+        else:
+            api_config = cls.coordinator_config.api_config
+            target = host or _REFRESH_HOST_OVERRIDE
+            if target:
+                address = format_address(target, api_config.coordinator_api_mgmt_port)
+            else:
+                address = f"{api_config.coordinator_api_dns}:{api_config.coordinator_api_mgmt_port}"
         client_args: dict[str, Any] = {"address": address, "tls_config": tls_config}
         mgmt_api_key_config = cls.coordinator_config.mgmt_api_key_config
         if include_mgmt_api_key and mgmt_api_key_config.enable_api_key:
@@ -293,6 +519,10 @@ class CoordinatorApiClient:
 
     @classmethod
     def _generate_obs_client_args(cls) -> dict[str, str]:
+        monitor = cls._monitor
+        if cls.uses_probe_discovery():
+            snapshot = monitor.select("observability")
+            return {"address": snapshot.address, "tls_config": cls.controller_config.mgmt_tls_config}
         tls_config = cls.controller_config.mgmt_tls_config
         api_config = cls.coordinator_config.api_config
         address = f"{api_config.coordinator_api_obs_dns}:{api_config.coordinator_obs_port}"

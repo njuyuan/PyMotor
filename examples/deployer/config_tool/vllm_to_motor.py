@@ -1,4 +1,13 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
 #
 # 独立脚本：不依赖 motor 包，可直接拷贝到任意目录运行。
 # 推荐通过 examples/deployer/deploy.py --mode general_config 调用本脚本。
@@ -8,7 +17,7 @@
 #     python deploy.py --mode general_config --deploy-scenario hybrid --hardware-type A3
 #   PD 分离: 同目录放置 run_dp_template_prefill.sh / run_dp_template_decode.sh 后执行
 #     python deploy.py --mode general_config --deploy-scenario separate --hardware-type A3
-#   硬件类型: A2 / A3 / A5（A5 按每节点 8 卡，输出 hardware_type=850-Atlas-8p-8）
+#   硬件类型: A2 / A3 / A5（A5 按每节点 8 卡，输出 hardware_type=Ascend950）
 #   可选: --weight-path <路径>  --image-name <镜像>
 #   输出: output_config/user_config.json、output_config/env.json
 #
@@ -231,7 +240,7 @@ HARDWARE_PRESETS: dict[str, dict[str, Any]] = {
         "job_id": "mindie-motor",
     },
     "A5": {
-        "hardware_type": "850-Atlas-8p-8",
+        "hardware_type": "Ascend950",
         "cards_per_node": 8,
         "image_name": "<请手动填写镜像名称>",
         "weight_mount_path": "/mnt/weight/",
@@ -500,7 +509,7 @@ def normalize_hardware_type(value: str) -> str:
         return "800I_A2"
     if text in {"A3", "800I_A3"}:
         return "800I_A3"
-    if text in {"A5", "850_ATLAS_8P_8"}:
+    if text in {"A5", "ASCEND950", "850_ATLAS_8P_8"}:
         return "A5"
     if text in HARDWARE_PRESETS:
         return text
@@ -1582,7 +1591,9 @@ def _print_optional_arg_reminders(
         return
 
     print(
-        f"\n{_blue_text('[提示]')} 配置文件生成成功，请基于 user_config.json 内的提示补充两项参数（env.json文件无需修改），完成后可以正常使用。",
+        f"\n{_blue_text('[提示]')} 配置文件生成成功，请基于 user_config.json 内的提示补充两项参数。"
+        "使用 Docker 或 Kubernetes 部署且模型要求宿主 IPC 时，"
+        "请在 env.json 的 motor_common_env 中设置 MOTOR_ENABLE_IPC_HOST=1。",
         file=sys.stderr,
     )
     print(file=sys.stderr)
@@ -1637,7 +1648,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hardware-type",
         required=True,
-        help="硬件类型: A2、A3 或 A5（A5 按每节点 8 卡，输出 hardware_type=850-Atlas-8p-8）",
+        help="硬件类型: A2、A3 或 A5（A5 按每节点 8 卡，输出 hardware_type=Ascend950）",
     )
     parser.add_argument(
         "--weight-path",

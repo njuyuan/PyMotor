@@ -1,953 +1,455 @@
 # 主备倒换特性
 
-主备倒换特性主要通过ETCD分布式锁实现，确保系统高可用性。包括Controller主备和Coordinator主备。
+以下为 K8s 主备部署指导；Docker-only 请参见 [Docker 主备部署指南](../../deployment/docker/ha.md)。
 
-## Controller主备倒换
+## 特性介绍
 
-### 特性介绍
+主备倒换通过备用实例自动接管故障组件的工作，减少人工恢复操作，缩短Controller或Coordinator故障造成的服务中断时间。主备Pod跨节点部署时，也可在单个节点故障后由另一节点上的备用实例接管。倒换期间仍可能出现短暂请求失败，业务侧需具备重试能力。
 
-本特性通过ETCD分布式锁机制实现Kubernetes集群中Controller的主备倒换功能，确保系统高可用性。开启Controller主备倒换特性开关后，系统会在初始化阶段拉起两个Controller实例，通过ETCD分布式锁竞争来实现主备身份选举，当主Controller发生故障时，备用Controller能在设定时间间隔后自动接管工作。
+Controller和Coordinator通过ETCD分布式锁选举主节点。开启主备后，部署工具为对应组件创建2个Pod：主节点提供服务，备节点等待接管；主节点故障后，备节点在租约失效并取得锁后接管工作。
 
-了解主备详细设计请参考[主备倒换特性设计文档](../../../design/fault_tolerance/standby.md)。
+两个组件可以共用一套ETCD，选主过程互不影响；可以单独开启主备，也可以同时开启。
 
-**限制与约束**
+### 约束与限制
 
-- 主、备Controller节点不建议部署在同一台节点上。
-- ETCD服务端需要使用v3.6版本。
-- 特性生效依赖ETCD服务端正确部署，服务端至少需要3个副本，以保证ETCD集群的可靠性。
-- Coordinator、Controller主备倒换特性可以共用一套ETCD；多套大EP集群可以共用一套ETCD，通过命名空间区分。
+- 依赖可用的ETCD服务，建议部署3个副本。按本文示例部署ETCD，需要3个可调度节点，每个节点准备一个本地数据目录，以容忍单个节点故障。
+- Motor主备自身需要至少2个满足调度条件的节点，Controller、Coordinator各自的主备Pod须跨节点部署，可与ETCD共用节点。若集群只有2个节点，请使用已有的外部ETCD服务，不能直接套用本文的ETCD三副本部署示例。
 
-### 部署流程
+## 部署指导
 
-#### 生成ETCD安全证书（Controller主备倒换可选）
+### 配置ETCD证书（可选）
 
-Controller主备倒换依赖ETCD分布式锁功能，涉及集群内不同POD间通信，建议使用CA证书做双向认证，证书配置请参考[生成ETCD安全证书](#生成etcd安全证书-etcd集群部署可选)。
->[!NOTE]说明
->如果不使用CA证书做双向认证加密通信，则服务间将进行明文传输，可能会存在较高的网络安全风险。
+按使用环境选择：
 
-#### 部署ETCD服务端
+- **隔离测试环境：可不使用证书**，跳过本节，直接部署ETCD。
+- **正式生产环境：使用证书**，先完成本节，再部署ETCD。
 
-ETCD服务端仅需部署一套，请参考[ETCD部署](#部署etcd服务端)。
+> 本文中不使用证书的示例采用明文传输且不校验客户端身份，网络可达的客户端均可读写主备锁和持久化状态，仅用于隔离的测试环境。生产环境应启用下文所述的双向证书认证，并通过网络策略（如NetworkPolicy）限制2379端口仅供Motor及必要的运维客户端访问，2380端口仅供ETCD成员间通信。
 
-#### 配置K8s管理端（可选）
+#### 1. 生成证书
 
-当硬件出现故障时（如机器重启），K8s集群无法迅速感知容器Pod的状态，导致推理业务无法在指定时间内恢复，可通过执行如下步骤以加快业务恢复速度。
+在安装了OpenSSL的机器上执行以下命令。示例生成一个CA、一份ETCD服务端/成员证书和一份Motor客户端证书，3个ETCD成员共用服务端证书。
 
->[!NOTE]说明
->如果不要求硬件故障影响时长，可不执行下述步骤。
+```bash
+mkdir -p motor-etcd-certs
+cd motor-etcd-certs
+umask 077
 
-1. 执行以下命令查询K8s管理节点心跳超时标记阈值（node-monitor-grace-period），如果结果为空表示为默认值。
+openssl req -x509 -newkey rsa:3072 -nodes \
+  -keyout ca.key -out ca.pem -days 3650 -subj '/CN=motor-etcd-ca' \
+  -addext 'basicConstraints=critical,CA:TRUE' \
+  -addext 'keyUsage=critical,keyCertSign,cRLSign'
 
-    ```bash
-    kubectl describe pod <kube-controller-manager-pod 名> -n kube-system | grep "node-monitor-grace-period"
-    ```
+cat > server.ext <<'CERT'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth,clientAuth
+subjectAltName=IP:127.0.0.1,DNS:etcd.default.svc.cluster.local,DNS:etcd-0.etcd.default.svc.cluster.local,DNS:etcd-1.etcd.default.svc.cluster.local,DNS:etcd-2.etcd.default.svc.cluster.local
+CERT
+openssl req -newkey rsa:3072 -nodes -keyout server.key \
+  -out server.csr -subj '/CN=motor-etcd-server'
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+  -out server.pem -days 365 -extfile server.ext
 
-2. 执行以下命令打开并修改配置节点心跳超时标记阈值（node-monitor-grace-period），配置文件所在路径一般存放在控制平面节点（运行kube-controller-manager的节点）的/etc/kubernetes/manifests/kube-controller-manager.yaml目录。
+cat > client.ext <<'CERT'
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=clientAuth
+CERT
+openssl req -newkey rsa:3072 -nodes -keyout client.key \
+  -out client.csr -subj '/CN=motor-etcd-client'
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAserial ca.srl \
+  -out client.pem -days 365 -extfile client.ext
 
-    ```bash
-    vi /etc/kubernetes/manifests/kube-controller-manager.yaml
-    ```
+openssl verify -CAfile ca.pem server.pem client.pem
+```
 
-      修改内容如下所示：
+最后应输出两条`OK`。证书中的`127.0.0.1`供ETCD容器内的就绪探针使用。如果修改了ETCD的Service名称、命名空间或集群域名，需要相应修改`server.ext`中的DNS名称。妥善保存`ca.key`，不要将CA私钥分发到业务节点或容器中。
 
-      ```yaml
-      apiVersion: v1
-      kind: Pod
-      metadata:
-      name: kube-controller-manager-<控制平面节点名>  # 如 kube-controller-manager-node-97-10
-      namespace: kube-system
-      spec:
+#### 2. 保存ETCD证书
+
+在证书目录执行以下命令，将ETCD所需文件保存到Kubernetes中，供部署时挂载：
+
+```bash
+kubectl -n default create secret generic etcd-server-tls \
+  --from-file=ca.pem --from-file=server.pem --from-file=server.key
+```
+
+### 部署ETCD三副本
+
+建议使用ETCD v3.6。以下示例在`default`命名空间部署3个ETCD副本，每个副本使用所在节点的本地目录保存数据。
+
+#### 1. 准备三个节点的数据目录
+
+执行`kubectl get nodes`查看节点名称，选择3个可调度节点。在这3台机器上分别执行：
+
+```bash
+sudo mkdir -p /mnt/motor-etcd-data
+```
+
+该目录专用于本次新建的ETCD集群，首次部署时应为空。下面的配置会将每个副本固定到对应节点，Pod重建后仍使用原目录中的数据。
+
+在能执行`kubectl`的机器上，将以下`node-a`、`node-b`、`node-c`替换为选定的节点名称，然后执行整段命令。该命令会把3个本地目录登记为Kubernetes可用的数据卷，无需另外安装存储组件。
+
+```bash
+nodes=(node-a node-b node-c) # 必须替换为实际选择的3个节点名称
+for i in 0 1 2; do
+  cat <<YAML
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: motor-etcd-data-${i}
+spec:
+  capacity:
+    storage: 4Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: default
+    name: data-etcd-${i}
+  local:
+    path: /mnt/motor-etcd-data
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: ["${nodes[$i]}"]
+YAML
+done > etcd-volumes.yaml
+kubectl apply -f etcd-volumes.yaml
+```
+
+上述节点名称应与节点的`kubernetes.io/hostname`标签一致（通常一致），可通过`kubectl get nodes -L kubernetes.io/hostname`查看。
+
+#### 2. 保存部署配置
+
+将以下内容保存为`etcd.yaml`：
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: etcd
+  namespace: default
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: etcd
+  ports:
+    - name: client
+      port: 2379
+    - name: peer
+      port: 2380
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: etcd
+  namespace: default
+spec:
+  serviceName: etcd
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: etcd
+  template:
+    metadata:
+      labels:
+        app: etcd
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: etcd
+              topologyKey: kubernetes.io/hostname
       containers:
-      - command:
-          - kube-controller-manager
-          # 其他原有参数...（保留不变）
-          - --kubeconfig=/etc/kubernetes/controller-manager.conf
-          - --authentication-kubeconfig=/etc/kubernetes/controller-manager.conf
-          # 添加/修改 node-monitor-grace-period 参数（改为 20s）
-          - --node-monitor-grace-period=20s
-          # 其他原有参数...
-      ```
-
-3. 按`Esc`键，输入`:wq!`，按`Enter`保存并退出编辑。
-4. 执行以下命令重启kube-controller-manager所在节点的K8s服务，从而重启kube-controller-manager服务。
-
-    ```bash
-    systemctl restart kubelet.service
-    ```
-
-5. 执行以下命令验证参数是否生效。
-
-    ```bash
-    kubectl describe pod <kube-controller-manager-pod 名> -n kube-system | grep "node-monitor-grace-period"
-    ```
-
-    打印以下内容则表示参数已生效：
-
-    ```bash
-    --node-monitor-grace-period=20s
-    ```
-
-#### 配置Motor
-
-1. 配置Controller侧证书挂载。（**如果不开启CA证书，请跳过此步骤**）
-    如果需要开启证书CA认证，根据[生成ETCD安全证书](#生成etcd安全证书-etcd集群部署可选)生成的相关证书文件，将证书文件的生成路径挂载至Controller容器内。在deployment/controller_init.yaml文件中的volumeMounts和volumes中添加如下内容（controller-ca为挂载的证书目录）：
-
-    ```yaml
-    ...
-          volumeMounts:
-          ...
-          - name: controller-ca
-            mountPath: /usr/local/Ascend/pyMotor/conf/security/etcd # 物理机/home/{用户名}/auto_gen_ms_cert目录在容器中的挂载路径
-      volumes:
-      ...
-      - name: controller-ca
-        hostPath:
-          path: /home/{用户名}/auto_gen_ms_cert # 物理机创建文件及生成文件路径
-          type: Directory
-    ...
-    ```
-
-2. 配置user_config.json配置文件，开启TLS认证。（**如果不开启CA证书，请跳过此步骤**）
-    开启CA证书认证：
-    - 设置tls_config/etcd_tls_config的"enable_tls"为true；
-    - 设置ca_file/cert_file/key_file/passwd_file/tls_crl为对应的文件路径。
-
-    ```json
-    ...
-      "tls_config": {
-        ...
-        "etcd_tls_config": {
-          "enable_tls": true,
-          "ca_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/ca.pem",
-          "cert_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/client.pem",
-          "key_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/client.key",
-          "passwd_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/key_pwd.txt",
-          "tls_crl": ""
-        },
-        ...
-      }
-   ...
-   ```
-
-3. 在user_config.json配置文件中开启Controller主备倒换特性，配置参数如下所示。"enable_master_standby"修改为true。
-
-    ```json
-    ...
-       "motor_controller_config": {
-          "standby_config": {
-             "enable_master_standby": true
-          }
-       }
-    ...
-    ```
-
-    - false：关闭主备；
-    - true：开启主备。
-    >[!NOTE]说明
-    > 默认使用default工作空间下的ETCD服务端，端口号默认为2379。如果需要修改，在motor_controller_config中修改ETCD信息。域名通常为`etcd.{namespace}.svc.cluster.local`。
-    >
-    >```json
-    > ...
-    >   "motor_controller_config": {
-    >      "standby_config": {
-    >         "enable_master_standby": true
-    >      },
-    >      "etcd_config": {
-    >         "etcd_host": "etcd.default.svc.cluster.local",
-    >         "etcd_port": 2379
-    >      }
-    >   }
-    > ...
-    > ```
-
-#### 启动vLLM
-
-1. 在 `examples/deployer` 目录下执行以下命令启动。支持指定配置目录或单独指定配置文件：
-
-    ```bash
-    cd examples/deployer
-    # 方式一：指定配置目录（推荐）
-    python deploy.py --config_dir ../infer_engines/vllm
-
-    # 方式二：单独指定配置文件
-    python deploy.py --user_config_path ../infer_engines/vllm/user_config.json --env_config_path ../infer_engines/vllm/env.json
-    ```
-
-    >[!NOTE]说明
-    > * 可通过查询对应节点日志判断Controller主备节点，如果日志中出现"Role changed from standby to master"，表明当前节点抢到ETCD分布式锁，为主节点。<br>
-    > * 可通过K8s命令"kubectl get pod -A -owide"查看pod列表，有且仅有一个Controller pod READY状态为1/1，表示该节点为Controller主节点。
-
-2. 发送请求验证服务是否启动成功。
-
-    有以下两种方式发送请求：
-
-    - Controller主节点的虚拟IP和端口号：`http://PodIP:1025`。（其中仅有READY为1/1的才可执行推理请求）
-    - K8s集群内任意物理机IP:31015（端口号需与 `examples/deployer/yaml_template/coordinator_template.yaml`（multi_deployment 场景）或 `examples/deployer/yaml_template/infer_service_template.yaml`（CRD 场景）中 mindie-motor-coordinator-infer 的 nodePort 端口保持一致）。
-
-    使用物理机IP和端口号方式样例：
-
-    ```bash
-    #!/bin/bash
-    url="http://{物理机IP地址}:31015/v1/chat/completions"
-    data='{
-        "model": "deepseek",
-        "max_tokens": 10,
-        "messages": [{"role": "user", "content": "你是谁"}]
-    }'
-    curl  $url -X POST  -d "$data"
-    ```
-
-    回显如下，表示服务启动成功：
-
-    ```txt
-    ...
-       "message": {
-          "role": "assistant",
-          "content": "<think>\n好的，用户问我是谁。我",
-       ...
-       }
-    ...
-    ```
-
-## Coordinator主备倒换
-
-### 特性介绍
-
-本特性通过ETCD分布式锁机制实现Kubernetes集群中Coordinator的主备倒换功能，确保系统高可用性。开启Coordinator主备倒换特性开关时，初始化时拉起两个Coordinator，通过ETCD分布式锁竞争来实现主备身份确认，当主Coordinator发生故障时，备用Coordinator能在一定时间间隔后自动接管工作。
-
-**限制与约束**
-
-- 主、备Coordinator节点不建议部署在同一台节点上。
-- ETCD服务端需要使用v3.6版本。
-- 特性生效依赖ETCD服务端正确部署，服务端至少需要3个副本，以保证ETCD集群的可靠性。
-- Coordinator、Controller主备倒换特性可以共用一套ETCD；多套大EP集群可以共用一套ETCD，通过命名空间区分。
-
-### 部署流程
-
-#### 生成ETCD安全证书（Coordinator主备倒换可选）
-
-Coordinator主备倒换依赖ETCD分布式锁功能，涉及集群内不同POD间通信，建议使用CA证书做双向认证，证书配置请参考[生成ETCD安全证书](#生成etcd安全证书-etcd集群部署可选)。
-<b>如果不开启CA证书，请跳过此步骤。</b>
-
-#### 部署ETCD服务端
-
-ETCD服务端部署请参考[ETCD部署](#部署etcd服务端)。
->[!NOTE]说明
->Coordinator、Controller主备倒换特性可以共用一套ETCD；多套大EP集群可以共用一套ETCD，通过命名空间区分。
-
-#### 配置K8s管理端（可选）
-
-当硬件出现故障时（如机器重启），K8s集群无法迅速感知容器Pod的状态，导致推理业务无法在指定时间内恢复，可通过执行如下步骤以加快业务恢复速度。
-
->[!NOTE]说明
->如果不要求硬件故障影响时长，可不执行下述步骤。
-
-1. 执行以下命令查询K8s管理节点心跳超时标记阈值（node-monitor-grace-period），如果结果为空表示为默认值。
-
-    ```bash
-    kubectl describe pod <kube-controller-manager-pod 名> -n kube-system | grep "node-monitor-grace-period"
-    ```
-
-2. 执行以下命令打开并修改配置节点心跳超时标记阈值（node-monitor-grace-period），配置文件所在路径一般存放在控制平面节点（运行kube-controller-manager的节点）的/etc/kubernetes/manifests/kube-controller-manager.yaml目录。
-
-    ```bash
-    vi /etc/kubernetes/manifests/kube-controller-manager.yaml
-    ```
-
-      修改内容如下所示：
-
-      ```yaml
-        apiVersion: v1
-        kind: Pod
-        metadata:
-        name: kube-controller-manager-<控制平面节点名>  # 如 kube-controller-manager-node-97-10
-        namespace: kube-system
-        spec:
-        containers:
-        - command:
-            - kube-controller-manager
-            # 其他原有参数...（保留不变）
-            - --kubeconfig=/etc/kubernetes/controller-manager.conf
-            - --authentication-kubeconfig=/etc/kubernetes/controller-manager.conf
-            # 添加/修改 node-monitor-grace-period 参数（改为 20s）
-            - --node-monitor-grace-period=20s
-            # 其他原有参数...
-      ```
-
-3. 按`Esc`键，输入`:wq!`，按`Enter`保存并退出编辑。
-4. 执行以下命令重启kube-controller-manager所在节点的K8s服务，从而重启kube-controller-manager服务。
-
-    ```bash
-    systemctl restart kubelet.service
-    ```
-
-5. 执行以下命令验证参数是否生效。
-
-    ```bash
-    kubectl describe pod <kube-controller-manager-pod 名> -n kube-system | grep "node-monitor-grace-period"
-    ```
-
-    打印以下内容则表示参数已生效：
-
-    ```txt
-    --node-monitor-grace-period=20s
-    ```
-
-#### 配置Motor
-
-1. （可选）配置Coordinator侧证书挂载。（**如果不开启CA证书，请跳过此步骤**）
-    如果需要开启证书CA认证，根据[生成ETCD安全证书](#生成etcd安全证书-etcd集群部署可选)生成的证书文件，将证书文件的生成路径挂载至Coordinator容器内。在 `examples/deployer/yaml_template/coordinator_template.yaml` 文件中的 volumeMounts 和 volumes 中添加如下内容（coordinator-ca 为挂载的证书目录）：
-
-    ```yaml
-    ...
-          volumeMounts:
-          - name: motor-config
-            mountPath: /mnt/configmap
-          - name: coredump
-            mountPath: /var/coredump
-          - name: mnt
-            mountPath: /mnt
-          - name: coordinator-ca
-            mountPath: /usr/local/Ascend/pyMotor/conf/security/etcd # 物理机/home/{用户名}/auto_gen_ms_cert目录在容器中的挂载路径
-      volumes:
-      - name: motor-config
-        configMap:
-          name: motor-config
-          defaultMode: 0550
-      - name: coredump
-        hostPath:
-          path: /var/coredump
-          type: DirectoryOrCreate
-      - name: mnt
-        hostPath:
-          path: /mnt
-      - name: coordinator-ca
-        hostPath:
-          path: /home/{用户名}/auto_gen_ms_cert # 物理机创建文件及生成文件路径
-          type: Directory
-    ...
-    ```
-
-2. （可选）配置user_config.json配置文件，开启TLS认证。（**如果不开启CA证书，请跳过此步骤**）
-    开启CA证书认证：
-    - 设置tls_config/etcd_tls_config的"enable_tls"为true；
-    - 设置ca_file/cert_file/key_file/passwd_file/tls_crl为对应的文件路径。
-
-    ```json
-    ...
-      "tls_config": {
-        ...
-        "etcd_tls_config": {
-          "enable_tls": true,
-          "ca_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/ca.pem",
-          "cert_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/client.pem",
-          "key_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/client.key",
-          "passwd_file": "/usr/local/Ascend/pyMotor/conf/security/etcd/key_pwd.txt",
-          "tls_crl": ""
-        },
-        ...
-      }
-   ...
-   ```
-
-3. 在user_config.json配置文件中开启Coordinator主备倒换特性，配置参数如下所示。"enable_master_standby"修改为true。
-
-    ```json
-    ...
-       "motor_coordinator_config": {
-          "standby_config": {
-             "enable_master_standby": true
-          }
-       }
-    ...
-    ```
-
-    - false：关闭主备；
-    - true：开启主备。
-    >[!NOTE]说明
-    > 默认使用default工作空间下的ETCD服务端，端口号默认为2379。如果需要修改，在motor_coordinator_config中修改ETCD信息。域名通常为`etcd.{namespace}.svc.cluster.local`。
-    >
-    > ```json
-    > ...
-    >    "motor_coordinator_config": {
-    >       "standby_config": {
-    >          "enable_master_standby": true
-    >       },
-    >       "etcd_config": {
-    >          "etcd_host": "etcd.default.svc.cluster.local",
-    >          "etcd_port": 2379
-    >       }
-    >    }
-    > ...
-    > ```
-
-#### 启动vLLM
-
-1. 在 `examples/deployer` 目录下执行以下命令启动。支持指定配置目录或单独指定配置文件：
-
-    ```bash
-    cd examples/deployer
-    # 方式一：指定配置目录（推荐）
-    python deploy.py --config_dir ../infer_engines/vllm
-
-    # 方式二：单独指定配置文件
-    python deploy.py --user_config_path ../infer_engines/vllm/user_config.json --env_config_path ../infer_engines/vllm/env.json
-    ```
-
-    >[!NOTE]说明
-    > * 可通过查询对应节点日志判断Coordinator主备节点，如果日志中出现"Role changed from standby to master"，表明当前节点抢到ETCD分布式锁，为主节点。
-    > * 可通过K8s命令"kubectl get pod -A -owide"查看pod列表，有且仅有一个Coordinator pod READY状态为1/1，表示该节点为Coordinator主节点。
-
-2. 发送请求验证服务是否启动成功。
-
-    有以下两种方式发送请求：
-    - Coordinator主节点的虚拟IP和端口号：`http://PodIP:1025`。（其中仅有READY为1/1的才可执行推理请求）
-    - K8s集群内任意物理机IP:31015（端口号需与 `examples/deployer/yaml_template/coordinator_template.yaml`（multi_deployment 场景）或 `examples/deployer/yaml_template/infer_service_template.yaml`（CRD 场景）中 mindie-motor-coordinator-infer 的 nodePort 端口保持一致）。
-
-    该样例使用物理机IP和端口号方式：
-
-    ```json
-    #!/bin/bash
-    url="http://{物理机IP地址}:31015/v1/chat/completions"
-    data='{
-        "model": "deepseek",
-        "max_tokens": 10,
-        "messages": [{"role": "user", "content": "你是谁"}]
-    }'
-    curl  $url -X POST  -d "$data"
-    ```
-
-    回显如下，表示服务启动成功：
-
-    ```json
-    ...
-       "message": {
-          "role": "assistant",
-          "content": "<think>\n好的，用户问我是谁。我",
-       ...
-       }
-    ...
-    ```
-
-## ETCD集群部署
-
-ETCD集群部署包含两部分：生成ETCD安全证书和部署ETCD服务端。
-
-### 生成ETCD安全证书（ ETCD集群部署可选）
-
->[!NOTE]说明
->如果不使用CA证书做双向认证加密通信，则服务间将进行明文传输，可能会存在较高的网络安全风险。
-
-1. 请用户自行准备证书生成的相关前置文件，文件放置目录以 /home/{用户名}/auto_gen_ms_cert为例。
-
-    **server.cnf**
-
-    ```txt
-    [req] # 主要请求内容
-    req_extensions = v3_req
-    distinguished_name = req_distinguished_name
-
-    [req_distinguished_name] # 证书主体信息
-    countryName = CN
-    stateOrProvinceName = State
-    localityName = City
-    organizationName = Organization
-    organizationalUnitName = Unit
-    commonName = etcd-server
-
-    [v3_req] # 核心属性
-    basicConstraints = CA:FALSE
-    keyUsage = digitalSignature, keyEncipherment
-    extendedKeyUsage = serverAuth, clientAuth
-    subjectAltName = @alt_names
-
-    [alt_names] # 服务标识
-    DNS.1 = etcd
-    DNS.2 = etcd.default
-    DNS.3 = etcd.default.svc
-    DNS.4 = etcd.default.svc.cluster.local  #ETCD需部署在default命名空间
-    DNS.5 = etcd-0.etcd
-    DNS.6 = etcd-0.etcd.default.svc.cluster.local
-    DNS.7 = etcd-1.etcd
-    DNS.8 = etcd-1.etcd.default.svc.cluster.local
-    DNS.9 = etcd-2.etcd
-    DNS.10 = etcd-2.etcd.default.svc.cluster.local
-    ```
-
-    **client.cnf**
-
-    ```txt
-    [req] # 主要请求内容
-    req_extensions = v3_req
-    distinguished_name = req_distinguished_name
-
-    [req_distinguished_name] # 证书主体信息
-    countryName = CN
-    stateOrProvinceName = State
-    localityName = City
-    organizationName = Organization
-    organizationalUnitName = Unit
-    commonName = etcd-client
-
-    [v3_req] # 核心属性
-    basicConstraints = CA:FALSE
-    keyUsage = digitalSignature, keyEncipherment
-    extendedKeyUsage = clientAuth
-    subjectAltName = @alt_names
-
-    [alt_names] # 服务标识
-    DNS.1 = mindie-service-controller
-    DNS.2 = mindie-service-coordinator
-
-    ```
-
-    **crl.conf**
-
-    ```txt
-    # OpenSSL configuration for CRL generation
-    #
-    ####################################################################
-    [ ca ] # CA框架声明，指示OpenSSL使用哪个预定义的CA配置块作为默认设置
-    default_ca = CA_default # The default ca section
-    ####################################################################
-    [ CA_default ] # 核心CA设置，所有关键路径、文件和默认操作
-    dir             = {dir}  # 添加此根目录定义,如/home/{用户名}/auto_gen_ms_cert
-    database        = $dir/etcd_crl/index.txt
-    crlnumber       = $dir/etcd_crl/pulp_crl_number
-    new_certs_dir   = $dir/etcd_crl/newcerts
-    certificate     = $dir/ca.pem
-    private_key     = $dir/ca.key
-    serial          = $dir/etcd_crl/serial
-
-    default_days = 365 # how long to certify for
-    default_crl_days= 365 # how long before next CRL
-    default_md = default # use public key default MD
-    preserve = no # keep passed DN ordering
-    policy = policy_anything
-    ####################################################################
-    [ policy_anything ]
-    countryName             = optional  # C：可选
-    stateOrProvinceName     = optional  # ST：可选
-    localityName            = optional  # L（城市）：可选
-    organizationName        = optional  # O：可选
-    organizationalUnitName  = optional  # OU：可选
-    commonName              = supplied  # CN：必须提供
-    emailAddress            = optional  # Email：可选
-    ####################################################################
-    [ crl_ext ] # CRL扩展属性
-    # CRL extensions.
-    # Only issuerAltName and authorityKeyIdentifier make any sense in a CRL.
-    # issuerAltName=issuer:copy
-    authorityKeyIdentifier=keyid:always,issuer:always
-    ```
-
-    >[!NOTE]说明
-    >文件中{dir}路径建议为各节点都能访问的共享目录。
-
-    **gen_etcd_controller_ca.sh**
-
-    ```bash
-    #!/bin/bash
-    # 配置基本目录，与crl.conf对应
-    base_dir=/home/{用户名}/auto_gen_ms_cert
-    # 1. 创建所需文件和目录
-    mkdir -p ${base_dir}/etcd_crl/newcerts
-    touch ${base_dir}/etcd_crl/index.txt
-    echo 1000 > ${base_dir}/etcd_crl/pulp_crl_number
-    echo "01" > ${base_dir}/etcd_crl/serial
-    # 2. 设置权限
-    chmod 700 ${base_dir}/etcd_crl/newcerts
-    chmod 600 ${base_dir}/etcd_crl/{index.txt,pulp_crl_number,serial}
-    # 3. 创建CA证书
-    openssl genrsa -aes256 -out ca.key 4096
-    openssl req -x509 -new -nodes -key ca.key \
-    -subj "/CN=my-cluster-ca" \
-    -days 3650 -out ca.pem
-    # 4. 生成服务端证书
-    openssl genrsa -out server.key 4096
-    openssl req -new -key server.key -out server.csr \
-    -subj "/CN=etcd-server" -config server.cnf
-    openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
-    -out server.pem -days 3650 -extensions v3_req -extfile server.cnf
-    # 5. 生成客户端证书
-    openssl genrsa -out client.key 4096
-    openssl req -new -key client.key -out client.csr \
-    -subj "/CN=inst0-client" -config client.cnf
-    openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
-    -out client.pem -days 3650 -extensions v3_req -extfile client.cnf
-    # 6. 设置权限
-    chmod 0400 ./*.key
-    chmod 0400 ./*.pem
-    ```
-
-    >[!NOTE]说明
-    > 生成ca.key时的密码需要牢记，生成新证书时需要用到。
-
-2. 执行以下命令运行gen_etcd_controller_ca.sh，生成服务端证书、客户端证书等文件。
-
-    ```bash
-    bash gen_etcd_controller_ca.sh
-    ```
-
-    回显类似如下内容表示生成成功：
-
-    ```txt
-    Enter PEM pass phrase:
-    Verifying - Enter PEM pass phrase:
-    Enter pass phrase for ca.key:
-    Certificate request self-signature ok
-    subject=CN = etcd-server
-    Enter pass phrase for ca.key:
-    Certificate request self-signature ok
-    subject=CN = inst0-client
-    Enter pass phrase for ca.key:
-    ```
-
-    运行完成后，在当前目录生成以下文件或目录：
-
-    ```txt
-    ca.key
-    ca.pem
-    ca.srl
-    client.cnf
-    client.csr
-    client.key
-    client.pem
-    crl.conf
-    etcd_crl   # crl相关文件夹
-    gen_etcd_controller_ca.sh
-    server.cnf
-    server.csr
-    server.key
-    server.pem
-    ```
-
-    通过以上的操作，生成了CA证书、Server端证书和一份Client端证书。（CA证书用于认证，Server证书用于ETCD集群部署，Client证书用于Controller/Coordinator主备份）
-
-    >[!NOTE]说明
-    > 如果需要多份Client端证书，使用同一CA证书，重复执行以下操作：
-    >
-    > ```bash
-    > openssl genrsa -out {新client}.key 4096
-    > openssl req -new -key {新client}.key -out {新client}.csr \
-    > -subj "/CN={新client的CN}" -config client.cnf
-    > openssl x509 -req -in {新client}.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
-    > -out {新client}.pem -days 3650 -extensions v3_req -extfile client.cnf
-    > # 修改新生成证书的权限
-    > chmod 0400 ./*.key
-    > chmod 0400 ./*.pem
-    >  ```
-
-### 部署ETCD服务端
-
-部署参考样例如下:
-
-1. 执行以下命令加载ETCD镜像。
-
-    ```bash
-    docker pull quay.io/coreos/etcd:v3.6.0-rc.4
-    ```
-
-    >[!NOTE]说明
-    >如果docker pull失败，可以用podman命令下载ETCD镜像后保存，再使用docker load命令导入，命令如下：
-    >
-    > ```bash
-    > apt install podman
-    > podman pull quay.io/coreos/etcd:v3.6.0-rc.4
-    > ```
-    >
-    > ETCD至少需要三副本部署，在指定的节点上导入此镜像。
-
-2. 在集群中创建ETCD资源。
-
-    1. 执行以下命令自行创建local-pvs.yaml文件。
-
-        ```bash
-        vim local-pvs.yaml
-        ```
-
-        在文件中写入以下内容：
-
-        ```yaml
-        # local-pvs.yaml 创建PV
-        apiVersion: v1
-        kind: PersistentVolume
-        metadata:
-          name: etcd-data-0  # 必须与StatefulSet的PVC命名规则匹配
-        spec:
-          capacity:
-            storage: 4096M
-          volumeMode: Filesystem
-          accessModes: [ReadWriteOnce]
-          persistentVolumeReclaimPolicy: Retain
-          storageClassName: local-storage  # 必须与PVC的storageClass匹配
-          local:
-            path: /mnt/data/etcd-0  # 节点上的实际路径
-          nodeAffinity:
-            required:
-              nodeSelectorTerms:
-                - matchExpressions:
-                    - key: kubernetes.io/hostname
-                      operator: In
-                      values: ["ubuntu"]  # 绑定到特定节点，即NodeName
-
-        ---
-        apiVersion: v1
-        kind: PersistentVolume
-        metadata:
-          name: etcd-data-1
-        spec:
-          capacity:
-            storage: 4096M
-          accessModes: [ReadWriteOnce]
-          persistentVolumeReclaimPolicy: Retain
-          storageClassName: local-storage
-          local:
-            path: /mnt/data/etcd-1
-          nodeAffinity:
-            required:
-              nodeSelectorTerms:
-                - matchExpressions:
-                    - key: kubernetes.io/hostname
-                      operator: In
-                      values: ["worker-80-39"] # 绑定到特定节点，即NodeName
-
-        ---
-        apiVersion: v1
-        kind: PersistentVolume
-        metadata:
-          name: etcd-data-2
-        spec:
-          capacity:
-            storage: 4096M
-          accessModes: [ReadWriteOnce]
-          persistentVolumeReclaimPolicy: Retain
-          storageClassName: local-storage
-          local:
-            path: /mnt/data/etcd-2
-          nodeAffinity:
-            required:
-              nodeSelectorTerms:
-                - matchExpressions:
-                    - key: kubernetes.io/hostname
-                      operator: In
-                      values: ["worker-153"] # 绑定到特定节点，即NodeName
-        ```
-
-        关键参数如下所示：
-        - spec.local.path：对应节点的路径，必须真实且存在。
-        - spec.nodeAffinity.required.nodeSelectorTerms.matchExpressions.values：待部署的节点名称。
-
-    2. 在K8s集群的master节点执行以下命令创建pvs。
-
-        ```bash
-        kubectl apply -f local-pvs.yaml
-        ```
-
-        返回结果如下所示表示创建成功：
-
-        ```bash
-        persistentvolume/etcd-data-0 created
-        persistentvolume/etcd-data-1 created
-        persistentvolume/etcd-data-2 created
-        ```
-
-    3. 执行以下命令在3个节点上打上app=etcd标签。
-
-        ```bash
-        kubectl label nodes <节点名> app=etcd
-        ```
-
-        返回结果如下所示表示创建成功：
-
-        ```bash
-        node/<节点名> labeled
-        ```
-
-    4. 执行以下命令自行创建etcd.yaml文件，配置ETCD Pod侧证书。
-
-        ```bash
-        vim etcd.yaml
-        ```
-
-        根据[生成ETCD安全证书](#生成etcd安全证书-etcd集群部署可选)生成的证书，将文件生成路径挂载至ETCD容器内，并配置ETCD使用加密通信，指定使用ca.pem、server.pem和server.key进行通信。
-
-        ```yaml
-        # etcd.yaml 在3个节点上创建同步的ETCD数据库
-        ---
-        apiVersion: v1
-        kind: Service
-        metadata:
-          name: etcd
-          namespace: default
-        spec:
-          type: ClusterIP
-          clusterIP: None # Headless Service，用于StatefulSet的DNS解析
-          selector:
-            app: etcd  # 选择标签为app=etcd的Pod
-          publishNotReadyAddresses: true  # 允许未就绪Pod被DNS发现
+        - name: etcd
+          image: quay.io/coreos/etcd:v3.6.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SCHEME
+              value: http
+          command: [/usr/local/bin/etcd]
+          args:
+            - --name=$(POD_NAME)
+            - --data-dir=/data
+            - --listen-client-urls=$(SCHEME)://0.0.0.0:2379
+            - --advertise-client-urls=$(SCHEME)://$(POD_NAME).etcd.default.svc.cluster.local:2379
+            - --listen-peer-urls=$(SCHEME)://0.0.0.0:2380
+            - --initial-advertise-peer-urls=$(SCHEME)://$(POD_NAME).etcd.default.svc.cluster.local:2380
+            - --initial-cluster=etcd-0=$(SCHEME)://etcd-0.etcd.default.svc.cluster.local:2380,etcd-1=$(SCHEME)://etcd-1.etcd.default.svc.cluster.local:2380,etcd-2=$(SCHEME)://etcd-2.etcd.default.svc.cluster.local:2380
+            - --initial-cluster-state=new
+            - --initial-cluster-token=motor-etcd
           ports:
-            - name: etcd-client
-              port: 2379 # 客户端通信端口
-            - name: etcd-server
-              port: 2380 # 节点间通信端口
-            - name: etcd-metrics
-              port: 8080 # ETCD 集群管控端口
-        ---
-        apiVersion: apps/v1
-        kind: StatefulSet
-        metadata:
-          name: etcd
-          namespace: default
-        spec:
-          serviceName: etcd # 绑定 Headless Service
-          replicas: 3 # 奇数节点保证Raft
-          podManagementPolicy: OrderedReady # 允许并行启动（需配合初始化脚本）
-          updateStrategy:
-            type: RollingUpdate # 滚动更新策略
-          selector:
+            - name: client
+              containerPort: 2379
+            - name: peer
+              containerPort: 2380
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/etcdctl
+                - --endpoints=http://127.0.0.1:2379
+                - endpoint
+                - health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        storageClassName: ""
+        resources:
+          requests:
+            storage: 4Gi
+```
+
+上述资源值用于示例，可根据ETCD实际负载调整。就绪探针检查本地成员能否正常处理请求。
+
+#### 3. 配置证书挂载（可选）
+
+如果前面已准备证书，在刚保存的`etcd.yaml`中修改以下四处；不使用证书则跳过此步：
+
+- 将`SCHEME`的`value`从`http`改为`https`。
+- 在ETCD容器原有`args`列表末尾追加：
+
+  ```yaml
+  - --client-cert-auth=true
+  - --trusted-ca-file=/etc/etcd/tls/ca.pem
+  - --cert-file=/etc/etcd/tls/server.pem
+  - --key-file=/etc/etcd/tls/server.key
+  - --peer-client-cert-auth=true
+  - --peer-trusted-ca-file=/etc/etcd/tls/ca.pem
+  - --peer-cert-file=/etc/etcd/tls/server.pem
+  - --peer-key-file=/etc/etcd/tls/server.key
+  ```
+
+- 在ETCD容器原有`volumeMounts`列表中追加证书挂载，并在`spec.template.spec`下添加`volumes`（与`containers`同级）：
+
+  ```yaml
+  # 追加到etcd容器的volumeMounts列表
+  - name: etcd-tls
+    mountPath: /etc/etcd/tls
+    readOnly: true
+  ```
+
+  ```yaml
+  # 添加到spec.template.spec
+  volumes:
+    - name: etcd-tls
+      secret:
+        secretName: etcd-server-tls
+  ```
+
+- 将ETCD容器的`readinessProbe`替换为以下配置，使用HTTPS和证书检查本地成员：
+
+  ```yaml
+  readinessProbe:
+    exec:
+      command:
+        - /usr/local/bin/etcdctl
+        - --endpoints=https://127.0.0.1:2379
+        - --cacert=/etc/etcd/tls/ca.pem
+        - --cert=/etc/etcd/tls/server.pem
+        - --key=/etc/etcd/tls/server.key
+        - endpoint
+        - health
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  ```
+
+#### 4. 部署并检查健康状态
+
+```bash
+kubectl apply -f etcd.yaml
+kubectl -n default rollout status statefulset/etcd --timeout=300s
+kubectl -n default get pods -l app=etcd -o wide
+```
+
+未启用证书时，使用以下命令检查：
+
+```bash
+kubectl -n default exec etcd-0 -- etcdctl \
+  --endpoints=http://etcd-0.etcd.default.svc.cluster.local:2379,http://etcd-1.etcd.default.svc.cluster.local:2379,http://etcd-2.etcd.default.svc.cluster.local:2379 \
+  endpoint health
+```
+
+启用证书时，使用以下命令检查：
+
+```bash
+kubectl -n default exec etcd-0 -- etcdctl \
+  --endpoints=https://etcd-0.etcd.default.svc.cluster.local:2379,https://etcd-1.etcd.default.svc.cluster.local:2379,https://etcd-2.etcd.default.svc.cluster.local:2379 \
+  --cacert=/etc/etcd/tls/ca.pem \
+  --cert=/etc/etcd/tls/server.pem --key=/etc/etcd/tls/server.key \
+  endpoint health
+```
+
+确认3个Pod运行在不同节点，且3个Endpoint均返回`is healthy`。
+
+## 启用主备倒换特性
+
+将以下配置片段合并到已有的`user_config.json`中，并保留模型、引擎等其他配置。
+
+### 1. 开启Controller、Coordinator主备
+
+```json
+{
+  "motor_controller_config": {
+    "standby_config": {
+      "enable_master_standby": true
+    }
+  },
+  "motor_coordinator_config": {
+    "standby_config": {
+      "enable_master_standby": true
+    }
+  }
+}
+```
+
+如果只需要为其中一个组件开启主备，则仅将该组件的开关设为`true`。开启后，部署工具会自动将对应组件副本数设为2，组件会自动开启ETCD状态持久化。
+
+**配置主备Pod跨节点部署。** `multi_deployment`中Controller、Coordinator的默认模板已配置强制反亲和性，无需额外修改。`infer_service_set`的默认模板未配置，需要在启动部署前修改`examples/deployer/yaml_template/infer_service_template.yaml`：
+
+- 在`spec.template.roles`中找到`name: controller`，将以下配置合并到该角色的`spec.template.spec`下，与`containers`同级：
+
+  ```yaml
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
             matchLabels:
-              app: etcd # 匹配 Pod 标签
-          template:
-            metadata:
-              labels:
-                app: etcd # Pod 标签
-              annotations:
-                serviceName: etcd
-            spec:
-              affinity:
-                podAntiAffinity:
-                  requiredDuringSchedulingIgnoredDuringExecution:
-                    - labelSelector:
-                        matchExpressions:
-                          - key: app
-                            operator: In
-                            values: [etcd]
-                      topologyKey: "kubernetes.io/hostname" # 跨节点部署
-              containers:
-                - name: etcd
-                  image: quay.io/coreos/etcd:v3.6.0-rc.4
-                  imagePullPolicy: IfNotPresent
-                  ports:
-                    - name: etcd-client
-                      containerPort: 2379
-                    - name: etcd-server
-                      containerPort: 2380
-                    - name: etcd-metrics
-                      containerPort: 8080
-                  env:
-                    - name: K8S_NAMESPACE
-                      valueFrom:
-                        fieldRef:
-                          fieldPath: metadata.namespace
-                    - name: HOSTNAME
-                      valueFrom:
-                        fieldRef:
-                          fieldPath: metadata.name
-                    - name: SERVICE_NAME
-                      valueFrom:
-                        fieldRef:
-                          fieldPath: metadata.annotations['serviceName']
-                    - name: ETCDCTL_ENDPOINTS
-                      value: "$(HOSTNAME).$(SERVICE_NAME):2379"
-                    - name: URI_SCHEME
-                      value: "https"
-                  command:
-                    - /usr/local/bin/etcd
-                  args:
-                    - --log-level=debug
-                    - --name=$(HOSTNAME) # 节点唯一标识
-                    - --data-dir=/data # 数据存储路径
-                    - --wal-dir=/data/wal
-                    - --listen-peer-urls=https://0.0.0.0:2380 # 监听节点间通信
-                    - --listen-client-urls=https://0.0.0.0:2379 # 监听客户端请求
-                    - --advertise-client-urls=https://$(HOSTNAME).$(SERVICE_NAME):2379  # 客户端地址
-                    - --initial-cluster-state=new # 新集群初始化模式
-                    - --initial-cluster-token=etcd-$(K8S_NAMESPACE) # 集群唯一标识
-                    - --initial-cluster=etcd-0=https://etcd-0.etcd:2380,etcd-1=https://etcd-1.etcd:2380,etcd-2=https://etcd-2.etcd:2380 # 初始节点列表
-                    - --initial-advertise-peer-urls=https://$(HOSTNAME).$(SERVICE_NAME):2380 # 对外公布的节点间通信地址
-                    - --listen-metrics-urls=http://0.0.0.0:8080 # 集群管控地址
-                    - --quota-backend-bytes=8589934592
-                    - --auto-compaction-retention=5m
-                    - --auto-compaction-mode=revision
-                    - --client-cert-auth
-                    - --cert-file=/etc/ssl/certs/etcdca/server.pem
-                    - --key-file=/etc/ssl/certs/etcdca/server.key
-                    - --trusted-ca-file=/etc/ssl/certs/etcdca/ca.pem
-                    - --peer-client-cert-auth
-                    - --peer-trusted-ca-file=/etc/ssl/certs/etcdca/ca.pem
-                    - --peer-cert-file=/etc/ssl/certs/etcdca/server.pem
-                    - --peer-key-file=/etc/ssl/certs/etcdca/server.key
-                  volumeMounts:
-                    - name: etcd-data
-                      mountPath: /data # 挂载持久化存储
-                    - name: etcd-ca
-                      mountPath: /etc/ssl/certs/etcdca # 物理机/home/{用户名}/auto_gen_ms_cert目录在容器中的挂载路径
-              volumes:
-                - name: crt
-                  hostPath:
-                    path: /usr/local/Ascend/driver
-                - name: etcd-ca
-                  hostPath:
-                    path: /home/{用户名}/auto_gen_ms_cert # 物理机创建文件及生成文件路径
-                    type: Directory
-          volumeClaimTemplates:
-            - metadata:
-                name: etcd-data
-              spec:
-                accessModes: [ "ReadWriteOnce" ] # 单节点读写
-                storageClassName: local-storage
-                resources:
-                  requests:
-                    storage: 4096M # 存储空间
-        ```
+              app: mindie-motor-controller
+          topologyKey: kubernetes.io/hostname
+  ```
 
-        关键参数如下所示：
+- 找到`name: coordinator`，在该角色的`spec.template.spec`下合并以下配置：
 
-        - spec.template.spec.containers.args.--client-cert-auth： 启用客户端证书认证
-        - spec.template.spec.containers.args.--cert-file：指定服务端证书
-        - spec.template.spec.containers.args.--key-file：指定服务端私钥
-        - spec.template.spec.containers.args.--trusted-ca-file：指定信任的CA根证书
-        - spec.template.spec.containers.args.--peer-client-cert-auth：启用peer节点间的客户端证书认证
-        - spec.template.spec.containers.args.--peer-trusted-ca-file：指定信任的CA根证书（用于peer）
-        - spec.template.spec.containers.args.--peer-cert-file：指定本节点作为peer的证书
-        - spec.template.spec.containers.args.--peer-key-file：指定本节点作为peer的私钥
+  ```yaml
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app: mindie-motor-coordinator
+          topologyKey: kubernetes.io/hostname
+  ```
 
-    5. 在K8s集群master节点执行如下命令部署ETCD服务端。
+仅需为开启主备的组件配置。若使用自定义模板，保留已有调度约束，并确保上述`matchLabels`与对应组件的Pod标签一致。准备2个节点并不保证Pod自动分散；两个节点都必须满足该组件的节点选择器和资源要求，且组件Pod必须容忍节点上阻止调度的污点，否则备Pod会处于Pending状态。
 
-        ```bash
-        kubectl apply -f etcd.yaml
-        ```
+**仅在隔离的测试环境中，按本文部署ETCD且未启用证书认证时**，开启主备开关即可，无需添加ETCD连接参数和证书配置。两个组件默认连接`etcd.default.svc.cluster.local:2379`，默认不启用ETCD TLS。该方式不校验客户端身份，生产环境请按下一节配置证书接入。
 
-        返回结果如下所示表示创建成功：
+如果复用已有ETCD，或将ETCD部署在其他命名空间，则需要填写实际地址。例如，将ETCD部署在`other-namespace`命名空间时，在两个组件配置中分别添加以下内容；按本文部署则跳过：
 
-        ```txt
-        service/etcd created
-        statefulset.apps/etcd created
-        ```
+```json
+{
+  "motor_controller_config": {
+    "etcd_config": {
+      "etcd_host": "etcd.other-namespace.svc.cluster.local",
+      "etcd_port": 2379
+    }
+  },
+  "motor_coordinator_config": {
+    "etcd_config": {
+      "etcd_host": "etcd.other-namespace.svc.cluster.local",
+      "etcd_port": 2379
+    }
+  }
+}
+```
 
-    6. 执行以下命令查询ETCD集群的Pod。
+`etcd_host`只填写主机名或IP，不带`http://`或`https://`；启用TLS时，该地址必须包含在服务端证书的SAN中。
 
-        ```bash
-        kubectl get pod -A
-        ```
+### 2. 连接启用证书的ETCD（可选）
 
-        回显如下所示：
+如果执行了前面的ETCD证书配置，还需让Controller和Coordinator读取客户端证书。
 
-        ```txt
-        NAMESPACE       NAME    READY   STATUS   RESTARTS    AGE IP               NODE          NOMINATED NODE   READINESS GATES
-        default         etcd-0  1/1     Running  0           44h xxx.xxx.xxx.xxx  ubuntu        <none>           <none>
-        default         etcd-1  1/1     Running  0           44h xxx.xxx.xxx.xxx  worker-153    <none>           <none>
-        default         etcd-2  1/1     Running  0           44h xxx.xxx.xxx.xxx  worker-80-39  <none>           <none>
-        ```
+**准备证书文件，无需重复修改Motor挂载模板。** 默认`infer_service_set`和`multi_deployment`模板均已将宿主机的`/mnt`挂载到Controller、Coordinator容器的`/mnt`。在所有可能调度这两个组件的节点上，将前面生成的`ca.pem`、`client.pem`、`client.key`放到`/mnt/motor-etcd-tls/`，保证文件内容一致、容器运行用户可读，且私钥仅对所需用户开放。
 
-        >[!NOTE]说明
-        >如果要修改ETCD集群中的yaml文件，重新创建ETCD资源，则需要先执行删除，命令如下：<br>
-        > ```kubectl delete -f etcd.yaml && kubectl delete pvc --all && kubectl delete pv etcd-data-0 etcd-data-1 etcd-data-2```<br>
-        > 再删除etcd-0，etcd-1，etcd-2数据库中内容:
-        >
-        > ```bash
-        > rm -rf /mnt/data/etcd-0/*
-        > rm -rf /mnt/data/etcd-1/*
-        > rm -rf /mnt/data/etcd-2/*
-        > ```
+`/mnt`是各节点的本地目录，不会自动同步；若只有当前节点放置了证书，主备倒换到另一节点后仍会连接失败。只分发上述3个文件，不要复制整个证书生成目录。
+
+**在`user_config.json`中添加以下配置，两个组件共用一份ETCD TLS设置：**
+
+```json
+{
+  "motor_deploy_config": {
+    "tls_config": {
+      "etcd_tls_config": {
+        "enable_tls": true,
+        "ca_file": "/mnt/motor-etcd-tls/ca.pem",
+        "cert_file": "/mnt/motor-etcd-tls/client.pem",
+        "key_file": "/mnt/motor-etcd-tls/client.key"
+      }
+    }
+  }
+}
+```
+
+注意`tls_config`位于`motor_deploy_config`之下，不在JSON顶层。ETCD客户端读取上述4个字段；客户端私钥使用前面生成的未加密PEM文件，无需配置`passwd_file`或`crl_file`。
+
+如果使用自定义模板且没有`/mnt`挂载，则需要给Controller、Coordinator分别增加证书挂载，或使用Secret卷，并将上述路径改为容器内的实际路径。
+
+### 3. 启动并验证
+
+按[部署工具说明](../../../../../examples/deployer/README.md)完成Motor部署前置准备，再使用修改后的配置目录启动。例如在仓库根目录执行：
+
+```bash
+cd examples/deployer
+python deploy.py --config_dir ../../model_configs/vllm
+```
+
+ETCD TLS 用于保护 Motor 与 ETCD 之间的通信。请按[部署前安全预检](../../deployment/k8s/README.md#deployment-security-precheck)配置推理 TLS 和管理 API Key 认证。仅在隔离测试环境需要沿用现有配置时，可在原命令末尾追加 `--skip-check`。
+
+查看Motor所在命名空间（与`motor_deploy_config.job_id`一致）的Pod：
+
+```bash
+kubectl -n {Motor命名空间} get pods -o wide
+kubectl -n {Motor命名空间} logs {Pod名} | grep 'Role changed'
+```
+
+开启主备的每个组件应各有2个Pod，分布在不同节点。正常情况下，一个为主节点，READY列为`1/1`；另一个为备节点，READY列为`0/1`。升主日志包含`Role changed from standby to master`。
+
+可在允许中断的测试环境删除一个主Pod验证倒换：
+
+```bash
+kubectl -n {Motor命名空间} delete pod {主Pod名}
+```
+
+观察原备Pod升为主Pod、READY列变为`1/1`，并通过原有推理入口确认请求恢复。倒换需等待租约失效和服务就绪，期间请求可能短暂失败，业务侧应具备重试能力。
+
+## 常见问题
+
+| 现象 | 处理方法 |
+|------|----------|
+| 备Pod长期为`0/1` | 正常，备节点不承接业务；此时应存在一个正常就绪的主Pod。 |
+| 两个Pod长期均为`0/1` | 检查ETCD的3个Endpoint健康状态、连接地址、网络和组件日志；启用TLS时再检查证书路径、有效期、CA及服务端SAN。不能仅凭READY断定选主失败。 |
+| 启用TLS后连接失败 | 确认服务端与客户端均启用TLS；配置位于`motor_deploy_config.tls_config.etcd_tls_config`，每个候选节点上均已放置客户端证书，且容器用户可读取。 |
+| ETCD Pod一直处于Pending状态 | 确认已准备3个可调度节点及各自的数据目录，检查本地卷的节点绑定和Pod调度事件。 |
+| Motor备Pod一直处于Pending状态 | 检查可调度节点数量、资源和污点，确认满足主备跨节点的反亲和约束。 |
+| 修改主备开关后未生效 | 重新生成部署资源并重建对应Pod；仅修改配置文件不会改变已运行进程的主备模式或Pod副本数。 |

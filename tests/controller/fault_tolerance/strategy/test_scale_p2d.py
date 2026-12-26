@@ -26,8 +26,10 @@ import pytest
 
 from motor.common.resources import InsStatus, NodeManagerInfo, PDRole
 from motor.common.resources.instance import Instance
+from motor.config.controller import ControllerConfig
 from motor.controller.fault_tolerance.fault_manager import FaultManager
-from motor.controller.fault_tolerance.fault_types import FaultLevel
+from motor.controller.fault_tolerance.fault_types import FaultInfo, FaultLevel, HardwareFaultType, NodeMetadata
+from motor.controller.fault_tolerance.instance_circuit_breaker import InstanceCircuitBreaker
 from motor.controller.fault_tolerance.strategy.scale_p2d import (
     RecoveryContext,
     RecoveryState,
@@ -77,14 +79,25 @@ def recovery_context() -> RecoveryContext:
 
 
 @pytest.fixture(autouse=True)
-def clear_fault_manager_singleton():
-    """Avoid FaultManager singleton leakage across DT cases."""
+def fault_manager():
+    """Isolate external clients and FaultManager state for every DT case."""
     from motor.common.utils.singleton import ThreadSafeSingleton
 
-    yield
-    if FaultManager in ThreadSafeSingleton._instances:
-        ThreadSafeSingleton._instances[FaultManager].stop()
-        del ThreadSafeSingleton._instances[FaultManager]
+    previous = ThreadSafeSingleton._instances.pop(FaultManager, None)
+    if previous is not None:
+        previous.stop()
+        previous.executor.shutdown(wait=True)
+    with (
+        patch("motor.controller.fault_tolerance.fault_manager.K8sClient"),
+        patch("motor.controller.fault_tolerance.fault_manager.EtcdClient"),
+    ):
+        config = ControllerConfig()
+        config.etcd_config.enable_etcd_persistence = False
+        manager = FaultManager(config)
+        yield manager
+        manager.stop()
+        manager.executor.shutdown(wait=True)
+        ThreadSafeSingleton._instances.pop(FaultManager, None)
 
 
 @pytest.fixture
@@ -146,6 +159,110 @@ def test_execute_fails_when_d_instance_still_active(strategy):
     assert strategy.context.current_state == RecoveryState.FAILED
 
 
+@pytest.mark.parametrize("stop_succeeds", [True, False])
+def test_execute_deduplicates_only_successful_preemption(strategy, fault_manager, stop_succeeds):
+    """A successful stop is one-shot; a failed stop keeps the original retry path."""
+    manager = fault_manager
+    manager.nodes["node-a"] = NodeMetadata(
+        node_name="node-a",
+        instance_ids={1},
+        instance_job_names={1: "decode-1"},
+        hardware_fault_infos={
+            1: FaultInfo(fault_type=HardwareFaultType.NODE_UNHEALTHY, fault_code=1, fault_level=FaultLevel.L6)
+        },
+    )
+    d_inst = _decode_instance(node_managers=[NodeManagerInfo(pod_ip="1.1.1.1", port="8080")])
+    with (
+        patch("motor.controller.fault_tolerance.strategy.scale_p2d.InstanceManager") as im_cls,
+        patch.object(ScaleP2DStrategy, "_check_d_instance_status", return_value=True),
+        patch(
+            "motor.controller.fault_tolerance.strategy.scale_p2d.NodeManagerApiClient.stop", return_value=stop_succeeds
+        ) as stop,
+        patch.object(ScaleP2DStrategy, "_report_scale_p2d_event"),
+    ):
+        im_cls.return_value.get_instance.return_value = d_inst
+        im_cls.return_value.get_instance_by_job_name.return_value = d_inst
+        im_cls.return_value.get_instances_by_role.return_value = [_prefill_instance(2), _prefill_instance(3)]
+        strategy.execute(1)
+        assert stop.call_count == 1
+        assert strategy.context.current_state == (RecoveryState.SUCCESS if stop_succeeds else RecoveryState.FAILED)
+        d_inst.id = 4
+        manager.nodes["node-a"].instance_ids.add(4)
+        retry = ScaleP2DStrategy()
+        retry.execute(4)
+    assert stop.call_count == (1 if stop_succeeds else 2)
+    assert manager.nodes["node-a"].scale_p2d_handled_jobs == ({"decode-1"} if stop_succeeds else set())
+    assert not strategy.is_failed()  # Do not introduce an EngineRelaunch fallback.
+    assert not retry.is_failed()
+
+
+@pytest.mark.parametrize("bound_policy", [False, True])
+def test_pod_failed_stops_decode_before_the_prefill_flow(bind_context, monkeypatch, bound_policy):
+    """external-force-pod-failed exits the faulty Decode, then continues ScaleP2D."""
+    monkeypatch.setenv("FAULT_SCHEDULING", "external-force-pod-failed")
+    if bound_policy:
+        from motor.controller.fault_tolerance.engine_recovery.contracts import RecoveryContext as FtRecoveryContext
+
+        monkeypatch.setenv("FAULT_SCHEDULING", "grace")
+        bind_context.bind_context(FtRecoveryContext(fault_scheduling="external-force-pod-failed"))
+    with (
+        patch(
+            "motor.controller.core.recovery_service.terminate_instance_for_recovery",
+            return_value=True,
+        ) as stop_decode,
+        patch.object(bind_context, "_get_d_instance", return_value=False) as load_decode,
+    ):
+        assert bind_context._execute_recovery_flow() is False
+    stop_decode.assert_called_once_with(1, reason="external_force_pod_failed_scale_p2d")
+    load_decode.assert_called_once()
+
+
+def test_other_fault_scheduling_does_not_stop_decode(bind_context, monkeypatch):
+    """grace keeps the historical Prefill-only stop."""
+    monkeypatch.setenv("FAULT_SCHEDULING", "grace")
+    with (
+        patch(
+            "motor.controller.core.recovery_service.terminate_instance_for_recovery",
+            return_value=True,
+        ) as stop_decode,
+        patch.object(bind_context, "_get_d_instance", return_value=False),
+    ):
+        bind_context._execute_recovery_flow()
+    stop_decode.assert_not_called()
+
+
+def test_pod_failed_decode_stop_failure_continues_prefill(bind_context, monkeypatch):
+    """A failed Decode NodeManager send is logged and ScaleP2D still continues."""
+    monkeypatch.setenv("FAULT_SCHEDULING", "external-force-pod-failed")
+    with (
+        patch(
+            "motor.controller.core.recovery_service.terminate_instance_for_recovery",
+            return_value=False,
+        ),
+        patch.object(bind_context, "_get_d_instance", return_value=False) as load_decode,
+    ):
+        assert bind_context._execute_recovery_flow() is False
+    load_decode.assert_called_once()
+    assert bind_context.context.current_state == RecoveryState.INIT
+    assert bind_context.context.last_error is None
+
+
+def test_execute_does_not_preempt_when_same_decode_job_already_running(strategy, fault_manager):
+    """Old and replacement instance ids share the same preemption guard."""
+    manager = fault_manager
+    with (
+        manager.get_scale_p2d_lock("decode-1"),
+        patch("motor.controller.fault_tolerance.strategy.scale_p2d.InstanceManager") as im_cls,
+        patch.object(strategy, "_execute_recovery_flow") as flow,
+    ):
+        im_cls.return_value.get_instance.return_value = _decode_instance(instance_id=4)
+        strategy.execute(4)
+    flow.assert_not_called()
+    assert strategy.is_finished()
+    assert manager.get_scale_p2d_lock("decode-1").acquire(blocking=False)
+    manager.get_scale_p2d_lock("decode-1").release()
+
+
 # =============================================================================
 # 2. _get_d_instance / _get_faulty_node_count
 # =============================================================================
@@ -180,6 +297,7 @@ def test_get_faulty_node_count_counts_l3_fault(bind_context):
 
     with patch("motor.controller.fault_tolerance.fault_manager.FaultManager") as mock_fm_cls:
         mock_fm = mock_fm_cls.return_value
+        mock_fm.get_pending_scale_p2d_nodes.return_value = None
         mock_fm.get_node_fault_levels.return_value = {"node-0": FaultLevel.L3}
         assert bind_context._get_faulty_node_count(d_inst) == 1
 
@@ -189,6 +307,7 @@ def test_get_faulty_node_count_healthy_nodes_not_counted(bind_context):
 
     with patch("motor.controller.fault_tolerance.fault_manager.FaultManager") as mock_fm_cls:
         mock_fm = mock_fm_cls.return_value
+        mock_fm.get_pending_scale_p2d_nodes.return_value = None
         mock_fm.get_node_fault_levels.return_value = {"node-0": FaultLevel.L2}
         assert bind_context._get_faulty_node_count(d_inst) == 0
 
@@ -198,6 +317,7 @@ def test_get_faulty_node_count_falls_back_when_no_node_data(bind_context):
 
     with patch("motor.controller.fault_tolerance.fault_manager.FaultManager") as mock_fm_cls:
         mock_fm = mock_fm_cls.return_value
+        mock_fm.get_pending_scale_p2d_nodes.return_value = None
         mock_fm.get_node_fault_levels.return_value = {}
         assert bind_context._get_faulty_node_count(d_inst) == 1
 
@@ -233,6 +353,14 @@ def test_check_d_instance_status_rejects_active(bind_context):
 
 def test_check_d_instance_status_accepts_inactive(bind_context):
     d_inst = _decode_instance(status=InsStatus.INACTIVE)
+    with patch("motor.controller.fault_tolerance.strategy.scale_p2d.InstanceManager") as mock_im_cls:
+        mock_im_cls.return_value.get_instance_by_job_name.return_value = d_inst
+        with patch.object(bind_context, "d_instance_reinit_wait_timeout", 0):
+            assert bind_context._check_d_instance_status() is True
+
+
+def test_check_d_instance_status_treats_initial_as_unrecovered_after_timeout(bind_context):
+    d_inst = _decode_instance(instance_id=5, status=InsStatus.INITIAL)
     with patch("motor.controller.fault_tolerance.strategy.scale_p2d.InstanceManager") as mock_im_cls:
         mock_im_cls.return_value.get_instance_by_job_name.return_value = d_inst
         with patch.object(bind_context, "d_instance_reinit_wait_timeout", 0):
@@ -399,6 +527,76 @@ def test_kill_and_release_fails_when_stop_returns_false(bind_context):
         assert bind_context._kill_and_release_p_instances() is False
 
     assert "Failed to stop" in bind_context.context.last_error
+
+
+def test_kill_and_release_prechecks_all_targets_before_stop(bind_context):
+    """A capability gap discovered after the first stop would strand the topology."""
+    capable = _prefill_instance(2)
+    unsupported = _prefill_instance(3)
+    unsupported.supports_capability.return_value = False
+    bind_context.context.selected_p_instances = [capable, unsupported]
+
+    with patch("motor.controller.fault_tolerance.strategy.scale_p2d.NodeManagerApiClient.stop") as stop:
+        assert bind_context._kill_and_release_p_instances() is False
+
+    stop.assert_not_called()
+    assert "do not support stop" in bind_context.context.last_error
+
+
+def test_select_p_instances_excludes_agents_without_stop(bind_context):
+    """Unsupported agents must not consume a kill-plan slot or count as capacity."""
+    capable_one = _prefill_instance(2)
+    capable_two = _prefill_instance(3)
+    unsupported = _prefill_instance(4)
+    unsupported.supports_capability.return_value = False
+    bind_context.context.num_required_node = 1
+
+    with patch("motor.controller.fault_tolerance.strategy.scale_p2d.InstanceManager") as mock_im_cls:
+        mock_im_cls.return_value.get_instances_by_role.return_value = [
+            unsupported,
+            capable_one,
+            capable_two,
+        ]
+        assert bind_context._select_p_instances_to_kill() is True
+
+    assert {inst.id for inst in bind_context.context.selected_p_instances} == {2}
+
+
+@pytest.mark.parametrize("unbroken_count", [1, 2])
+def test_scale_p2d_filters_broken_prefills_before_selection(bind_context, unbroken_count):
+    prefills = [_prefill_instance(i) for i in range(2, unbroken_count + 3)]
+    with (
+        patch.object(InstanceCircuitBreaker, "enable_instance_circuit_breaker", True),
+        patch.object(
+            InstanceCircuitBreaker,
+            "get_circuit_broken_jobs",
+            return_value=frozenset({prefills[0].job_name}),
+        ),
+        patch("motor.controller.fault_tolerance.strategy.scale_p2d.InstanceManager") as manager,
+        patch(
+            "motor.controller.fault_tolerance.strategy.scale_p2d.NodeManagerApiClient.stop", return_value=True
+        ) as stop,
+    ):
+        manager.return_value.get_instances_by_role.return_value = prefills
+        assert bind_context._select_p_instances_to_kill() == (unbroken_count == 2)
+        if unbroken_count == 2:
+            assert bind_context._kill_and_release_p_instances()
+            stop.assert_called_once_with(prefills[1].get_node_managers()[0])
+        else:
+            stop.assert_not_called()
+
+
+def test_scale_p2d_aborts_batch_when_selected_prefill_trips_before_stop(bind_context: ScaleP2DStrategy) -> None:
+    first, tripped = _prefill_instance(2), _prefill_instance(3)
+    bind_context.context.selected_p_instances = [first, tripped]
+    with (
+        patch.object(InstanceCircuitBreaker, "enable_instance_circuit_breaker", True),
+        patch.object(InstanceCircuitBreaker, "get_circuit_broken_jobs", return_value=frozenset({tripped.job_name})),
+        patch("motor.controller.fault_tolerance.strategy.scale_p2d.NodeManagerApiClient.stop") as stop,
+    ):
+        assert not bind_context._kill_and_release_p_instances()
+
+    stop.assert_not_called()
 
 
 # =============================================================================

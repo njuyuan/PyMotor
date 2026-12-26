@@ -14,21 +14,27 @@ if [ "$ROLE" != "encode" ] && [ "$ROLE" != "prefill" ] && [ "$ROLE" != "decode" 
     exit 1
 fi
 
-setup_jemalloc
-
-# only A2 and A3 need it, A5 does not need it.
-gen_ranktable_config
+# RBG uses a Downward API RI ordinal; fail before starting an incorrectly grouped member.
+if [ "${MOTOR_DEPLOY_MODE:-}" = "rbg" ]; then
+    case "${INSTANCE_INDEX:-}" in
+        ''|*[!0-9]*) echo "Error: RBG requires a numeric INSTANCE_INDEX" >&2; exit 1 ;;
+    esac
+    if [ "${INFER_SERVICE_INDEX:-}" != "0" ] || [ "${INSTANCE_ROLE:-}" != "$ROLE" ] || [ -z "${JOB_NAME:-}" ]; then
+        echo "Error: invalid RBG Motor instance identity" >&2
+        exit 1
+    fi
+fi
 
 # set up kv store backend
 case "${KV_STORE_BACKEND:-}" in
     mooncake) gen_kv_store_config ;;
-    memcache) sync_mmc_local_config ;;
+    memcache) sync_mmc_local_config || exit 1 ;;
 esac
 
 set_cann_env
 
 if is_a5_hardware; then
-    set_a5_engine_env
+    set_a5_engine_env || exit 1
 fi
 
 apply_patches || exit 1
@@ -51,10 +57,6 @@ if [ -n "$INFER_SERVICE_INDEX" ] && [ -n "$INSTANCE_INDEX" ]; then
     echo "CRD mode: JOB_NAME refreshed to $JOB_NAME"
 fi
 
-setup_motor_log_path
-setup_ascend_work_path
-setup_ascend_cache_path
-
 if [ "$ROLE" = "encode" ]; then
     set_encode_env
 elif [ "$ROLE" = "decode" ]; then
@@ -65,6 +67,14 @@ elif [ "$ROLE" = "union" ]; then
     set_union_env
 fi
 
+setup_prometheus_multiproc_dir || exit 1
+
+# Resolve after role overrides so derived paths follow the effective root directory.
+setup_log_paths --role "$ROLE" || exit 1
+apply_instance_port_env || exit 1
+
+set_container_snapshot_engine_env || exit 1
+
 # Only when inter-node HCCS is disabled: assign per-node logic SuperPod ID
 # so cross-node traffic (esp. multi-node decode) is forced onto RoCE.
 # When HCCS remains available, skip so pods can stay in one SuperPod.
@@ -74,6 +84,10 @@ if [ "${HCCL_INTER_HCCS_DISABLE:-}" = "TRUE" ] || \
     set_logic_superpod_id_per_node
 else
     echo "Skip set_logic_superpod_id_per_node (HCCL_INTER_HCCS_DISABLE=${HCCL_INTER_HCCS_DISABLE:-unset}; keep HCCS SuperPod)"
+fi
+
+if [ -n "${MOTOR_DOCKER_MANAGER:-}" ]; then
+    exec python3 "$MOTOR_DOCKER_MANAGER" _launch "$JOB_NAME" python3 -m motor.node_manager.main
 fi
 
 echo "pull up $ROLE instance"

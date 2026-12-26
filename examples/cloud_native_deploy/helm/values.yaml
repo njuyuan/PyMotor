@@ -1,7 +1,7 @@
 operation: deploy
 
 image:
-  repository: mindie-pymotor-deployer
+  repository: mindie-motor-deployer
   tag: latest
   pullPolicy: IfNotPresent
   pullSecrets: []
@@ -24,12 +24,31 @@ jobs:
   deploy:
     enabled: true
     name: deploy
+    args: []
   scale:
     enabled: true
     name: scale
+    args: []
   cleanup:
     enabled: true
     name: cleanup
+
+# scalingPolicy is optional. When set, it is injected into the deployer user_config as the
+# "scaling_policy" section and rendered into each InferServiceSet role's scalingPolicy (HPA)
+# field. When left empty, nothing is rendered and the deploy artifacts stay unchanged.
+scalingPolicy: {}
+# Example:
+# scalingPolicy:
+#   prefill:
+#     min_replicas: 1
+#     max_replicas: 8
+#     metric: motor_prefill_utilization
+#     target: 0.8
+#   decode:
+#     min_replicas: 1
+#     max_replicas: 8
+#     metric: motor_decode_utilization
+#     target: 0.8
 
 userConfig: |
   {
@@ -51,9 +70,11 @@ userConfig: |
       "coordinator_infer_node_port": "-",
       "controller_node_selector": {},
       "coordinator_node_selector": {},
+      "encode_node_selector": {},
       "prefill_node_selector": {
         "node-role.kubernetes.io/prefill": "true"
       },
+      "hybrid_node_selector": {},
       "decode_node_selector": {
         "node-role.kubernetes.io/decode": "true"
       },
@@ -135,3 +156,7 @@ envConfig: |
     "motor_kv_cache_store_env": {},
     "motor_kv_conductor_env": {}
   }
+
+# Partial P/D scalingPolicy updates; omitted fields remain unchanged.
+# Supply policyUpdate.roles when operation=update-scaling-policy.
+policyUpdate: {}

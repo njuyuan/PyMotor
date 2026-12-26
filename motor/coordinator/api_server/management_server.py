@@ -15,8 +15,9 @@ Does not create or start inference Workers; those are started by CoordinatorDaem
 """
 
 import asyncio
-import secrets
 import json
+import secrets
+import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -25,18 +26,33 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, status
 
-from motor.common.resources.http_msg_spec import InsEventMsg
+from motor.common.resources.http_msg_spec import (
+    EventType,
+    ExternalInsEventMsg,
+    InsEventMsg,
+)
 from motor.common.http.cert_util import CertUtil
 from motor.common.logger import get_logger
 from motor.common.logger.rate_limited_logger import RateLimitedLogger
 from motor.common.http.security_utils import sanitize_error_message, log_audit_event
-from motor.config.coordinator import CoordinatorConfig, MGMT_API_KEY_HEADER
+from motor.config.coordinator import (
+    CoordinatorConfig,
+    DEFAULT_SCHEDULER_PROCESS_CONFIG,
+    MGMT_API_KEY_HEADER,
+)
 from motor.coordinator.models.response import RequestResponse
 from motor.coordinator.api_server.base_server import BaseCoordinatorServer
-from motor.coordinator.scheduler.runtime import SchedulerConnectionManager
 from motor.coordinator.api_server.app_builder import AppBuilder
+from motor.coordinator.scheduler.runtime.scheduler_server import AsyncSchedulerServer
 from motor.coordinator.api_client.conductor_api_client import ConductorApiClient
-from motor.coordinator.domain.instance_manager import InstanceIdConflictError, InstanceManager, TYPE_MGMT
+from motor.coordinator.api_client.native_engine_api_client import NativeEngineApiClient
+from motor.coordinator.domain.instance_manager import (
+    InstanceIdConflictError,
+    InstanceManager,
+    TYPE_MGMT,
+)
+from motor.coordinator.domain.instance_status import build_instance_status_response
+from motor.coordinator.domain.routing_availability import PoolRoutingView
 from motor.coordinator.domain.probe import (
     DaemonLivenessProvider,
     LivenessProbe,
@@ -45,10 +61,14 @@ from motor.coordinator.domain.probe import (
     ReadinessResult,
     RoleShmDaemonLivenessProvider,
 )
+from motor.coordinator.render.vllm_render_client import VLLMRenderClient
 
 logger = get_logger(__name__)
 _rl = RateLimitedLogger(logger)
 _READINESS_REMAINS_READY_KEY = "coordinator.readiness.remains_ready"
+_RENDER_HEALTH_RETRY_SECONDS = 5.0
+_EXTERNAL_MODEL_PROBE_WORKERS = 8
+
 
 # Readiness 503: result -> HTTP detail.
 _READINESS_503: dict[ReadinessResult, str] = {
@@ -61,6 +81,44 @@ _READINESS_503: dict[ReadinessResult, str] = {
 _MAX_REQUEST_BODY_SIZE = 10 * 1024 * 1024  # 10MB
 _REQUEST_BODY_PREVIEW_LENGTH = 200
 
+# Top-level fields that only appear in coordinator-standalone External Deployer events.
+_STANDALONE_TOP_LEVEL_MARKERS = frozenset({"model_name", "dispatch_capabilities", "engine_type"})
+
+
+def _is_standalone_instance_refresh(body: Any) -> bool:
+    """Return True when the payload follows the coordinator-standalone External protocol.
+
+    Controller deployments send full InsEventMsg instances (job_name plus dict endpoints).
+    Standalone External Deployer events may omit all top-level optional fields and only
+    provide id/role/endpoints[], where endpoints is a list of {"id": 0, "address": "host:port"}.
+    """
+    if not isinstance(body, dict):
+        return False
+    if any(marker in body for marker in _STANDALONE_TOP_LEVEL_MARKERS):
+        return True
+
+    instances = body.get("instances")
+    if not isinstance(instances, list) or not instances:
+        return False
+
+    saw_standalone_shape = False
+    saw_controller_shape = False
+    for instance in instances:
+        if not isinstance(instance, dict):
+            continue
+        if "job_name" in instance:
+            saw_controller_shape = True
+            continue
+        endpoints = instance.get("endpoints")
+        if isinstance(endpoints, list):
+            saw_standalone_shape = True
+        elif isinstance(endpoints, dict):
+            saw_controller_shape = True
+
+    if saw_standalone_shape and saw_controller_shape:
+        raise ValueError("mixed controller and coordinator-standalone instance payloads in one request")
+    return saw_standalone_shape
+
 
 def _build_ok_response(message: str) -> dict[str, str]:
     return {"status": "ok", "message": message}
@@ -68,30 +126,6 @@ def _build_ok_response(message: str) -> dict[str, str]:
 
 def _build_readiness_response(message: str, ready: bool) -> dict[str, Any]:
     return {"status": "ok", "message": message, "ready": ready}
-
-
-def _summarize_instance(instance: Any) -> dict[str, Any]:
-    endpoints: list[dict[str, Any]] = []
-    for pod_eps in (instance.endpoints or {}).values():
-        for ep in (pod_eps or {}).values():
-            endpoints.append(
-                {
-                    "id": ep.id,
-                    "ip": ep.ip,
-                    "business_port": str(ep.business_port),
-                    "headless": bool(getattr(ep, "headless", False)),
-                }
-            )
-    status = instance.status.value if hasattr(instance.status, "value") else instance.status
-    role = instance.role.value if hasattr(instance.role, "value") else instance.role
-    return {
-        "id": instance.id,
-        "role": role,
-        "job_name": instance.job_name,
-        "model_name": instance.model_name,
-        "status": status,
-        "endpoints": endpoints,
-    }
 
 
 INSTANCE_REFRESH = "instance_refresh"
@@ -116,19 +150,30 @@ class ManagementServer(BaseCoordinatorServer):
         self._mgmt_ssl_config = self.coordinator_config.mgmt_tls_config
         self._mgmt_api_key_config = self.coordinator_config.mgmt_api_key_config
         self._mgmt_api_key = self._load_mgmt_api_key()
+        self._daemon_pid = daemon_pid
         self._daemon_liveness = daemon_liveness or RoleShmDaemonLivenessProvider(
             daemon_pid=daemon_pid,
         )
         self._liveness_probe = LivenessProbe(self._daemon_liveness)
         # Create dependencies before app so lifespan and routes see them (lifespan runs on uvicorn start)
-        self._scheduler_connection = SchedulerConnectionManager.from_config(self.coordinator_config)
         self._instance_manager = (
             instance_manager if instance_manager is not None else InstanceManager(self.coordinator_config, TYPE_MGMT)
+        )
+        self._control_plane = AsyncSchedulerServer(
+            self.coordinator_config,
+            frontend_address=DEFAULT_SCHEDULER_PROCESS_CONFIG.frontend_address,
+            instance_manager=self._instance_manager,
+        )
+        self._routing_view = PoolRoutingView(
+            self._instance_manager,
+            lambda: self._control_plane.circuit_breaker_manager,
         )
         self._readiness_probe = ReadinessProbe(
             self._daemon_liveness,
             self._instance_manager,
             enable_master_standby=self.coordinator_config.standby_config.enable_master_standby,
+            routing_view=self._routing_view,
+            config_getter=lambda: self.coordinator_config,
         )
         self._app_builder = AppBuilder(self.coordinator_config)
         self.management_app = self._app_builder.create_management_app(lifespan=self._lifespan)
@@ -137,6 +182,7 @@ class ManagementServer(BaseCoordinatorServer):
         self._refresh_lock = asyncio.Lock()
         self._re_register_task: asyncio.Task | None = None
         self._re_register_executor: ThreadPoolExecutor | None = None
+        self._render_health_task: asyncio.Task | None = None
         self._register_routes()
 
     @property
@@ -149,6 +195,12 @@ class ManagementServer(BaseCoordinatorServer):
         """Allow tests to inject a custom instance manager."""
         self._instance_manager = value
         self._readiness_probe.instance_manager = value
+        routing_view = getattr(self, "_routing_view", None)
+        if routing_view is not None:
+            routing_view.instance_manager = value
+        control = getattr(self, "_control_plane", None)
+        if control is not None:
+            control.instance_manager = value
 
     @property
     def lifespan(self):
@@ -158,7 +210,7 @@ class ManagementServer(BaseCoordinatorServer):
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
         logger.info("Management server is starting...")
-        await self._scheduler_connection.connect()
+        await self._start_control_plane()
         self._start_re_register_task()
         try:
             yield
@@ -168,11 +220,21 @@ class ManagementServer(BaseCoordinatorServer):
             logger.error("Management server startup failed: %s", e)
             raise
         finally:
+            await self._stop_render_health_observer()
             await self._stop_re_register_task()
             logger.info("Management server is shutting down...")
-            await self._scheduler_connection.disconnect()
+            await self._stop_control_plane()
 
-    async def run(self) -> None:
+    async def _start_control_plane(self) -> None:
+        """Bind ROUTER/PUB and create schema-4 SHM, then serve control-plane RPCs in-process."""
+        await self._control_plane.start_control_plane()
+        self._control_plane._loop_task = asyncio.create_task(self._control_plane.run_request_loop())
+
+    async def _stop_control_plane(self) -> None:
+        """Tear down control-plane sockets and SHM."""
+        await self._control_plane.stop()
+
+    async def run(self, management_socket: socket.socket | None = None) -> None:
         """Run uvicorn on management port only; does not create or start inference Workers."""
         mgmt_config_kwargs = self.create_base_uvicorn_config(
             self.management_app,
@@ -187,7 +249,10 @@ class ManagementServer(BaseCoordinatorServer):
             if mgmt_ssl_context:
                 mgmt_config.ssl = mgmt_ssl_context
         mgmt_server = uvicorn.Server(mgmt_config)
-        await mgmt_server.serve()
+        if management_socket is None:
+            await mgmt_server.serve()
+        else:
+            await mgmt_server.serve(sockets=[management_socket])
 
     def _start_re_register_task(self) -> None:
         """Start the periodic KV instance re-register background task."""
@@ -197,7 +262,10 @@ class ManagementServer(BaseCoordinatorServer):
             # Fallback to legacy prefill_kv_event_config for backward compatibility
             interval = self.coordinator_config.prefill_kv_event_config.re_register_interval_sec
         if interval <= 0:
-            logger.info("KV instance re-register timer is disabled (re_register_interval_sec=%s)", interval)
+            logger.info(
+                "KV instance re-register timer is disabled (re_register_interval_sec=%s)",
+                interval,
+            )
             return
         logger.info("Starting KV instance re-register timer (interval=%ss)", interval)
         self._re_register_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="re-register")
@@ -216,6 +284,42 @@ class ManagementServer(BaseCoordinatorServer):
         if self._re_register_executor is not None:
             self._re_register_executor.shutdown(wait=False)
             self._re_register_executor = None
+
+    def _start_render_health_observer(self) -> None:
+        """Start Render health observation after Coordinator becomes ready."""
+        if not self.coordinator_config.render_config.enable or self._render_health_task is not None:
+            return
+        self._render_health_task = asyncio.create_task(
+            self._observe_render_health(),
+            name="render-health-observer",
+        )
+
+    async def _stop_render_health_observer(self) -> None:
+        """Cancel the Render health observer during Mgmt shutdown."""
+        task = self._render_health_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._render_health_task = None
+
+    async def _observe_render_health(self) -> None:
+        """Wait until Render is ready, then stop. A later Render outage leaves Coordinator running."""
+        client = VLLMRenderClient(self.coordinator_config.render_config)
+        unavailable_logged = False
+        try:
+            while True:
+                if await client.health():
+                    logger.info("vLLM Render sidecar is ready")
+                    return
+                if not unavailable_logged:
+                    logger.warning("vLLM Render sidecar is unavailable; Coordinator will use tokenizer fallback")
+                    unavailable_logged = True
+                await asyncio.sleep(_RENDER_HEALTH_RETRY_SECONDS)
+        finally:
+            await client.aclose()
 
     async def _re_register_loop(self, interval: int) -> None:
         """Periodically re-register KV instances to Conductor."""
@@ -266,7 +370,10 @@ class ManagementServer(BaseCoordinatorServer):
                 detail=f"Missing {MGMT_API_KEY_HEADER} header",
             )
         if not secrets.compare_digest(api_key.encode("utf-8"), self._mgmt_api_key.encode("utf-8")):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid management API key")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid management API key",
+            )
 
     def _log_configuration(self) -> None:
         super()._log_configuration()
@@ -349,6 +456,7 @@ class ManagementServer(BaseCoordinatorServer):
                         out.result.value,
                         instances_status,
                     )
+                    self._start_render_health_observer()
                 else:
                     logger.debug(
                         "[Readiness] Coordinator remains ready. result=%s instances_status=%s",
@@ -381,10 +489,10 @@ class ManagementServer(BaseCoordinatorServer):
         @self.management_app.get("/instances")
         async def list_instances(request: Request):
             self._verify_mgmt_api_key(request)
-            tracked = await self._instance_manager.snapshot_instances()
-            summaries = [_summarize_instance(inst) for inst in tracked]
-            summaries.sort(key=lambda item: (item.get("role") or "", item.get("id") or 0))
-            return {"count": len(summaries), "instances": summaries}
+            return await build_instance_status_response(
+                self._instance_manager,
+                self._control_plane.circuit_breaker_manager,
+            )
 
         @self.management_app.post("/instances/refresh", response_model=RequestResponse)
         @self.timeout_handler()
@@ -440,7 +548,7 @@ class ManagementServer(BaseCoordinatorServer):
                     "GET /liveness": "liveness check",
                     "GET /startup": "startup probe",
                     "GET /readiness": "readiness check",
-                    "GET /instances": "list registered instances",
+                    "GET /instances": "list registered instances with controller status and circuit-breaker overlay",
                     "POST /instances/refresh": "refresh instances",
                     "POST /precision/alarm_cleared": "clear precision alarm scheduler state",
                 },
@@ -491,25 +599,24 @@ class ManagementServer(BaseCoordinatorServer):
                     detail=f"Invalid p_instance_id: {e}",
                 ) from e
 
-        await self._scheduler_connection.ensure_connected()
-        client = self._scheduler_connection.get_client()
-        if client is None:
+        scheduler = getattr(self._control_plane, "scheduler", None)
+        if scheduler is None:
             logger.warning(
-                "Precision alarm state clear failed: scheduler client unavailable pd_group=(%s,%s)",
+                "Precision alarm state clear failed: control plane unavailable pd_group=(%s,%s)",
                 p_id,
                 d_id,
             )
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Scheduler client unavailable",
+                detail="Control plane unavailable",
             )
-        dismissed = await client.dismiss_precision_alarm_state(
+        dismissed = await scheduler.dismiss_precision_alarm_state(
             p_instance_id=p_id,
             d_instance_id=d_id,
         )
         if not dismissed:
             logger.warning(
-                "Precision alarm state clear failed: scheduler rejected pd_group=(%s,%s)",
+                "Precision alarm state clear failed: control plane rejected pd_group=(%s,%s)",
                 p_id,
                 d_id,
             )
@@ -552,7 +659,11 @@ class ManagementServer(BaseCoordinatorServer):
         except json.JSONDecodeError as e:
             logger.error("Failed to parse request body as JSON: %s", e)
             preview = raw_body.decode("utf-8", errors="ignore")[:_REQUEST_BODY_PREVIEW_LENGTH] if raw_body else "empty"
-            logger.error("Request body (first %s chars): %s", _REQUEST_BODY_PREVIEW_LENGTH, preview)
+            logger.error(
+                "Request body (first %s chars): %s",
+                _REQUEST_BODY_PREVIEW_LENGTH,
+                preview,
+            )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid JSON format: {str(e)}",
@@ -564,35 +675,21 @@ class ManagementServer(BaseCoordinatorServer):
                 detail=f"Failed to parse request body: {str(e)}",
             ) from e
 
-        try:
-            event_msg = InsEventMsg(**body)
-        except Exception as e:
-            body_keys = list(body.keys()) if isinstance(body, dict) else "not a dict"
-            logger.error("Failed to parse InsEventMsg: %s, body keys: %s", e, body_keys)
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid request format: {str(e)}",
-            ) from e
+        event_msg = await self._parse_instance_event(body)
 
         async with self._refresh_lock:
             try:
-                await self._instance_manager.validate_refresh_instances(event_msg.event, event_msg.instances)
+                await self._control_plane.apply_refresh(event_msg.event, event_msg.instances)
             except InstanceIdConflictError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=str(exc),
                 ) from exc
-
-            await self._scheduler_connection.ensure_connected()
-            client = self._scheduler_connection.get_client()
-            if client is not None:
-                accepted = await client.refresh_instances(event_msg.event, event_msg.instances)
-                if accepted is False:
-                    raise HTTPException(
-                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="Scheduler rejected the instance refresh",
-                    )
-            await self._instance_manager.refresh_instances(event_msg.event, event_msg.instances)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
 
         return RequestResponse(
             request_id="refresh_request",
@@ -604,3 +701,162 @@ class ManagementServer(BaseCoordinatorServer):
                 "instance_count": len(event_msg.instances),
             },
         )
+
+    async def _parse_instance_event(self, body: Any) -> InsEventMsg:
+        """Select InsEventMsg (Controller) vs ExternalInsEventMsg (coordinator-standalone).
+
+        Standalone model-name discovery/verification uses blocking HTTP (requests, timeout=2s per endpoint).
+        That I/O is offloaded so /liveness, /readiness, and /instances stay responsive.
+        """
+        try:
+            is_standalone_request = _is_standalone_instance_refresh(body)
+        except ValueError as mixed_protocol_error:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(mixed_protocol_error),
+            ) from mixed_protocol_error
+
+        if not is_standalone_request:
+            try:
+                return InsEventMsg.model_validate(body)
+            except Exception as controller_error:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid request format: {str(controller_error)}",
+                ) from controller_error
+
+        try:
+            # Segment 1: schema-only. No engine I/O, so this stays on the event loop.
+            external_msg = ExternalInsEventMsg.model_validate(body)
+            # Engine-specific endpoint requirements are enforced BEFORE model-name probing:
+            # probe filtering drops unreachable instances, and a set-request whose invalid
+            # sglang prefill happens to be unreachable must still be rejected as a whole
+            # instead of silently replacing the registered pool with the filtered subset.
+            external_msg.validate_engine_specific_endpoints()
+            aigw_model = self.coordinator_config.get_aigw_models() or {}
+            # Segment 2: blocking /v1/models (requests, 2s/endpoint) runs in a worker thread.
+            resolved_model_name, rejected_indexes = await asyncio.to_thread(
+                self._resolve_external_model_name,
+                external_msg,
+            )
+            if rejected_indexes:
+                external_msg = external_msg.model_copy(
+                    update={
+                        "instances": [
+                            instance
+                            for index, instance in enumerate(external_msg.instances)
+                            if index not in rejected_indexes
+                        ]
+                    }
+                )
+            return external_msg.to_internal(str(aigw_model.get("id", "")), resolved_model_name)
+        except Exception as standalone_error:
+            body_keys = list(body.keys()) if isinstance(body, dict) else "not a dict"
+            logger.error(
+                "Failed to parse coordinator-standalone instance refresh request: error=%s body_keys=%s",
+                standalone_error,
+                body_keys,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid request format: {str(standalone_error)}",
+            ) from standalone_error
+
+    def _resolve_external_model_name(self, event_msg: ExternalInsEventMsg) -> tuple[str, set[int]]:
+        """Resolve/verify standalone model_name against every reachable instance DP.
+
+        SET/ADD probe all endpoints concurrently with a bounded worker pool. An omitted
+        model_name requires every reachable DP to advertise the same single model. A
+        provided model_name must appear on every reachable DP. If any DP is unreachable,
+        the whole instance is rejected while other fully reachable instances continue.
+        DEL keeps serial first-reachable discovery and skips probing when model_name is
+        already present.
+        """
+        expected = (event_msg.model_name or "").strip()
+        verify_all = event_msg.event in (EventType.SET, EventType.ADD)
+        if expected and not verify_all:
+            return "", set()
+
+        probe_targets = [
+            (instance_index, endpoint.address.strip())
+            for instance_index, instance in enumerate(event_msg.instances)
+            for endpoint in instance.endpoints
+        ]
+
+        def query_model_ids(target: tuple[int, str]) -> tuple[int, str, list[str], str]:
+            instance_index, address = target
+            try:
+                model_ids = NativeEngineApiClient.query_model_ids(
+                    address,
+                    self.coordinator_config.infer_tls_config,
+                )
+                return instance_index, address, model_ids, ""
+            except (OSError, RuntimeError, ValueError) as exc:
+                return instance_index, address, [], f"{address} ({exc})"
+
+        if verify_all and probe_targets:
+            max_workers = min(_EXTERNAL_MODEL_PROBE_WORKERS, len(probe_targets))
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="model-probe") as executor:
+                probe_results = list(executor.map(query_model_ids, probe_targets))
+        else:
+            probe_results = list(map(query_model_ids, probe_targets))
+
+        rejected_indexes: set[int] = set()
+        if verify_all:
+            rejection_reasons: dict[int, list[str]] = {}
+            for instance_index, _address, _model_ids, probe_error in probe_results:
+                if not probe_error:
+                    continue
+                rejected_indexes.add(instance_index)
+                rejection_reasons.setdefault(instance_index, []).append(probe_error)
+            for instance_index, reasons in rejection_reasons.items():
+                instance = event_msg.instances[instance_index]
+                logger.warning(
+                    "Rejecting external instance because at least one DP is unreachable: "
+                    "instance_id=%s role=%s errors=%s",
+                    instance.id,
+                    instance.role.value,
+                    reasons,
+                )
+            if rejected_indexes and len(rejected_indexes) == len(event_msg.instances):
+                raise ValueError("no fully reachable instances remain after probing every DP")
+
+        last_error = ""
+        resolved = ""
+        for instance_index, address, model_ids, probe_error in probe_results:
+            if probe_error:
+                last_error = probe_error
+                continue
+            if instance_index in rejected_indexes:
+                continue
+
+            if expected:
+                if not any(model_id.casefold() == expected.casefold() for model_id in model_ids):
+                    raise ValueError(f"{address}/v1/models serves {model_ids}, expected {expected!r}")
+                continue
+
+            if not model_ids:
+                raise ValueError(f"{address}/v1/models returned no models; provide model_name explicitly")
+            if len(model_ids) != 1:
+                raise ValueError(
+                    f"{address}/v1/models serves multiple models {model_ids}; provide model_name explicitly"
+                )
+            found = model_ids[0]
+            if not resolved:
+                resolved = found
+                if not verify_all:
+                    return resolved, set()
+                continue
+            if found.casefold() != resolved.casefold():
+                raise ValueError(
+                    f"{address}/v1/models serves {found!r}, "
+                    f"which does not match previously probed {resolved!r}; "
+                    "all instances and DPs must share the same model_name"
+                )
+
+        if expected:
+            return "", rejected_indexes
+        if resolved:
+            return resolved, rejected_indexes
+        hint = f"; last error: {last_error}" if last_error else ""
+        raise ValueError(f"no reachable native engine /v1/models{hint}; provide model_name explicitly")

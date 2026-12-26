@@ -475,6 +475,80 @@ async fn test_yuanrong_multi_port_registration() {
     assert_eq!(meps["disk"], "tcp://10.0.2.1:15558");
 }
 
+#[tokio::test]
+async fn test_yuanrong_node_pool_cpu_disk_separate_from_hbm() {
+    let (base_url, _handle) = start_test_server().await;
+    let client = Client::new();
+
+    // Per-DP NPU (indexed in hbm_ip_index for node-pool auto-attach).
+    let resp = client
+        .post(format!("{}/register", base_url))
+        .json(&json!({
+            "instance_id": "vllm-prefill-0",
+            "medium_endpoints": {"npu": "tcp://10.0.2.1:15557"},
+            "type": "vLLM",
+            "store_backend": "YuanRong",
+            "modelname": "yuanrong-model",
+            "block_size": 128,
+            "dp_rank": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = client
+        .post(format!("{}/register", base_url))
+        .json(&json!({
+            "instance_id": "vllm-prefill-0",
+            "medium_endpoints": {"npu": "tcp://10.0.2.1:15558"},
+            "type": "vLLM",
+            "store_backend": "YuanRong",
+            "modelname": "yuanrong-model",
+            "block_size": 128,
+            "dp_rank": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    // Per-node CPU/Disk pool (no NPU keys → IpOnly subscriber).
+    let resp = client
+        .post(format!("{}/register", base_url))
+        .json(&json!({
+            "instance_id": "yuanrong-pool-10.0.2.1",
+            "medium_endpoints": {
+                "cpu": "tcp://10.0.2.1:25558",
+                "disk": "tcp://10.0.2.1:25558"
+            },
+            "type": "vLLM",
+            "store_backend": "YuanRong",
+            "modelname": "yuanrong-model",
+            "block_size": 128,
+            "dp_rank": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = client
+        .get(format!("{}/workers", base_url))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = resp.json().await.unwrap();
+    let workers = body["workers"].as_array().unwrap();
+    assert_eq!(workers.len(), 2); // one HBM instance (2 DPs) + one node pool
+    let ids: Vec<&str> = workers
+        .iter()
+        .map(|w| w["instance_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"vllm-prefill-0"));
+    assert!(ids.contains(&"yuanrong-pool-10.0.2.1"));
+}
+
 // ── Mooncake: duplicate HBM registration (same instance, same dp) ───
 
 #[tokio::test]
@@ -917,10 +991,12 @@ async fn test_query_msgpack_endpoint() {
     register_and_seed(&client, &base_url).await;
 
     let req = kv_conductor::QueryRequest {
+        cache_identity: None,
         model: "msgpack-model".into(),
         block_size: 4,
         token_ids: (1..=8).collect(),
         tenant_id: "default".into(),
+        include_global: true,
     };
     let resp = client
         .post(format!("{base_url}/query"))
@@ -978,12 +1054,14 @@ async fn test_query_by_hash_msgpack_endpoint() {
     register_and_seed(&client, &base_url).await;
 
     let req = kv_conductor::QueryByHashRequest {
+        cache_identity: None,
         model: "msgpack-model".into(),
         block_size: 4,
         block_hashes: vec![
             kv_conductor::hashing::compute_block_hash_for_seq(&[1, 2, 3, 4], 4)[0].0,
         ],
         tenant_id: "default".into(),
+        include_global: true,
     };
     let resp = client
         .post(format!("{base_url}/query_by_hash"))
@@ -1018,10 +1096,12 @@ async fn test_query_msgpack_error_paths() {
 
     // 404: unregistered model, error must come back as msgpack.
     let req = kv_conductor::QueryRequest {
+        cache_identity: None,
         model: "no-such-model".into(),
         block_size: 4,
         token_ids: vec![1, 2, 3, 4],
         tenant_id: "default".into(),
+        include_global: true,
     };
     let resp = client
         .post(format!("{base_url}/query"))

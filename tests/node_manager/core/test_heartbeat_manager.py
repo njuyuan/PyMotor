@@ -104,6 +104,17 @@ class TestHeartBeatManager:
             mock_report_heartbeat.return_value = None
             yield mock_report_heartbeat
 
+    def test_full_restart_starts_new_heartbeat_generation(self, heart_beat_manager):
+        manager = heart_beat_manager
+        endpoint = Endpoint(id=1, ip="10.0.0.1", business_port="8000", status=EndpointStatus.NORMAL)
+        manager._retired_endpoint_ids = {1}
+        generation = manager.endpoints_generation()
+        manager.reset_after_engine_restart([endpoint])
+        assert manager.endpoints_generation() == generation + 1
+        assert [ep.id for ep in manager.get_active_endpoints()] == [1]
+        assert not manager.check_all_endpoints_normal()
+        assert endpoint.status == EndpointStatus.NORMAL
+
     @patch('motor.config.node_manager.safe_open')
     @patch.dict(
         'os.environ',
@@ -649,8 +660,9 @@ class TestHeartBeatManager:
 
     @patch("motor.node_manager.core.heartbeat_manager.is_restored_from_host_side_snapshot", return_value=True)
     @patch('motor.node_manager.core.daemon.Daemon')
+    @pytest.mark.parametrize("pod_ip_refreshed", [False, True])
     def test_refresh_native_engine_status_keeps_status_before_start_after_restore(
-        self, mock_daemon, _mock_restored, heart_beat_manager, sample_endpoints
+        self, mock_daemon, _mock_restored, heart_beat_manager, sample_endpoints, pod_ip_refreshed
     ):
         from motor.node_manager.core.services.native_engine.models import RuntimeState
 
@@ -658,12 +670,54 @@ class TestHeartBeatManager:
 
         with heart_beat_manager._endpoint_lock:
             heart_beat_manager._endpoints = sample_endpoints.copy()
+        if not pod_ip_refreshed:
+            # Missing job_name delays registration preparation: both IPs remain stale.
+            heart_beat_manager._config.api_config.pod_ip = sample_endpoints[0].ip
 
         heart_beat_manager._refresh_native_engine_status()
 
         assert heart_beat_manager._endpoints[0].status == EndpointStatus.NORMAL
         assert heart_beat_manager._endpoints[1].status == EndpointStatus.NORMAL
-        assert mock_daemon.return_value.get_engine_runtime_state.call_count == 2
+        assert mock_daemon.return_value.get_engine_runtime_state.call_count == 0
+
+    @patch("motor.node_manager.core.heartbeat_manager.is_restored_from_host_side_snapshot", return_value=False)
+    @patch('motor.node_manager.core.daemon.Daemon')
+    def test_refresh_native_engine_status_ignores_probe_crossing_restore(
+        self, mock_daemon, mock_restored, heart_beat_manager, sample_endpoints
+    ):
+        from motor.node_manager.core.services.native_engine.models import RuntimeState
+
+        endpoint = sample_endpoints[0]
+        heart_beat_manager._endpoints = [endpoint]
+        heart_beat_manager._config.api_config.pod_ip = endpoint.ip
+
+        def restore_during_probe(*_args):
+            mock_restored.return_value = True
+            return RuntimeState.UNHEALTHY
+
+        mock_daemon.return_value.get_engine_runtime_state.side_effect = restore_during_probe
+        heart_beat_manager._refresh_native_engine_status()
+
+        assert endpoint.status == EndpointStatus.NORMAL
+        mock_daemon.return_value.get_engine_runtime_state.assert_called_once()
+
+    @patch("motor.node_manager.core.heartbeat_manager.is_restored_from_host_side_snapshot", return_value=True)
+    @patch('motor.node_manager.core.daemon.Daemon')
+    def test_refresh_native_engine_status_detects_fault_after_restore_start(
+        self, mock_daemon, _mock_restored, heart_beat_manager, sample_endpoints
+    ):
+        from motor.node_manager.core.services.native_engine.models import RuntimeState
+
+        endpoint = sample_endpoints[0]
+        heart_beat_manager._endpoints = [endpoint]
+        heart_beat_manager._config.api_config.pod_ip = endpoint.ip
+        heart_beat_manager.set_started_after_restore(True)
+        mock_daemon.return_value.get_engine_runtime_state.return_value = RuntimeState.UNHEALTHY
+
+        heart_beat_manager._refresh_native_engine_status()
+
+        assert endpoint.status == EndpointStatus.ABNORMAL
+        mock_daemon.return_value.get_engine_runtime_state.assert_called_once()
 
     @patch("motor.node_manager.core.heartbeat_manager.is_restored_from_host_side_snapshot", return_value=False)
     @patch("motor.node_manager.core.heartbeat_manager.time.sleep")
@@ -729,7 +783,50 @@ class TestHeartBeatManager:
 
         mock_report_heartbeat.assert_called_once()
 
-    # -- endpoint-state facts (consumed by the Daemon's suicide arbitration) ----
+    @pytest.mark.parametrize(
+        "restored,started,transition,expected",
+        [
+            (True, False, "complete", False),
+            (True, True, "none", True),
+            (True, False, "none", False),
+            (False, False, "restore", False),
+            (False, False, "none", True),
+        ],
+        ids=["start-during-request", "post-start", "before-start", "restore-during-request", "cold-start"],
+    )
+    def test_503_only_reregisters_current_post_start_heartbeat(
+        self, heart_beat_manager, restored, started, transition, expected
+    ):
+        """An in-flight old heartbeat must not reregister the newly started instance."""
+        manager = heart_beat_manager
+        manager._job_name = "test-job"
+        manager._instance_id = 1
+        manager._is_registered_after_restore = True
+        manager.set_started_after_restore(started)
+        prefix = "motor.node_manager.core.heartbeat_manager."
+        with (
+            patch(prefix + "is_restored_from_host_side_snapshot", return_value=restored) as is_restored,
+            patch(prefix + "ControllerApiClient.report_heartbeat") as report,
+            patch(prefix + "time.sleep") as sleep,
+            patch.object(manager, "_reregister") as reregister,
+        ):
+
+            def fail_heartbeat(_msg):
+                if transition == "restore":
+                    is_restored.return_value = True
+                if transition != "none":
+                    manager.set_started_after_restore(True)
+                # Stop independently of sleep so an accidental continue fails
+                # the interval assertion below instead of hanging the test.
+                manager.stop_event.set()
+                raise RuntimeError("503 Service Unavailable")
+
+            report.side_effect = fail_heartbeat
+            manager._report_heartbeat_loop()
+
+        assert reregister.call_count == int(expected)
+        report.assert_called_once()
+        sleep.assert_called_once_with(manager.heartbeat_interval_seconds)
 
     def test_has_abnormal_endpoints_true(self, heart_beat_manager):
         with heart_beat_manager._endpoint_lock:
@@ -745,6 +842,24 @@ class TestHeartBeatManager:
             ]
         assert heart_beat_manager.has_abnormal_endpoints() is False
 
+    def test_retired_endpoint_is_excluded_from_arbitration_facts(self, heart_beat_manager):
+        with heart_beat_manager._endpoint_lock:
+            heart_beat_manager._endpoints = [
+                Endpoint(id=1, ip="192.168.1.1", business_port="8080", status=EndpointStatus.ABNORMAL),
+                Endpoint(id=2, ip="192.168.1.1", business_port="8082", status=EndpointStatus.NORMAL),
+            ]
+
+        heart_beat_manager.retire_endpoints([1])
+
+        assert heart_beat_manager.has_abnormal_endpoints() is False
+        assert heart_beat_manager.abnormal_endpoint_ids() == []
+        assert heart_beat_manager.normal_endpoint_ids() == [2]
+        assert [endpoint.id for endpoint in heart_beat_manager.get_active_endpoints()] == [2]
+        assert heart_beat_manager.check_all_endpoints_normal() is True
+
+        heart_beat_manager.retire_endpoints([2])
+        assert heart_beat_manager.check_all_endpoints_normal() is True
+
     def test_endpoints_generation_increments_on_update(self, heart_beat_manager, sample_start_cmd_msg):
         gen_before = heart_beat_manager.endpoints_generation()
         heart_beat_manager.update_endpoint(sample_start_cmd_msg)
@@ -755,3 +870,154 @@ class TestHeartBeatManager:
         assert heart_beat_manager.is_within_grace_period() is True
         heart_beat_manager._is_within_grace_period = False
         assert heart_beat_manager.is_within_grace_period() is False
+
+    @pytest.mark.parametrize("probe_scenario", ["unhealthy", "stopped", "probe_exception"])
+    @patch("motor.node_manager.core.heartbeat_manager.is_restored_from_host_side_snapshot", return_value=False)
+    @patch('motor.node_manager.core.daemon.Daemon')
+    def test_runtime_failure_maps_to_abnormal_then_recovers_to_normal(
+        self, mock_daemon, _mock_restored, heart_beat_manager, probe_scenario
+    ):
+        """runtime failures (UNHEALTHY/STOPPED/probe exception) map to ABNORMAL and recover to NORMAL"""
+        from motor.node_manager.core.services.native_engine.models import RuntimeState
+
+        endpoint = Endpoint(id=1, ip="192.168.1.1", business_port="8080", status=EndpointStatus.INITIAL)
+        with heart_beat_manager._endpoint_lock:
+            heart_beat_manager._endpoints = [endpoint]
+
+        if probe_scenario == "probe_exception":
+            mock_daemon.return_value.get_engine_runtime_state.side_effect = RuntimeError("probe boom")
+        elif probe_scenario == "stopped":
+            mock_daemon.return_value.get_engine_runtime_state.return_value = RuntimeState.STOPPED
+        else:
+            mock_daemon.return_value.get_engine_runtime_state.return_value = RuntimeState.UNHEALTHY
+
+        heart_beat_manager._refresh_native_engine_status()
+
+        assert heart_beat_manager._endpoints[0].status == EndpointStatus.ABNORMAL
+
+        # Engine recovers: the next probe reports READY, the endpoint returns
+        # to NORMAL and the global grace period ends (READY has been proved).
+        mock_daemon.return_value.get_engine_runtime_state.side_effect = None
+        mock_daemon.return_value.get_engine_runtime_state.return_value = RuntimeState.READY
+
+        heart_beat_manager._refresh_native_engine_status()
+
+        assert heart_beat_manager._endpoints[0].status == EndpointStatus.NORMAL
+        assert heart_beat_manager.is_within_grace_period() is False
+
+    @pytest.mark.parametrize("runtime_state", ["ready", "unhealthy"], ids=["engine-ready", "engine-unhealthy"])
+    @patch("motor.node_manager.core.heartbeat_manager.is_restored_from_host_side_snapshot", return_value=False)
+    @patch('motor.node_manager.core.daemon.Daemon')
+    def test_paused_endpoint_stays_paused_after_refresh(
+        self, mock_daemon, _mock_restored, heart_beat_manager, runtime_state
+    ):
+        """PAUSED (PreStop) endpoints keep their status regardless of the engine-reported runtime state"""
+        from motor.node_manager.core.services.native_engine.models import RuntimeState
+
+        mock_daemon.return_value.get_engine_runtime_state.return_value = RuntimeState(runtime_state)
+        endpoint = Endpoint(id=1, ip="192.168.1.1", business_port="8080", status=EndpointStatus.PAUSED)
+        with heart_beat_manager._endpoint_lock:
+            heart_beat_manager._endpoints = [endpoint]
+
+        heart_beat_manager._refresh_native_engine_status()
+
+        assert heart_beat_manager._endpoints[0].status == EndpointStatus.PAUSED
+        # No endpoint ended up NORMAL, so the grace period is left untouched.
+        assert heart_beat_manager.is_within_grace_period() is True
+
+    @patch("motor.node_manager.core.heartbeat_manager.is_restored_from_host_side_snapshot")
+    @patch('motor.node_manager.core.daemon.Daemon')
+    def test_refresh_discards_probe_result_when_restored_mid_probe(
+        self, mock_daemon, mock_restored, heart_beat_manager
+    ):
+        """a restore finished mid-probe discards the stale probe result and keeps the original status"""
+        from motor.node_manager.core.services.native_engine.models import RuntimeState
+
+        restore_calls = {"count": 0}
+
+        def restored_side_effect():
+            restore_calls["count"] += 1
+            # 1st call: the pre-probe check (restore not finished yet, so the
+            # probe really runs); 2nd call: the post-probe check (restore
+            # finished while the probe was in flight).
+            return restore_calls["count"] > 1
+
+        mock_restored.side_effect = restored_side_effect
+        mock_daemon.return_value.get_engine_runtime_state.return_value = RuntimeState.UNHEALTHY
+        heart_beat_manager._config.api_config.pod_ip = "127.0.0.1"
+
+        endpoint = Endpoint(id=1, ip="192.168.1.1", business_port="8080", status=EndpointStatus.NORMAL)
+        with heart_beat_manager._endpoint_lock:
+            heart_beat_manager._endpoints = [endpoint]
+
+        heart_beat_manager._refresh_native_engine_status()
+
+        assert mock_daemon.return_value.get_engine_runtime_state.call_count == 1
+        assert mock_restored.call_count == 2
+        assert heart_beat_manager._endpoints[0].status == EndpointStatus.NORMAL
+        # The preserved stale NORMAL status still satisfies the any-NORMAL
+        # write-back in _refresh_native_engine_status, so the grace period
+        # ends even though the UNHEALTHY probe result itself was discarded.
+        assert heart_beat_manager.is_within_grace_period() is False
+
+    @patch('motor.node_manager.core.daemon.Daemon')
+    def test_refresh_native_engine_status_without_endpoints_is_noop(self, mock_daemon, heart_beat_manager):
+        """an empty endpoint snapshot returns before any daemon lookup happens"""
+        with heart_beat_manager._endpoint_lock:
+            heart_beat_manager._endpoints = []
+
+        heart_beat_manager._refresh_native_engine_status()
+
+        mock_daemon.assert_not_called()
+        assert heart_beat_manager._endpoints == []
+
+    @patch('motor.node_manager.core.heartbeat_manager.ControllerApiClient.report_heartbeat')
+    @patch('motor.node_manager.core.daemon.Daemon')
+    def test_freeze_heartbeat_skips_probe_and_report_until_unfrozen(
+        self, mock_daemon, mock_report_hb, heart_beat_manager
+    ):
+        endpoint = Endpoint(id=0, ip="192.168.1.1", business_port="8080", status=EndpointStatus.NORMAL)
+        with heart_beat_manager._endpoint_lock:
+            heart_beat_manager._endpoints = [endpoint]
+
+        heart_beat_manager.freeze_heartbeat()
+        assert heart_beat_manager.is_heartbeat_frozen() is True
+        heart_beat_manager._refresh_native_engine_status()
+        mock_daemon.assert_not_called()
+
+        def _stop_after_one_tick(_timeout):
+            heart_beat_manager.stop_event.set()
+            return True
+
+        with patch.object(heart_beat_manager.stop_event, "wait", side_effect=_stop_after_one_tick):
+            heart_beat_manager._report_heartbeat_loop()
+        mock_report_hb.assert_not_called()
+
+        new_cfg = NodeManagerConfig()
+        new_cfg.basic_config.heartbeat_interval_seconds = 5
+        heart_beat_manager.apply_role_switch_config(new_cfg, "decode")
+        assert heart_beat_manager._role == "decode"
+        assert heart_beat_manager._endpoints == []
+        assert heart_beat_manager.heartbeat_interval_seconds == 5
+
+        heart_beat_manager.unfreeze_heartbeat()
+        assert heart_beat_manager.is_heartbeat_frozen() is False
+
+    @patch('motor.node_manager.core.heartbeat_manager.time.sleep')
+    @patch('motor.node_manager.core.heartbeat_manager.ControllerApiClient.report_heartbeat')
+    def test_heartbeat_503_does_not_reregister_when_paused(self, mock_report_hb, mock_sleep, heart_beat_manager):
+        mock_report_hb.side_effect = RuntimeError("HTTP 503 Service Unavailable")
+        mock_sleep.side_effect = lambda _s: heart_beat_manager.stop_event.set()
+        heart_beat_manager._job_name = "p-0"
+        heart_beat_manager._instance_id = 1
+        heart_beat_manager.stop_event.clear()
+        with heart_beat_manager._endpoint_lock:
+            heart_beat_manager._endpoints = [
+                Endpoint(id=0, ip="192.168.1.1", business_port="8080", status=EndpointStatus.PAUSED)
+            ]
+
+        with patch.object(heart_beat_manager, "_reregister") as mock_reregister:
+            heart_beat_manager._report_heartbeat_loop()
+
+        mock_report_hb.assert_called_once()
+        mock_reregister.assert_not_called()

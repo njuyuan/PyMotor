@@ -11,12 +11,15 @@
 import threading
 import time
 
+from motor.common.discovery.errors import DiscoveryUnavailable
+from motor.common.discovery.monitor import EndpointMonitor
 from motor.common.resources import RegisterMsg, ReregisterMsg, HeartbeatMsg
 from motor.common.http.http_client import ConnectionMode, SafeHTTPSClient
 from motor.common.logger import get_logger
 from motor.common.logger.rate_limited_logger import RateLimitedLogger
 from motor.config.controller import ControllerConfig
 from motor.config.node_manager import NodeManagerConfig
+from motor.config.service_discovery import ServiceDiscoveryConfig
 
 logger = get_logger(__name__)
 _rl = RateLimitedLogger(logger)
@@ -29,6 +32,7 @@ _rl = RateLimitedLogger(logger)
 # transients instead of letting a single TCP-level failure ripple into a
 # heartbeat timeout.
 _HEARTBEAT_CLIENT: SafeHTTPSClient | None = None
+_HEARTBEAT_ADDRESS: str | None = None
 _HEARTBEAT_CLIENT_LOCK = threading.Lock()  # protects client creation / reset
 _HEARTBEAT_REQUEST_LOCK = threading.Lock()  # serialises request+retry+reset on the shared client
 _HEARTBEAT_TIMEOUT = 5  # per-request TCP timeout (seconds)
@@ -36,20 +40,23 @@ _HEARTBEAT_RETRY_DELAYS = (1, 2)  # back-off between retries (seconds)
 
 
 def _get_heartbeat_client() -> SafeHTTPSClient:
-    """Return the shared long-lived heartbeat HTTP client, creating it on first use."""
-    global _HEARTBEAT_CLIENT
+    """Select one target per attempt and reuse its long-lived heartbeat client."""
+    global _HEARTBEAT_CLIENT, _HEARTBEAT_ADDRESS
+    client_args = ControllerApiClient._generate_client_args()
+    if client_args["address"] != _HEARTBEAT_ADDRESS:
+        _reset_heartbeat_client()
     if _HEARTBEAT_CLIENT is not None:
         return _HEARTBEAT_CLIENT
 
     with _HEARTBEAT_CLIENT_LOCK:
         if _HEARTBEAT_CLIENT is not None:
             return _HEARTBEAT_CLIENT
-        client_args = ControllerApiClient._generate_client_args()
         _HEARTBEAT_CLIENT = SafeHTTPSClient(
             mode=ConnectionMode.LONG,
             timeout=_HEARTBEAT_TIMEOUT,
             **client_args,
         )
+        _HEARTBEAT_ADDRESS = client_args["address"]
         logger.info(
             "Heartbeat HTTP client created (Keep-Alive, timeout=%ds) → %s",
             _HEARTBEAT_TIMEOUT,
@@ -60,7 +67,7 @@ def _get_heartbeat_client() -> SafeHTTPSClient:
 
 def _reset_heartbeat_client() -> None:
     """Close and discard the shared heartbeat client so the next call creates a fresh one."""
-    global _HEARTBEAT_CLIENT
+    global _HEARTBEAT_CLIENT, _HEARTBEAT_ADDRESS
     with _HEARTBEAT_CLIENT_LOCK:
         if _HEARTBEAT_CLIENT is not None:
             try:
@@ -68,11 +75,33 @@ def _reset_heartbeat_client() -> None:
             except Exception:  # nosec B110 — best-effort close on a client we are discarding
                 pass
             _HEARTBEAT_CLIENT = None
+        _HEARTBEAT_ADDRESS = None
 
 
 class ControllerApiClient:
     controller_config = ControllerConfig.from_json()
     nodemanager_config = NodeManagerConfig.from_json()
+    discovery_config = ServiceDiscoveryConfig.from_json()
+    _monitor: EndpointMonitor | None = None
+
+    @classmethod
+    def start_discovery(cls) -> None:
+        """Start process-owned probing before registration and heartbeat workers."""
+        if not cls.uses_probe_discovery():
+            return
+        if cls._monitor is None:
+            cls._monitor = EndpointMonitor("controller", cls.discovery_config, cls.nodemanager_config.mgmt_tls_config)
+        cls._monitor.start()
+
+    @classmethod
+    def uses_probe_discovery(cls) -> bool:
+        return cls.discovery_config.uses_probe("controller")
+
+    @staticmethod
+    def reset_heartbeat_client() -> None:
+        """Discard the heartbeat connection restored from a snapshot."""
+        with _HEARTBEAT_REQUEST_LOCK:
+            _reset_heartbeat_client()
 
     @staticmethod
     def register(register_msg: RegisterMsg) -> bool:
@@ -96,6 +125,31 @@ class ControllerApiClient:
 
         logger.info("Register success!")
         return True
+
+    @classmethod
+    def plan_provider_exit(cls, payload: dict, *, timeout: float = 10) -> dict:
+        with SafeHTTPSClient(timeout=timeout, **cls._generate_client_args()) as client:
+            return client.post("/controller/migration/exit-targets", payload)
+
+    @classmethod
+    def deregister(cls, job_name: str) -> bool:
+        cls.start_discovery()
+        # A one-shot CLI has no warm discovery cache. Wait only for the first probe.
+        for _ in range(30):
+            try:
+                client_args = cls._generate_client_args()
+                break
+            except DiscoveryUnavailable:
+                time.sleep(0.1)
+        else:
+            return False
+        try:
+            with SafeHTTPSClient(timeout=3, **client_args) as client:
+                result = client.post("/controller/deregister", {"job_name": job_name})
+        except RuntimeError as exc:
+            logger.warning("Failed to deregister instance %s: %s", job_name, exc)
+            return False
+        return isinstance(result, dict) and result.get("removed") is True
 
     @staticmethod
     def re_register(re_register_msg: ReregisterMsg):
@@ -168,20 +222,36 @@ class ControllerApiClient:
         raise last_error  # type: ignore[misc]
 
     @staticmethod
-    def report_software_fault(fault_data: dict):
+    def report_software_fault(fault_data: dict) -> bool:
         """Report a software fault to the Controller.
 
         Args:
             fault_data: dict with keys: exception_type, exception_message,
-                        engine_id, engine_status, pod_ip, additional_info
+                        engine_id, engine_status, pod_ip, node_manager_port,
+                        instance_id, additional_info
+
+        Returns:
+            True only when the Controller response explicitly carries
+            ``data.accepted is True`` — an HTTP 200 without acceptance (or a
+            4xx rejection) means the fault was NOT delivered and must not be
+            deduplicated by the caller.
         """
         client_args = {}
         try:
             client_args = ControllerApiClient._generate_client_args()
             with SafeHTTPSClient(timeout=15, **client_args) as client:
                 response = client.post("/controller/report_software_fault", fault_data)
-                logger.debug("Software fault reported successfully, response: %s", response)
-                return True
+                payload = response if isinstance(response, dict) else {}
+                accepted = payload.get("data", {}).get("accepted")
+                if accepted is True:
+                    logger.debug("Software fault accepted by controller: %s", payload)
+                    return True
+                logger.warning(
+                    "Software fault not accepted by controller (accepted=%s): %s",
+                    accepted,
+                    payload,
+                )
+                return False
         except Exception as e:
             logger.error(
                 "Exception occurred while reporting software fault to controller at %s: %s",
@@ -194,6 +264,8 @@ class ControllerApiClient:
     def _generate_client_args(cls) -> dict[str, str]:
         api_config = cls.controller_config.api_config
         tls_config = cls.nodemanager_config.mgmt_tls_config
+        if cls.uses_probe_discovery():
+            return {"address": cls._monitor.select("api").address, "tls_config": tls_config}
         address = f"{api_config.controller_api_dns}:{api_config.controller_api_port}"
         client_ars = {"address": f"{address}", "tls_config": tls_config}
         return client_ars

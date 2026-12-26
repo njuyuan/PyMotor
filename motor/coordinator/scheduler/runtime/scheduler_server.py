@@ -4,57 +4,69 @@
 # You may obtain a copy of Mulan PSL v2 at:
 #         http://license.coscl.org.cn/MulanPSL2
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
-# WITHOUT WARRANTIES OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
 """
-Async Scheduler standalone process server.
-Uses zmq.asyncio for fully async ZMQ I/O and avoids main-loop serialization bottlenecks.
+Control-plane server owned by the Mgmt process: ZMQ ROUTER + PUB, schema-4 SHM,
+circuit breaker, and precision sampling. Infer Workers CAS-commit on SHM; there
+is no per-request ALLOCATE / UPDATE RPC and no standalone Scheduler process.
+IPC paths remain scheduler_frontend / scheduler_instance_pub (bound by Mgmt).
 """
 
 import asyncio
 import os
 import time
-from collections import OrderedDict
+from multiprocessing import shared_memory
 from typing import Awaitable, Callable
 
-import zmq.asyncio
 import msgspec
+import zmq.asyncio
 
-from motor.common.resources.endpoint import Endpoint, WorkloadAction, Workload
-from motor.common.resources.http_msg_spec import EventType
-from motor.common.resources.instance import PDRole, Instance
 from motor.common.logger import get_logger
+from motor.common.resources.endpoint import Endpoint
+from motor.common.resources.http_msg_spec import EventType
+from motor.common.resources.instance import Instance, PDRole
 from motor.config.coordinator import CoordinatorConfig
-from motor.coordinator.domain import (
-    UpdateWorkloadParams,
-)
-from motor.coordinator.domain.workload_calculator import calculate_committed_workload
 from motor.coordinator.domain.circuit_breaker import (
     CircuitBreakerManager,
 )
-from motor.coordinator.models.constants import DEFAULT_REQUEST_ID, REQUEST_ID_KEY
 from motor.coordinator.domain.instance_manager import InstanceManager
-from motor.coordinator.scheduler.scheduler import Scheduler
+from motor.coordinator.domain.instance_status import build_instance_status_response
+from motor.coordinator.models.constants import DEFAULT_REQUEST_ID, REQUEST_ID_KEY
 from motor.coordinator.scheduler.policy.load_balance import LoadBalancePolicy
-from motor.coordinator.scheduler.runtime.workload_shm import WorkloadSharedMemoryWriter
+from motor.coordinator.scheduler.runtime.kv_usage import (
+    DEFAULT_KV_USAGE_SHM_MAX_ENTRIES,
+    KvUsageShmReader,
+    KvUsageShmWriter,
+    get_endpoint_kv_cache_usage,
+    kv_usage_shm_total_size,
+    set_kv_usage_reader,
+)
+from motor.coordinator.scheduler.runtime.scheduler_metrics import (
+    DEFAULT_SCHED_METRICS_SHM_MAX_ENTRIES,
+    SchedulerMetricsCollector,
+    SchedulerMetricsShmWriter,
+    _pack_role,
+    sched_metrics_shm_total_size,
+)
+from motor.coordinator.scheduler.runtime.workload_shm import WorkloadSharedMemoryOwner
 from motor.coordinator.scheduler.runtime.workload_shm.layout import (
     DEFAULT_WORKLOAD_SHM_MAX_ENTRIES,
 )
 from motor.coordinator.scheduler.runtime.zmq_protocol import (
-    SchedulerRequest,
-    SchedulerResponse,
-    SchedulerRequestType,
-    SchedulerResponseType,
-    CANDIDATE_POLICY_LOAD_BALANCE,
-    CANDIDATE_POLICY_KV_CACHE_AFFINITY,
-    KNOWN_CANDIDATE_POLICIES,
-    INSTANCE_CHANGE_TOPIC,
+    AGENT_STATUS_TOPIC,
     CIRCUIT_BREAKER_TOPIC,
+    INSTANCE_CHANGE_TOPIC,
+    SchedulerRequest,
+    SchedulerRequestType,
+    SchedulerResponse,
+    SchedulerResponseType,
     pack_send_frames,
     unpack_recv_payload,
 )
+from motor.coordinator.scheduler.scheduler import Scheduler
 
 logger = get_logger(__name__)
 
@@ -69,77 +81,52 @@ _RECOVERY_PROBE_TIMEOUT_SECS = 2.0
 # not merely reachable but actually usable.
 _PROBE_HEALTH_PATH = "/health"
 
-InstanceRefreshCallback = Callable[[EventType, list[Instance]], None | Awaitable[None]]
 
-
-def _create_workload_shared_memory(shared_memory_mod, shm_name: str, shm_size: int):
-    """Create POSIX workload SharedMemory; recover from orphan segment (unclean exit / PID reuse).
-
-    ``mindie_workload_<pid>`` can remain after SIGKILL/OOM; a new process with the same PID then
-    hits FileExistsError on create=True. Unlink the stale name and recreate.
-    """
+def _create_kv_usage_shared_memory(shm_module, shm_name: str, shm_size: int):
+    """Create POSIX kv usage SharedMemory; recover from orphan segment like workload SHM."""
     try:
-        return shared_memory_mod.SharedMemory(name=shm_name, create=True, size=shm_size)
+        return shm_module.SharedMemory(name=shm_name, create=True, size=shm_size)
     except FileExistsError:
         logger.warning(
-            "Workload SHM %s already exists (likely orphan from a prior run or PID reuse); unlinking and recreating",
+            "KV usage SHM %s already exists (likely orphan from a prior run or PID reuse); unlinking and recreating",
             shm_name,
         )
         try:
-            stale = shared_memory_mod.SharedMemory(name=shm_name, create=False)
+            stale = shm_module.SharedMemory(name=shm_name, create=False)
         except FileNotFoundError:
-            return shared_memory_mod.SharedMemory(name=shm_name, create=True, size=shm_size)
+            return shm_module.SharedMemory(name=shm_name, create=True, size=shm_size)
         try:
             stale.close()
             stale.unlink()
         except Exception as e:
-            logger.error("Failed to unlink stale workload SHM %s: %s", shm_name, e)
+            logger.error("Failed to unlink stale kv usage SHM %s: %s", shm_name, e)
             raise
-        return shared_memory_mod.SharedMemory(name=shm_name, create=True, size=shm_size)
+        return shm_module.SharedMemory(name=shm_name, create=True, size=shm_size)
 
 
-# Hot-path scheduling log sampling: ~1% of requests to reduce I/O and CPU at high QPS
-_SCHEDULING_LOG_SAMPLE_RATE = 100
-
-# Upper bound on remembered UPDATE_WORKLOAD operation_ids used for retry de-duplication.
-# The store is a sliding window: once full, the oldest entry is evicted (FIFO), so memory is
-# capped at roughly _MAX * ~200 bytes instead of growing without bound. The cap must exceed the
-# number of distinct operations that can occur between an original request and its retry
-# (~ retry_timeout * peak_throughput); a retry whose id has already been evicted would be applied
-# a second time. No in-repo producer sets operation_id yet, so this stays empty until the
-# idempotency path is wired up.
-_MAX_COMMITTED_UPDATE_WORKLOAD_OPERATIONS = 100_000
-
-# Display string for unknown/hybrid role in logs
-_ROLE_DISPLAY_HYBRID = "hybrid"
-
-# Response data keys for allocate_only / select_and_allocate (avoid duplicate string literals)
-_KEY_INSTANCE = "instance"
-_KEY_ENDPOINT = "endpoint"
-_KEY_SELECTED_SCORE = "selected_score"
-_KEY_WORKLOAD_SEQUENCE = "workload_sequence"
-_KEY_ROLE_WORKLOAD_SEQUENCE = "role_workload_sequence"
-# Allocation demand as a raw float (non-affinity fallback). Affinity recomputes from isl/matched.
-_KEY_WORKLOAD_ACTIVE_TOKENS = "workload_active_tokens"
-_KEY_INSTANCE_VERSION = "instance_version"
-_KEY_FAST_PATH = "fast_path"
-_KEY_CANDIDATE_POLICY = "candidate_policy"
-_KEY_CANDIDATES = "candidates"
-_KEY_COMMITTED_WORKLOAD = "committed_workload"
-_KEY_ISL = "isl"
-_KEY_MATCHED_TOKENS = "matched_tokens"
-# kv_cache_affinity unified global selection: worker sends per-candidate affinity prefill cost
-# plus the two scalars so the scheduler recomputes prefill_load_scale*prefill_cost + load_weight*load.
-_KEY_PREFILL_COST = "prefill_cost"
-_KEY_LOAD_WEIGHT = "load_weight"
-_KEY_PREFILL_LOAD_SCALE = "prefill_load_scale"
-_KEY_REQUIRED_ENGINE_TYPE = "required_engine_type"
+def _create_sched_metrics_shared_memory(shm_module, shm_name: str, shm_size: int):
+    """Create POSIX scheduling-metrics SharedMemory; recover from orphan segment like workload SHM."""
+    try:
+        return shm_module.SharedMemory(name=shm_name, create=True, size=shm_size)
+    except FileExistsError:
+        logger.warning(
+            "Sched metrics SHM %s already exists (orphan from prior run or PID reuse); unlinking and recreating",
+            shm_name,
+        )
+        try:
+            stale = shm_module.SharedMemory(name=shm_name, create=False)
+        except FileNotFoundError:
+            return shm_module.SharedMemory(name=shm_name, create=True, size=shm_size)
+        try:
+            stale.close()
+            stale.unlink()
+        except Exception as e:
+            logger.error("Failed to unlink stale sched metrics SHM %s: %s", shm_name, e)
+            raise
+        return shm_module.SharedMemory(name=shm_name, create=True, size=shm_size)
 
 
-def _should_log_scheduling_sample(sample_key: str) -> bool:
-    """Return True for ~1/_SCHEDULING_LOG_SAMPLE_RATE of requests (hot-path info sampling)."""
-    return bool(sample_key) and hash(sample_key) % _SCHEDULING_LOG_SAMPLE_RATE == 0
-
+InstanceRefreshCallback = Callable[[EventType, list[Instance]], None | Awaitable[None]]
 
 # ==================== Serialization (module-level, shared by Server / Broadcaster) ====================
 
@@ -160,45 +147,13 @@ def _instance_from_dict(data: dict) -> Instance | None:
         return None
 
 
-def _serialize_instance_minimal(instance: Instance | None) -> dict:
-    """Serialize minimal fields for select/allocate result (forward and release); reduce ZMQ payload.
-
-    Must keep ``dispatch_capabilities``: ALLOCATE_ONLY responses are rebuilt into Instance on the
-    Worker and used by UnifiedPDRouter._select_coordination_mode (TRIGGER vs HANDOFF).
-    """
-    if instance is None:
-        return {}
-    return {
-        "id": instance.id,
-        "role": instance.role,
-        "job_name": instance.job_name,
-        "model_name": instance.model_name,
-        "engine_type": instance.engine_type,
-        "dispatch_capabilities": list(instance.dispatch_capabilities or []),
-    }
-
-
-def _serialize_endpoint_minimal(endpoint: Endpoint | None) -> dict:
-    """Serialize minimal fields for select/allocate result (forward and release)."""
-    if endpoint is None:
-        return {}
-    out = {
-        "id": endpoint.id,
-        "ip": endpoint.ip,
-        "business_port": endpoint.business_port,
-        "bootstrap_port": endpoint.bootstrap_port,
-    }
-    if hasattr(endpoint, "status") and endpoint.status is not None:
-        out["status"] = endpoint.status.value if hasattr(endpoint.status, "value") else str(endpoint.status)
-    return out
-
-
 # ==================== Request dispatch ====================
 
 
 class _SchedulerRequestDispatcher:
     """
-    Route by request_type to handlers; holds instance_manager, scheduler, config and callbacks.
+    Control-plane RPC router: GET_AVAILABLE_INSTANCES, circuit-breaker report,
+    and precision sampling. Instance refresh is in-process via apply_refresh.
     """
 
     def __init__(
@@ -206,42 +161,43 @@ class _SchedulerRequestDispatcher:
         instance_manager: InstanceManager,
         scheduler: Scheduler,
         config: CoordinatorConfig,
-        workload_writer: WorkloadSharedMemoryWriter | None = None,
+        workload_writer: WorkloadSharedMemoryOwner | None = None,
         on_instance_refresh_done: InstanceRefreshCallback | None = None,
         circuit_breaker_manager: CircuitBreakerManager | None = None,
         pub_socket: zmq.asyncio.Socket | None = None,
+        kv_usage_writer: KvUsageShmWriter | None = None,
+        sched_metrics_writer: SchedulerMetricsShmWriter | None = None,
     ):
         self._instance_manager = instance_manager
         self._scheduler = scheduler
         self._config = config
         self._workload_writer = workload_writer
+        self._kv_usage_writer = kv_usage_writer
+        self._sched_metrics_writer = sched_metrics_writer
         self._on_instance_refresh_done = on_instance_refresh_done
-        self._cb_manager = circuit_breaker_manager or CircuitBreakerManager()
+        self._cb_manager = circuit_breaker_manager or CircuitBreakerManager(self._config.circuit_config)
         self._pub_socket = pub_socket
         self._recovery_timers: dict[int, asyncio.Task] = {}
         self._workload_commit_lock = asyncio.Lock()
-        # Bounded FIFO of committed operation_ids for retry de-dup (oldest evicted when full).
-        self._committed_update_workload_operations: "OrderedDict[str, None]" = OrderedDict()
-        self._endpoint_instance_score_weight = max(
-            0.0,
-            getattr(config.scheduler_config, "endpoint_instance_score_weight", 0.05),
-        )
-        scheduler_type = getattr(config.scheduler_config, "scheduler_type", "")
-        self._is_load_balance_scheduler = getattr(scheduler_type, "value", scheduler_type) == "load_balance"
+        # instance_id -> BLOCKED state that failed to apply to SHM; drained by _retry_pending_blocked.
+        self._pending_blocked: dict[int, bool] = {}
+        # Desired PUB state for a set_blocked that has not yet landed on SHM.
+        self._pending_blocked_pub: dict[int, str] = {}
+        # True when InstanceManager has changes not yet reflected in the SHM snapshot; drained by
+        # _retry_dirty_snapshot (also forces a resync on the next apply_refresh).
+        self._snapshot_dirty = False
 
     async def dispatch(self, request: SchedulerRequest) -> SchedulerResponse:
-        """Dispatch request to the appropriate handler (async handlers supported)."""
-        # Scheduler process uses its local InstanceManager for read-only; only Workers use GET_AVAILABLE_INSTANCES here.
+        """Dispatch control-plane request to the appropriate handler."""
         handlers = {
-            SchedulerRequestType.UPDATE_WORKLOAD.value: self._handle_update_workload,
             SchedulerRequestType.GET_AVAILABLE_INSTANCES.value: self._handle_get_available_instances,
-            SchedulerRequestType.REFRESH_INSTANCES.value: self._handle_refresh_instances,
-            SchedulerRequestType.ALLOCATE_ONLY.value: self._handle_allocate_only,
+            SchedulerRequestType.GET_INSTANCE_STATUS.value: self._handle_get_instance_status,
             SchedulerRequestType.CONFIRM_SAMPLE.value: self._handle_confirm_sample,
             SchedulerRequestType.RECORD_PRECISION_RESULT.value: self._handle_record_precision_result,
             SchedulerRequestType.FINISH_PRECISION_ACTION.value: self._handle_finish_precision_action,
             SchedulerRequestType.DISMISS_PRECISION_ALARM_STATE.value: self._handle_dismiss_precision_alarm_state,
             SchedulerRequestType.CIRCUIT_BREAKER_REPORT.value: self._handle_circuit_breaker_report,
+            SchedulerRequestType.AGENT_STATUS_NOTIFY.value: self._handle_agent_status_notify,
         }
         handler = handlers.get(request.request_type)
         if handler:
@@ -255,104 +211,6 @@ class _SchedulerRequestDispatcher:
             error=f"Unknown request type: {request.request_type}",
         )
 
-    async def _handle_update_workload(self, request: SchedulerRequest) -> SchedulerResponse:
-        instance_id = request.data.get("instance_id")
-        endpoint_id = request.data.get("endpoint_id")
-        role_str = request.data.get("role")
-        req_id = request.data.get("req_id")
-        operation_id = request.data.get("operation_id")
-        workload_action_str = request.data.get("workload_action")
-        workload_change_data = request.data.get("workload_change")
-
-        if instance_id is None or endpoint_id is None:
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.ERROR,
-                request_id=request.request_id,
-                error="Missing instance_id or endpoint_id in request data",
-            )
-        if not workload_change_data:
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.ERROR,
-                request_id=request.request_id,
-                error="Missing workload_change in request data",
-            )
-        try:
-            workload_change = Workload.model_validate(workload_change_data)
-        except Exception as e:
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.ERROR,
-                request_id=request.request_id,
-                error=f"Invalid workload_change format: {e}",
-            )
-        workload_action = WorkloadAction(workload_action_str)
-        role = PDRole(role_str) if role_str else PDRole.ROLE_U
-        params = UpdateWorkloadParams(
-            instance_id=int(instance_id),
-            endpoint_id=int(endpoint_id),
-            role=role,
-            req_id=req_id or "",
-            workload_action=workload_action,
-            workload_change=workload_change,
-            operation_id=str(operation_id) if operation_id else None,
-        )
-        if params.operation_id and params.operation_id in self._committed_update_workload_operations:
-            if self._workload_writer:
-                self._workload_writer.write_single_entry_sync(int(instance_id), int(endpoint_id))
-            logger.info(
-                "UPDATE_WORKLOAD idempotent replay operation_id=%s instance_id=%s endpoint_id=%s "
-                "req_id=%s action=%s scheduler_request_id=%s",
-                params.operation_id,
-                instance_id,
-                endpoint_id,
-                req_id or "",
-                workload_action.value,
-                request.request_id,
-            )
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.SUCCESS,
-                request_id=request.request_id,
-                data={"success": True, "idempotent": True},
-            )
-        success, updated_role, updated_workload = self._scheduler.update_workload_sync(params)
-        if success and params.operation_id:
-            self._remember_committed_operation(params.operation_id)
-        if success:
-            self._write_workload_entry(int(instance_id), int(endpoint_id), updated_role, updated_workload)
-        return SchedulerResponse(
-            response_type=SchedulerResponseType.SUCCESS,
-            request_id=request.request_id,
-            data={"success": success},
-        )
-
-    def _write_workload_entry(
-        self,
-        instance_id: int,
-        endpoint_id: int,
-        role: PDRole | None,
-        workload: Workload | None,
-    ) -> None:
-        """Publish an endpoint's committed workload to SHM.
-
-        A None workload means the scheduling policy does not track workload (no update_workload_sync),
-        so re-read the authoritative absolute from the ledger instead of writing the caller's delta
-        as if it were the endpoint total.
-        """
-        if not self._workload_writer:
-            return
-        if workload is not None:
-            self._workload_writer.write_single_entry_from_workload(instance_id, endpoint_id, role, workload)
-        else:
-            self._workload_writer.write_single_entry_sync(instance_id, endpoint_id)
-
-    def _remember_committed_operation(self, operation_id: str) -> None:
-        """Record a committed operation_id for retry de-dup, evicting the oldest once the cap is hit."""
-        ops = self._committed_update_workload_operations
-        if operation_id in ops:
-            return
-        ops[operation_id] = None
-        if len(ops) > _MAX_COMMITTED_UPDATE_WORKLOAD_OPERATIONS:
-            ops.popitem(last=False)
-
     def _handle_get_available_instances(self, request: SchedulerRequest) -> SchedulerResponse:
         role_str = request.data.get("role")
         role = PDRole(role_str) if role_str else None
@@ -363,41 +221,47 @@ class _SchedulerRequestDispatcher:
         }
         if self._workload_writer:
             data["workload_shm_name"] = self._workload_writer.shm_name
+        if self._kv_usage_writer:
+            data["kv_usage_shm_name"] = self._kv_usage_writer.shm_name
+        if self._sched_metrics_writer:
+            data["sched_metrics_shm_name"] = self._sched_metrics_writer.shm_name
         return SchedulerResponse(
             response_type=SchedulerResponseType.SUCCESS,
             request_id=request.request_id,
             data=data,
         )
 
-    async def _handle_refresh_instances(self, request: SchedulerRequest) -> SchedulerResponse:
-        event_type_str = request.data.get("event_type")
-        instances_data = request.data.get("instances", [])
-        event_type = EventType(event_type_str) if event_type_str else None
-        instances = [_instance_from_dict(d) for d in instances_data]
-        instances = [inst for inst in instances if inst is not None]
-        if not event_type:
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.ERROR,
-                request_id=request.request_id,
-                error=f"Invalid event type: {event_type_str}",
-            )
-        previously_open_ids: list[int] = []
+    def _clear_instance_circuit_breaker(self, instance_id: int, shm_closed_ids: list[int]) -> None:
+        """Drop Mgmt CB state for a removed instance and mirror CLOSED to SHM/workers (same as DEL)."""
+        self._cb_manager.clear_instance(instance_id)
+        self._cancel_recovery(instance_id)
+        # PUB "closed" too — the worker-side prune is absence-based, so a reused id stays blocked.
+        if self._set_blocked(instance_id, False):
+            shm_closed_ids.append(instance_id)
+
+    async def _handle_get_instance_status(self, request: SchedulerRequest) -> SchedulerResponse:
+        data = await build_instance_status_response(self._instance_manager, self._cb_manager)
+        return SchedulerResponse(
+            response_type=SchedulerResponseType.SUCCESS,
+            request_id=request.request_id,
+            data=data,
+        )
+
+    async def apply_refresh(self, event_type: EventType, instances: list[Instance]) -> bool:
+        """Apply an instance-list change locally: IM + SHM snapshot + PUB (no ZMQ REFRESH)."""
+        shm_closed_ids: list[int] = []
         async with self._workload_commit_lock:
-            changed = await self._instance_manager.refresh_instances(event_type, instances)
+            changed, set_removed_ids = await self._instance_manager.refresh_instances(event_type, instances)
             if event_type == EventType.SET:
-                # Snapshot open instances before clearing so workers can be notified.
-                previously_open_ids = self._cb_manager.get_open_instance_ids()
-                self._cb_manager.clear_all()
-                for key, task in list(self._recovery_timers.items()):
-                    if not task.done():
-                        task.cancel()
-                    self._recovery_timers.pop(key, None)
+                for iid in set_removed_ids:
+                    self._clear_instance_circuit_breaker(iid, shm_closed_ids)
             elif event_type == EventType.DEL:
                 for inst in instances:
-                    self._cb_manager.clear_instance(inst.id)
-                    self._cancel_recovery(inst.id)
-            if changed and self._workload_writer:
+                    self._clear_instance_circuit_breaker(inst.id, shm_closed_ids)
+            if (changed or self._snapshot_dirty) and self._workload_writer:
+                self._snapshot_dirty = True  # cleared only after write_snapshot succeeds below
                 self._workload_writer.write_snapshot()
+                self._snapshot_dirty = False
         if changed:
             if self._on_instance_refresh_done:
                 try:
@@ -406,19 +270,67 @@ class _SchedulerRequestDispatcher:
                         await result
                 except Exception as e:
                     logger.warning("Failed to publish instance change: %s", e)
-        for iid in previously_open_ids:
+        for iid in shm_closed_ids:
             asyncio.create_task(self._publish_circuit_breaker(iid, "closed"))
-        return SchedulerResponse(
-            response_type=SchedulerResponseType.SUCCESS,
-            request_id=request.request_id,
-            data={
-                "message": f"Refreshed {len(instances)} instances",
-                "changed": changed,
-            },
-        )
+        return changed
+
+    def _set_blocked(self, instance_id: int, blocked: bool) -> bool:
+        """Mirror circuit-breaker OPEN/CLOSED onto SHM BLOCKED flags (final CAS gate).
+
+        Returns False on native failure instead of silently dropping it; the desired state is
+        queued and retried from the heartbeat loop (_retry_pending_blocked). Callers must not
+        PUB OPEN/CLOSED until this returns True — SHM BLOCKED is the allocate gate.
+        """
+        if not self._workload_writer:
+            return True
+        try:
+            self._workload_writer.set_blocked(instance_id, blocked)
+            self._pending_blocked.pop(instance_id, None)
+            self._pending_blocked_pub.pop(instance_id, None)
+            return True
+        except Exception as e:
+            logger.error(
+                "Failed to set_blocked instance_id=%d blocked=%s, will retry: %s",
+                instance_id,
+                blocked,
+                e,
+            )
+            self._pending_blocked[instance_id] = blocked
+            self._pending_blocked_pub[instance_id] = "open" if blocked else "closed"
+            return False
+
+    def _retry_dirty_snapshot(self) -> None:
+        """Retry a previously failed write_snapshot. Called every heartbeat tick."""
+        if not self._snapshot_dirty or not self._workload_writer:
+            return
+        try:
+            self._workload_writer.write_snapshot()
+            self._snapshot_dirty = False
+        except Exception as e:
+            logger.debug("Retry write_snapshot still failing: %s", e)
+
+    def _retry_pending_blocked(self) -> list[tuple[int, str]]:
+        """Flush SHM BLOCKED flags that previously failed. Returns (instance_id, state) to PUB."""
+        flushed: list[tuple[int, str]] = []
+        if not self._pending_blocked or not self._workload_writer:
+            return flushed
+        for instance_id, blocked in list(self._pending_blocked.items()):
+            try:
+                self._workload_writer.set_blocked(instance_id, blocked)
+                self._pending_blocked.pop(instance_id, None)
+                state = self._pending_blocked_pub.pop(instance_id, "open" if blocked else "closed")
+                flushed.append((instance_id, state))
+            except Exception as e:
+                logger.debug("Retry set_blocked instance_id=%d blocked=%s still failing: %s", instance_id, blocked, e)
+        return flushed
+
+    async def _retry_pending_blocked_and_publish(self) -> None:
+        """Heartbeat drain: land SHM BLOCKED, then PUB so workers see the same transition."""
+        for instance_id, state in self._retry_pending_blocked():
+            await self._publish_circuit_breaker(instance_id, state)
 
     async def _handle_confirm_sample(self, request: SchedulerRequest) -> SchedulerResponse:
-        """Cross-worker precision sampling exit gate (per PD group, interval in request data)."""
+        """Cross-worker precision sampling admission (per D instance)."""
         data = request.data or {}
         d_instance_id = data.get("d_instance_id")
         now = data.get("now")
@@ -439,21 +351,7 @@ class _SchedulerRequestDispatcher:
                 request_id=request.request_id,
                 error=f"Invalid confirm_sample fields: {e}",
             )
-        p_raw = data.get("p_instance_id")
-        p_id: int | None
-        if p_raw is None:
-            p_id = None
-        else:
-            try:
-                p_id = int(p_raw)
-            except (TypeError, ValueError):
-                return SchedulerResponse(
-                    response_type=SchedulerResponseType.ERROR,
-                    request_id=request.request_id,
-                    error="Invalid p_instance_id",
-                )
-        confirmed = await self._scheduler.confirm_sample_exit(
-            p_instance_id=p_id,
+        confirmed = await self._scheduler.claim_precision_sample(
             d_instance_id=d_id,
             now=now_f,
             interval_seconds=interval_f,
@@ -628,13 +526,17 @@ class _SchedulerRequestDispatcher:
         if event == "failure":
             should_trip, timeout = self._cb_manager.process_failure(instance_id)
             if should_trip:
+                shm_ok = self._set_blocked(instance_id, True)
                 self._schedule_recovery(instance_id, timeout)
-                await self._publish_circuit_breaker(instance_id, "open")
+                if shm_ok:
+                    await self._publish_circuit_breaker(instance_id, "open")
         elif event == "success":
             recovered = self._cb_manager.process_success(instance_id)
             if recovered:
+                shm_ok = self._set_blocked(instance_id, False)
                 self._cancel_recovery(instance_id)
-                await self._publish_circuit_breaker(instance_id, "closed")
+                if shm_ok:
+                    await self._publish_circuit_breaker(instance_id, "closed")
         else:
             return SchedulerResponse(
                 response_type=SchedulerResponseType.ERROR,
@@ -648,445 +550,46 @@ class _SchedulerRequestDispatcher:
             data={},
         )
 
-    async def _handle_allocate_only(self, request: SchedulerRequest) -> SchedulerResponse:
-        """
-        Worker proposes one endpoint; Scheduler authoritatively commits one workload allocation.
-        """
-        instance_id = request.data.get("instance_id")
-        endpoint_id = request.data.get("endpoint_id")
-        req_id = request.data.get("req_id", "")
-        workload_data = request.data.get("workload")
-        workload_active_tokens = request.data.get(_KEY_WORKLOAD_ACTIVE_TOKENS)
-        role_str = request.data.get("role")
-        worker_workload_sequence = self._parse_optional_int(request.data.get(_KEY_WORKLOAD_SEQUENCE))
-        worker_role_workload_sequence = self._parse_optional_int(request.data.get(_KEY_ROLE_WORKLOAD_SEQUENCE))
-        worker_instance_version = self._parse_optional_int(request.data.get(_KEY_INSTANCE_VERSION))
-        candidate_policy = request.data.get(_KEY_CANDIDATE_POLICY)
-        worker_load_weight = self._parse_optional_float(request.data.get(_KEY_LOAD_WEIGHT))
-        worker_prefill_load_scale = self._parse_optional_float(request.data.get(_KEY_PREFILL_LOAD_SCALE))
-        isl = self._parse_optional_float(request.data.get(_KEY_ISL))
-        required_engine_type = str(request.data.get(_KEY_REQUIRED_ENGINE_TYPE) or "").strip().lower() or None
+    async def _handle_agent_status_notify(self, request: SchedulerRequest) -> SchedulerResponse:
+        """Relay an out-of-band agent_status fan-out to PUB (Phase 4).
 
-        if instance_id is None or endpoint_id is None:
+        Only ``finalize`` fans out (pin release fleet-wide); any other state
+        is observability only (no PUB). Lenient by contract: an invalid or
+        missing field answers SUCCESS with ``relayed=false`` — a lost event
+        only leaves pins for the stale/epoch/LRU fallback (T-A4 never fails
+        a request).
+        """
+        session_id = request.data.get("session_id")
+        state = request.data.get("state")
+        raw_epoch = request.data.get("epoch")
+        epoch = raw_epoch if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else None
+        if not isinstance(session_id, str) or not session_id or not isinstance(state, str) or not state:
             return SchedulerResponse(
-                response_type=SchedulerResponseType.ERROR,
+                response_type=SchedulerResponseType.SUCCESS,
                 request_id=request.request_id,
-                error="Missing instance_id or endpoint_id in request data",
+                data={"relayed": False, "reason": "invalid"},
             )
-        if workload_active_tokens is None and not workload_data and isl is None:
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.ERROR,
-                request_id=request.request_id,
-                error="Missing workload in request data",
-            )
-        try:
-            if workload_active_tokens is not None:
-                worker_demand = Workload(active_tokens=float(workload_active_tokens))
-            elif workload_data:
-                worker_demand = Workload.model_validate(workload_data)
-            else:
-                worker_demand = Workload()
-        except Exception as e:
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.ERROR,
-                request_id=request.request_id,
-                error=f"Invalid workload format: {e}",
-            )
-        role = PDRole(role_str) if role_str in ("encode", "prefill", "decode", "union", "both") else PDRole.ROLE_U
-        selected_candidate = self._extract_allocate_candidate(request.data)
-        if selected_candidate is None:
-            logger.warning(
-                "ALLOCATE_ONLY has no valid endpoint req_id=%s instance_id=%s endpoint_id=%s",
-                req_id,
-                instance_id,
-                endpoint_id,
+        if state != "finalize":
+            logger.debug(
+                "agent status notify (observability only): session_id=%s state=%s",
+                session_id,
+                state,
             )
             return SchedulerResponse(
                 response_type=SchedulerResponseType.SUCCESS,
                 request_id=request.request_id,
-                data={_KEY_INSTANCE: None, _KEY_ENDPOINT: None},
+                data={"relayed": False, "reason": "observability_only"},
             )
-        # Worker-proposed alternates (affinity-ranked, best-first); the authoritative path may
-        # re-pick among them by fresh load. Falls back to the single top-1 for legacy callers.
-        selected_candidates = self._extract_allocate_candidates(request.data) or [selected_candidate]
-        # kv_cache_affinity unified mode: every endpoint with its affinity-discounted prefill cost,
-        # for a global re-rank by the scheduler's fresh load. Empty for other policies/modes.
-        affinity_candidates = self._extract_affinity_candidates(request.data)
-        matched_tokens_map = self._extract_candidate_matched_tokens(request.data)
-        fast_path = self._can_use_worker_top1_fast_path(
-            worker_workload_sequence,
-            worker_role_workload_sequence,
-            worker_instance_version,
-            role,
-        )
-        selected = (
-            self._select_valid_candidate(selected_candidate, role, required_engine_type)
-            if fast_path
-            else self._select_authoritative_allocate_candidate(
-                selected_candidate,
-                selected_candidates,
-                role,
-                candidate_policy,
-                affinity_candidates,
-                worker_prefill_load_scale,
-                worker_load_weight,
-                required_engine_type,
-            )
-        )
-        if fast_path and selected is None:
-            selected = self._select_authoritative_allocate_candidate(
-                selected_candidate,
-                selected_candidates,
-                role,
-                candidate_policy,
-                affinity_candidates,
-                worker_prefill_load_scale,
-                worker_load_weight,
-                required_engine_type,
-            )
-            fast_path = False
-        if selected is None:
-            logger.warning(
-                "ALLOCATE_ONLY endpoint unavailable req_id=%s candidate=%s",
-                req_id,
-                selected_candidate,
-            )
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.SUCCESS,
-                request_id=request.request_id,
-                data={_KEY_INSTANCE: None, _KEY_ENDPOINT: None},
-            )
-        instance, endpoint, selected_score = selected
-        selected_matched = matched_tokens_map.get((instance.id, endpoint.id), 0.0)
-        if (
-            candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY
-            and isl is not None
-            and role in (PDRole.ROLE_P, PDRole.ROLE_U)
-        ):
-            workload = calculate_committed_workload(
-                role,
-                isl,
-                matched_tokens=selected_matched,
-            )
-        else:
-            # Non-affinity path (and non-P/U roles, e.g. pinned decode allocation arriving with
-            # the affinity policy attached): commit the worker-computed demand as-is.
-            workload = worker_demand
-        params = UpdateWorkloadParams(
-            instance_id=instance.id,
-            endpoint_id=endpoint.id,
-            role=role,
-            req_id=req_id,
-            workload_action=WorkloadAction.ALLOCATION,
-            workload_change=workload,
-        )
-        success, updated_role, updated_workload = self._scheduler.update_workload_sync(params)
-        if success:
-            self._write_workload_entry(instance.id, endpoint.id, updated_role, updated_workload)
-
-        if not success:
-            return SchedulerResponse(
-                response_type=SchedulerResponseType.SUCCESS,
-                request_id=request.request_id,
-                data={_KEY_INSTANCE: None, _KEY_ENDPOINT: None},
-            )
-        instance_data = _serialize_instance_minimal(instance) if instance else None
-        endpoint_data = _serialize_endpoint_minimal(endpoint) if endpoint else None
-        if _should_log_scheduling_sample(req_id or request.request_id):
-            logger.info(
-                "ALLOCATE_ONLY req_id=%s ins=%s ep=%s score=%.4f committed=%.2f matched=%.2f fast_path=%s",
-                req_id,
-                instance.id,
-                endpoint.id,
-                selected_score,
-                workload.active_tokens,
-                selected_matched,
-                fast_path,
-            )
+        await self._publish_agent_status(session_id, state, epoch)
         return SchedulerResponse(
             response_type=SchedulerResponseType.SUCCESS,
             request_id=request.request_id,
-            data={
-                _KEY_INSTANCE: instance_data,
-                _KEY_ENDPOINT: endpoint_data,
-                _KEY_SELECTED_SCORE: selected_score,
-                _KEY_FAST_PATH: fast_path,
-                _KEY_COMMITTED_WORKLOAD: workload.model_dump(mode="json"),
-            },
+            data={"relayed": True},
         )
-
-    @staticmethod
-    def _parse_optional_int(value) -> int | None:
-        """Parse optional integer request field."""
-        if value is None:
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    @staticmethod
-    def _parse_optional_float(value) -> float | None:
-        """Parse optional float request field."""
-        if value is None:
-            return None
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    @staticmethod
-    def _extract_affinity_candidates(data: dict) -> list[tuple[int, int, float]]:
-        """
-        Parse the worker's full kv_cache_affinity unified candidate set: every scored endpoint with
-        its affinity-discounted ``prefill_cost``. Empty when the field is absent (other policies, or
-        load_gated, which omit prefill_cost). Entries missing a numeric prefill_cost are skipped.
-        """
-        raw = data.get(_KEY_CANDIDATES)
-        result: list[tuple[int, int, float]] = []
-        if not isinstance(raw, list):
-            return result
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            instance_id = item.get("instance_id")
-            endpoint_id = item.get("endpoint_id")
-            prefill_cost = item.get(_KEY_PREFILL_COST)
-            if instance_id is None or endpoint_id is None or prefill_cost is None:
-                continue
-            try:
-                result.append((int(instance_id), int(endpoint_id), float(prefill_cost)))
-            except (TypeError, ValueError):
-                continue
-        return result
-
-    @staticmethod
-    def _extract_candidate_matched_tokens(data: dict) -> dict[tuple[int, int], float]:
-        """Parse per-candidate matched_tokens for authoritative ISL-matched commit."""
-        raw = data.get(_KEY_CANDIDATES)
-        result: dict[tuple[int, int], float] = {}
-        if not isinstance(raw, list):
-            return result
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            instance_id = item.get("instance_id")
-            endpoint_id = item.get("endpoint_id")
-            matched = item.get(_KEY_MATCHED_TOKENS)
-            if instance_id is None or endpoint_id is None or matched is None:
-                continue
-            try:
-                result[(int(instance_id), int(endpoint_id))] = float(matched)
-            except (TypeError, ValueError):
-                continue
-        return result
-
-    @staticmethod
-    def _extract_allocate_candidate(data: dict) -> tuple[int, int] | None:
-        """Parse selected endpoint id from top-level request fields."""
-        instance_id = data.get("instance_id")
-        endpoint_id = data.get("endpoint_id")
-        if instance_id is not None and endpoint_id is not None:
-            try:
-                return (int(instance_id), int(endpoint_id))
-            except (TypeError, ValueError):
-                return None
-        return None
-
-    @staticmethod
-    def _extract_allocate_candidates(data: dict) -> list[tuple[int, int]]:
-        """Parse the worker's ranked alternate endpoints (best-first); empty when absent."""
-        raw = data.get(_KEY_CANDIDATES)
-        result: list[tuple[int, int]] = []
-        if not isinstance(raw, list):
-            return result
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            instance_id = item.get("instance_id")
-            endpoint_id = item.get("endpoint_id")
-            if instance_id is None or endpoint_id is None:
-                continue
-            try:
-                result.append((int(instance_id), int(endpoint_id)))
-            except (TypeError, ValueError):
-                continue
-        return result
-
-    def _select_authoritative_candidate(
-        self,
-        candidate: tuple[int, int],
-        role: PDRole,
-        required_engine_type: str | None = None,
-    ) -> tuple[Instance, Endpoint, float] | None:
-        """Select the best candidate using SchedulerServer's current workload ledger."""
-        return self._select_valid_candidate(candidate, role, required_engine_type)
-
-    def _select_authoritative_allocate_candidate(
-        self,
-        candidate: tuple[int, int],
-        candidates: list[tuple[int, int]],
-        role: PDRole,
-        candidate_policy: str | None,
-        affinity_candidates: list[tuple[int, int, float]] | None = None,
-        prefill_load_scale: float | None = None,
-        load_weight: float | None = None,
-        required_engine_type: str | None = None,
-    ) -> tuple[Instance, Endpoint, float] | None:
-        """
-        Select allocation target using SchedulerServer's authoritative workload view.
-
-        Load-balance scans all endpoints cheaply at the current cluster size. KV-cache affinity in
-        unified mode re-ranks EVERY worker-reported endpoint by ``prefill_load_scale*prefill_cost +
-        load_weight*fresh_load`` (a global selection that fuses affinity and the scheduler's fresh
-        load -- the worker already did the affinity math, the scheduler supplies fresh load). Older
-        affinity callers without per-endpoint prefill_cost fall back to "least-loaded among the
-        worker's ranked alternates". Other policies keep the worker-proposed endpoint.
-        """
-        if self._should_scan_global_load_balance(candidate_policy):
-            selected = self._select_global_load_balance_candidate(role, required_engine_type)
-            if selected is not None:
-                return selected
-        if candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY:
-            if affinity_candidates:
-                selected = self._select_affinity_global(
-                    affinity_candidates, role, prefill_load_scale, load_weight, required_engine_type
-                )
-                if selected is not None:
-                    return selected
-            elif len(candidates) > 1:
-                selected = self._select_lowest_load_among_candidates(candidates, role, required_engine_type)
-                if selected is not None:
-                    return selected
-        return self._select_authoritative_candidate(candidate, role, required_engine_type)
-
-    def _select_affinity_global(
-        self,
-        affinity_candidates: list[tuple[int, int, float]],
-        role: PDRole,
-        prefill_load_scale: float | None,
-        load_weight: float | None,
-        required_engine_type: str | None = None,
-    ) -> tuple[Instance, Endpoint, float] | None:
-        """
-        Global kv_cache_affinity unified selection over EVERY worker-reported endpoint.
-
-        For each candidate, recompute the unified cost with the scheduler's authoritative (fresh)
-        load: ``combined = prefill_load_scale * prefill_cost + load_weight * fresh_load``. Pick the
-        minimum; ties prefer the lower prefill_cost (better affinity). This makes a stale-view burst
-        spread by fresh load while keeping affinity, without the scheduler needing the prompt or a
-        conductor round-trip. The returned score is ``combined`` (the authoritative unified score).
-        """
-        pscale = prefill_load_scale if prefill_load_scale is not None else 1.0
-        lweight = load_weight if load_weight is not None else 1.0
-        best: tuple[Instance, Endpoint, float, float] | None = None  # (..., combined, prefill_cost)
-        for instance_id, endpoint_id, prefill_cost in affinity_candidates:
-            if self._is_instance_circuit_open(instance_id):
-                continue
-            found = self._find_available_instance_endpoint(instance_id, endpoint_id)
-            if found is None:
-                continue
-            instance, endpoint = found
-            if not self._matches_engine_type(instance, required_engine_type):
-                continue
-            try:
-                instance_role = PDRole(instance.role)
-            except ValueError:
-                instance_role = PDRole.ROLE_U
-            if instance_role != role:
-                continue
-            try:
-                load = LoadBalancePolicy.calculate_endpoint_score(
-                    instance,
-                    endpoint,
-                    role=role,
-                    instance_score_weight=self._endpoint_instance_score_weight,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to score affinity candidate instance_id=%s endpoint_id=%s: %s",
-                    instance_id,
-                    endpoint_id,
-                    e,
-                )
-                continue
-            combined = pscale * prefill_cost + lweight * load
-            if best is None:
-                best = (instance, endpoint, combined, prefill_cost)
-            elif combined < best[2] or (combined == best[2] and prefill_cost < best[3]):
-                best = (instance, endpoint, combined, prefill_cost)
-        if best is None:
-            return None
-        return (best[0], best[1], best[2])
-
-    def _select_lowest_load_among_candidates(
-        self,
-        candidates: list[tuple[int, int]],
-        role: PDRole,
-        required_engine_type: str | None = None,
-    ) -> tuple[Instance, Endpoint, float] | None:
-        """
-        Among the worker's affinity-ranked candidates, pick the lowest current endpoint score from
-        the authoritative ledger. The candidate set is already the affinity top-k, so this spreads
-        a burst by fresh load without breaking affinity. Ties keep the earliest (best-affinity) one.
-        """
-        best: tuple[Instance, Endpoint, float] | None = None
-        for cand in candidates:
-            if self._is_instance_circuit_open(cand[0]):
-                continue
-            found = self._find_available_instance_endpoint(*cand)
-            if found is None:
-                continue
-            instance, endpoint = found
-            if not self._matches_engine_type(instance, required_engine_type):
-                continue
-            try:
-                instance_role = PDRole(instance.role)
-            except ValueError:
-                instance_role = PDRole.ROLE_U
-            if instance_role != role:
-                continue
-            try:
-                score = LoadBalancePolicy.calculate_endpoint_score(
-                    instance,
-                    endpoint,
-                    role=role,
-                    instance_score_weight=self._endpoint_instance_score_weight,
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to score affinity candidate instance_id=%s endpoint_id=%s: %s",
-                    cand[0],
-                    cand[1],
-                    e,
-                )
-                continue
-            if best is None:
-                best = (instance, endpoint, score)
-            elif score < best[2]:
-                best = (instance, endpoint, score)
-        return best
-
-    def _should_scan_global_load_balance(self, candidate_policy: str | None) -> bool:
-        """Return True when candidates were selected by load-balance semantics."""
-        if candidate_policy == CANDIDATE_POLICY_LOAD_BALANCE:
-            return True
-        if candidate_policy in KNOWN_CANDIDATE_POLICIES:
-            return False
-        if candidate_policy is not None:
-            logger.warning(
-                "Unknown allocate candidate_policy=%s; falling back to scheduler_type",
-                candidate_policy,
-            )
-        return self._is_load_balance_scheduler
 
     # ------------------------------------------------------------------
     # Circuit breaker helpers
     # ------------------------------------------------------------------
-
-    def _is_instance_circuit_open(self, instance_id: int) -> bool:
-        """Check if an instance is currently circuit-broken (blocked from scheduling)."""
-        return self._cb_manager.is_open(instance_id)
 
     def _schedule_recovery(self, instance_id: int, timeout: float) -> None:
         """Schedule an auto-recovery timer for a tripped instance."""
@@ -1114,7 +617,8 @@ class _SchedulerRequestDispatcher:
         try:
             recovered = self._cb_manager.auto_recover(instance_id)
             if recovered:
-                await self._publish_circuit_breaker(instance_id, "closed")
+                if self._set_blocked(instance_id, False):
+                    await self._publish_circuit_breaker(instance_id, "closed")
         finally:
             # Only remove our own entry: a concurrent _schedule_recovery may have
             # already replaced _recovery_timers[instance_id] with a new task before
@@ -1132,7 +636,8 @@ class _SchedulerRequestDispatcher:
             )
             # Not schedulable: nothing to protect; _auto_recover stops on process_probe_failure() == None.
             self._cb_manager.clear_instance(instance_id)
-            await self._publish_circuit_breaker(instance_id, "closed")
+            if self._set_blocked(instance_id, False):
+                await self._publish_circuit_breaker(instance_id, "closed")
             return False
         endpoints = instance.get_all_endpoints()
         if not endpoints:
@@ -1222,129 +727,30 @@ class _SchedulerRequestDispatcher:
                 e,
             )
 
-    def _select_global_load_balance_candidate(
-        self,
-        role: PDRole,
-        required_engine_type: str | None = None,
-    ) -> tuple[Instance, Endpoint, float] | None:
-        """Select the globally lowest-score endpoint for role from SchedulerServer's local pool.
+    async def _publish_agent_status(self, session_id: str, state: str, epoch: int | None = None) -> None:
+        """Publish an out-of-band agent_status fan-out to all workers (Phase 4).
 
-        Circuit-broken endpoints are filtered so the authoritative re-scan never picks one
-        that the local PUB cache may not yet know about.
+        PUB does not queue: a worker that is not subscribed yet misses the
+        event, and its pin survives until the normal stale/epoch/LRU
+        fallback releases it (T-A4 must never fail a request).
         """
-        instances = [
-            instance
-            for instance in self._instance_manager.get_available_instances(role).values()
-            if self._matches_engine_type(instance, required_engine_type)
-        ]
-        candidates = LoadBalancePolicy.select_endpoint_candidates_from_list(
-            instances,
-            role=role,
-            top_k=1,
-            instance_score_weight=self._endpoint_instance_score_weight,
-            is_blocked=self._is_instance_circuit_open,
-        )
-        if not candidates:
-            return None
-        candidate = candidates[0]
-        return (candidate.instance, candidate.endpoint, candidate.score)
-
-    def _can_use_worker_top1_fast_path(
-        self,
-        worker_workload_sequence: int | None,
-        worker_role_workload_sequence: int | None,
-        worker_instance_version: int | None,
-        role: PDRole | None,
-    ) -> bool:
-        """Return True when worker selected from the exact SchedulerServer workload view."""
-        if not self._workload_writer:
-            return False
-        scheduler_role_sequence = (
-            self._workload_writer.role_sequence(role)
-            if role is not None and hasattr(self._workload_writer, "role_sequence")
-            else None
-        )
-        if scheduler_role_sequence is not None and worker_role_workload_sequence is not None:
-            return (
-                worker_instance_version is not None
-                and worker_role_workload_sequence == scheduler_role_sequence
-                and worker_instance_version == self._workload_writer.instance_version
-            )
-        return (
-            worker_workload_sequence is not None
-            and worker_instance_version is not None
-            and worker_workload_sequence == self._workload_writer.sequence
-            and worker_instance_version == self._workload_writer.instance_version
-        )
-
-    def _select_valid_candidate(
-        self,
-        candidate: tuple[int, int],
-        role: PDRole,
-        required_engine_type: str | None = None,
-    ) -> tuple[Instance, Endpoint, float] | None:
-        """
-        Validate one worker-selected candidate and calculate its current score for observability.
-
-        This is the fast path: when workload_sequence and instance_version match, SchedulerServer
-        only validates the worker-selected endpoint.
-        """
-        instance_id, endpoint_id = candidate
-        if self._is_instance_circuit_open(instance_id):
-            return None
-        found = self._find_available_instance_endpoint(instance_id, endpoint_id)
-        if found is None:
-            return None
-        instance, endpoint = found
-        if not self._matches_engine_type(instance, required_engine_type):
-            return None
+        if not self._pub_socket:
+            return
+        payload = {
+            "session_id": session_id,
+            "state": state,
+        }
+        if epoch is not None:
+            payload["epoch"] = epoch
         try:
-            instance_role = PDRole(instance.role)
-        except ValueError:
-            instance_role = PDRole.ROLE_U
-        if instance_role != role:
-            return None
-        try:
-            score = LoadBalancePolicy.calculate_endpoint_score(
-                instance,
-                endpoint,
-                role=role,
-                instance_score_weight=self._endpoint_instance_score_weight,
-            )
+            await self._pub_socket.send_multipart([AGENT_STATUS_TOPIC, msgspec.msgpack.encode(payload)])
         except Exception as e:
             logger.warning(
-                "Failed to score fast-path allocate candidate instance_id=%s endpoint_id=%s: %s",
-                instance_id,
-                endpoint_id,
+                "Failed to publish agent status fan-out: session_id=%s state=%s error=%s",
+                session_id,
+                state,
                 e,
             )
-            return None
-        return (instance, endpoint, score)
-
-    @staticmethod
-    def _matches_engine_type(instance: Instance, required_engine_type: str | None) -> bool:
-        if not required_engine_type:
-            return True
-        return str(getattr(instance, "engine_type", "")).strip().lower() == required_engine_type
-
-    def _find_available_instance_endpoint(
-        self,
-        instance_id: int,
-        endpoint_id: int,
-    ) -> tuple[Instance, Endpoint] | None:
-        """Find an available instance/endpoint pair in the SchedulerServer local pool."""
-        for role in (PDRole.ROLE_E, PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U):
-            instance = self._instance_manager.get_available_instances(role).get(instance_id)
-            if not instance:
-                continue
-            for pod_eps in (instance.endpoints or {}).values():
-                for endpoint in (pod_eps or {}).values():
-                    if endpoint.id == endpoint_id:
-                        return (instance, endpoint)
-        return None
-
-
-# ==================== Transport (ROUTER frontend) ====================
 
 
 class _SchedulerFrontendTransport:
@@ -1360,6 +766,10 @@ class _SchedulerFrontendTransport:
     async def bind(self, address: str) -> None:
         """Create ROUTER socket and bind."""
         self._socket = self._context.socket(zmq.ROUTER)
+        # Make send() fail loudly (EHOSTUNREACH) when routing to a peer that is no longer in the
+        # ROUTER table (e.g. worker DEALER disconnected mid-request), instead of silently dropping
+        # the response -- silent drops hide lost control-plane replies from operators.
+        self._socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
         self._socket.bind(address)
 
     async def recv(self) -> tuple[bytes | None, list]:
@@ -1378,7 +788,18 @@ class _SchedulerFrontendTransport:
             return
         send_frames = pack_send_frames([client_id, b""], response_frames)
         async with self._send_lock:
-            await self._socket.send_multipart(send_frames)
+            try:
+                await self._socket.send_multipart(send_frames)
+            except zmq.ZMQError as e:
+                # ROUTER_MANDATORY: a peer that left the ROUTER table (worker DEALER
+                # disconnected mid-request) raises instead of silently dropping the
+                # response. Log and move on -- the client retries at its own layer.
+                logger.warning(
+                    "Dropped response to client %s: zmq errno=%s (%s)",
+                    client_id,
+                    e.errno,
+                    e,
+                )
 
     async def disconnect(self) -> None:
         """Close socket; do not term context (Server owns context)."""
@@ -1392,36 +813,41 @@ class _SchedulerFrontendTransport:
 
 class AsyncSchedulerServer:
     """
-    Fully async Scheduler Server (zmq.asyncio).
+    Control plane (ZMQ ROUTER + PUB + schema-4 SHM). Owned by Mgmt; Infer Workers
+    attach to the same IPC addresses and SHM name advertised via GET_AVAILABLE_INSTANCES.
     """
 
     def __init__(
         self,
         config: CoordinatorConfig,
         frontend_address: str = "ipc:///tmp/scheduler_frontend",
+        *,
+        instance_manager: InstanceManager | None = None,
     ):
         """
         Args:
             config: Coordinator config
-            frontend_address: Frontend address (receives API Server process requests, IPC)
+            frontend_address: ROUTER bind address (Worker/Obs DEALER)
+            instance_manager: Injected Mgmt InstanceManager (TYPE_MGMT). If omitted,
+                a new InstanceManager is created (tests / standalone).
         """
         self.config = config
         self.frontend_address = frontend_address
 
-        # Scheduler process holds InstanceManager and Scheduler (single source of truth)
-        self.instance_manager = InstanceManager(config)
+        self.instance_manager = instance_manager if instance_manager is not None else InstanceManager(config)
         self.scheduler = Scheduler(instance_provider=self.instance_manager, config=config)
+        # 与 _SchedulerRequestDispatcher 保持一致（快照调度指标时计算 fresh_load 用）。
+        self._endpoint_instance_score_weight = max(
+            0.0,
+            getattr(config.scheduler_config, "endpoint_instance_score_weight", 0.05),
+        )
 
-        # Async ZMQ context and sockets
         self.context: zmq.asyncio.Context | None = None
         self._transport: _SchedulerFrontendTransport | None = None
 
-        # Background task refs
         self._active_tasks: set[asyncio.Task] = set()
         self._stop_event = asyncio.Event()
 
-        # Serializer (instance-level, shared by all tasks for cache reuse)
-        # Encode/decode locks separate so encode and decode can run concurrently
         from motor.coordinator.scheduler.runtime.zmq_protocol import (
             ZMQMessageSerializer,
         )
@@ -1430,22 +856,81 @@ class AsyncSchedulerServer:
         self._encode_lock = asyncio.Lock()
         self._decode_lock = asyncio.Lock()
 
-        # Dispatch timeout to avoid thread-pool exhaustion from long blocks
         self._dispatch_timeout = 5.0
 
-        # Set in start() (G.CLS.08: declare in __init__)
         self._dispatcher: _SchedulerRequestDispatcher | None = None
-        self._workload_shm = None
-        self._workload_writer: WorkloadSharedMemoryWriter | None = None
+        self._workload_writer: WorkloadSharedMemoryOwner | None = None
         self._heartbeat_task: asyncio.Task | None = None
         self._pub_socket: zmq.asyncio.Socket | None = None
         self._cb_manager: CircuitBreakerManager | None = None
+        self._loop_task: asyncio.Task | None = None
+        self._kv_usage_reader: KvUsageShmReader | None = None
+        self._kv_usage_writer: KvUsageShmWriter | None = None
+        self._kv_usage_shm = None
+        self._sched_metrics_collector: SchedulerMetricsCollector | None = None
+        self._sched_metrics_writer: SchedulerMetricsShmWriter | None = None
+        self._sched_metrics_shm = None
+
+    async def apply_refresh(self, event_type: EventType, instances: list[Instance]) -> bool:
+        """In-process instance refresh (HTTP /instances/refresh). Returns whether membership changed."""
+        if self._dispatcher is None:
+            logger.warning("apply_refresh called before control plane started")
+            return False
+        return await self._dispatcher.apply_refresh(event_type, instances)
+
+    @property
+    def circuit_breaker_manager(self) -> CircuitBreakerManager | None:
+        """Mgmt-owned circuit breaker pool; None before control plane start."""
+        return self._cb_manager
 
     async def stop(self):
-        """Stop the async server."""
-        logger.info("Stopping async scheduler server...")
+        """Stop the control plane (ROUTER, PUB, SHM, heartbeat, probe timers)."""
+        logger.info("Stopping control plane...")
 
         self._stop_event.set()
+
+        if self._loop_task and not self._loop_task.done() and self._loop_task is not asyncio.current_task():
+            self._loop_task.cancel()
+            try:
+                await self._loop_task
+            except asyncio.CancelledError:
+                pass
+            self._loop_task = None
+
+        if self._kv_usage_reader is not None:
+            set_kv_usage_reader(None)
+            try:
+                self._kv_usage_reader.detach()
+            except Exception as e:
+                logger.warning("Failed to detach kv usage reader: %s", e)
+            self._kv_usage_reader = None
+        if self._kv_usage_writer is not None:
+            self._kv_usage_writer.release()
+            self._kv_usage_writer = None
+        if self._kv_usage_shm:
+            try:
+                self._kv_usage_shm.close()
+                self._kv_usage_shm.unlink()
+            except Exception as e:
+                logger.warning("Error closing kv usage shared memory: %s", e)
+            self._kv_usage_shm = None
+
+        if self._sched_metrics_collector is not None:
+            try:
+                self._sched_metrics_collector.stop()
+            except Exception as e:
+                logger.warning("Failed to stop sched metrics collector: %s", e)
+            self._sched_metrics_collector = None
+        if self._sched_metrics_writer is not None:
+            self._sched_metrics_writer.release()
+            self._sched_metrics_writer = None
+        if self._sched_metrics_shm:
+            try:
+                self._sched_metrics_shm.close()
+                self._sched_metrics_shm.unlink()
+            except Exception as e:
+                logger.warning("Error closing sched metrics shared memory: %s", e)
+            self._sched_metrics_shm = None
 
         if self._heartbeat_task and not self._heartbeat_task.done():
             self._heartbeat_task.cancel()
@@ -1455,33 +940,25 @@ class AsyncSchedulerServer:
                 pass
             self._heartbeat_task = None
 
-        # Wait for all active request-handling tasks to finish
         if self._active_tasks:
             logger.info(
                 "Waiting for %s active request tasks to complete...",
                 len(self._active_tasks),
             )
-            # Cancel all unfinished tasks
             for task in self._active_tasks:
                 if not task.done():
                     task.cancel()
-            # Wait for all tasks (including cancelled)
             await asyncio.gather(*self._active_tasks, return_exceptions=True)
             self._active_tasks.clear()
 
-        # Close shared memory (release writer's buffer first to avoid BufferError: exported pointers exist)
         if self._workload_writer:
-            self._workload_writer.release()
-            self._workload_writer = None
-        if self._workload_shm:
             try:
-                self._workload_shm.close()
-                self._workload_shm.unlink()
+                self._workload_writer.release()
             except Exception as e:
-                logger.warning("Error closing workload shared memory: %s", e)
-            self._workload_shm = None
+                logger.warning("Error releasing workload writer: %s", e)
+            self._workload_writer = None
         if self._dispatcher is not None:
-            for key, task in list(self._dispatcher._recovery_timers.items()):
+            for task in list(self._dispatcher._recovery_timers.values()):
                 if not task.done():
                     task.cancel()
             self._dispatcher._recovery_timers.clear()
@@ -1499,19 +976,17 @@ class AsyncSchedulerServer:
             await self._transport.disconnect()
         if self.context:
             try:
-                # term() is synchronous on zmq.asyncio.Context; do not await.
                 self.context.term()
             except Exception as e:
                 logger.warning("Error terminating context: %s", e)
+            self.context = None
 
-        logger.info("Async scheduler server stopped")
+        logger.info("Control plane stopped")
 
-    async def start(self):
-        """Start the async Scheduler server."""
-        from multiprocessing import shared_memory
-        from motor.coordinator.scheduler.runtime.workload_shm import total_size
+    async def start_control_plane(self) -> None:
+        """Bind ROUTER+PUB, create schema-4 SHM, start heartbeat and dispatcher. Does not recv-loop."""
+        self._stop_event = asyncio.Event()
 
-        # Create async ZMQ context and ROUTER transport
         self.context = zmq.asyncio.Context()
         self._transport = _SchedulerFrontendTransport(self.context)
         await self._transport.bind(self.frontend_address)
@@ -1524,21 +999,59 @@ class AsyncSchedulerServer:
             self._pub_socket.bind(instance_pub_address)
             logger.info("Instance change PUB bound: %s", instance_pub_address)
 
-        max_entries = DEFAULT_WORKLOAD_SHM_MAX_ENTRIES
         shm_name = f"mindie_workload_{os.getpid()}"
-        shm_size = total_size(max_entries)
-        self._workload_shm = _create_workload_shared_memory(shared_memory, shm_name, shm_size)
-        self._workload_writer = WorkloadSharedMemoryWriter(
-            self._workload_shm,
+        self._workload_writer = WorkloadSharedMemoryOwner(
             self.instance_manager,
-            max_entries=max_entries,
+            max_entries=DEFAULT_WORKLOAD_SHM_MAX_ENTRIES,
+            shm_name=shm_name,
         )
         self._workload_writer.write_snapshot()
-        logger.info("Workload shared memory enabled: %s (%d entries)", shm_name, max_entries)
+        logger.info("Workload shared memory enabled: %s", shm_name)
+
+        # KV usage shared memory: MetricsCollector (Obs) writes per-endpoint usage,
+        # SchedulingServer reads and serves to Infer Workers via GET_AVAILABLE_INSTANCES.
+        kv_usage_shm_name = f"mindie_kvusage_{os.getpid()}"
+        self._kv_usage_shm = _create_kv_usage_shared_memory(
+            shared_memory,
+            kv_usage_shm_name,
+            kv_usage_shm_total_size(DEFAULT_KV_USAGE_SHM_MAX_ENTRIES),
+        )
+        self._kv_usage_writer = KvUsageShmWriter(
+            self._kv_usage_shm,
+            max_entries=DEFAULT_KV_USAGE_SHM_MAX_ENTRIES,
+        )
+        logger.info("KV usage shared memory enabled: %s", kv_usage_shm_name)
+        self._kv_usage_reader = KvUsageShmReader(kv_usage_shm_name)
+        try:
+            self._kv_usage_reader.attach()
+        except FileNotFoundError:
+            logger.warning(
+                "KV usage shm %s not attachable; kv usage exclusion disabled until Obs publishes",
+                kv_usage_shm_name,
+            )
+            self._kv_usage_reader = None
+        else:
+            # 注册模块级 reader：get_endpoint_kv_cache_usage 按需从共享内存拉新快照
+            # （MetricsCollector 每轮采集后推送），调度与指标路径才有 usage 数据可用。
+            set_kv_usage_reader(self._kv_usage_reader)
+
+        # 调度指标（cnt/fresh_load/a_tokens）由本进程采集并发布到共享内存，
+        # 供 Obs 进程的 MetricsCollector 读取并输出为 motor: 指标。
+        sched_metrics_shm_name = f"mindie_schedmetrics_{os.getpid()}"
+        self._sched_metrics_shm = _create_sched_metrics_shared_memory(
+            shared_memory,
+            sched_metrics_shm_name,
+            sched_metrics_shm_total_size(DEFAULT_SCHED_METRICS_SHM_MAX_ENTRIES),
+        )
+        self._sched_metrics_writer = SchedulerMetricsShmWriter(
+            self._sched_metrics_shm,
+            max_entries=DEFAULT_SCHED_METRICS_SHM_MAX_ENTRIES,
+        )
+        logger.info("Scheduling metrics shared memory enabled: %s", sched_metrics_shm_name)
 
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
-        self._cb_manager = CircuitBreakerManager()
+        self._cb_manager = CircuitBreakerManager(self.config.circuit_config)
 
         self._dispatcher = _SchedulerRequestDispatcher(
             self.instance_manager,
@@ -1548,17 +1061,124 @@ class AsyncSchedulerServer:
             on_instance_refresh_done=self._publish_instance_changed,
             circuit_breaker_manager=self._cb_manager,
             pub_socket=self._pub_socket,
+            kv_usage_writer=self._kv_usage_writer,
+            sched_metrics_writer=self._sched_metrics_writer,
         )
+        # 后台定期采集调度指标（cnt/fresh_load/a_tokens）写入共享内存。
+        self._sched_metrics_collector = SchedulerMetricsCollector(
+            snapshot_fn=self._snapshot_sched_metrics,
+            on_publish=self._sched_metrics_writer.write_snapshot,
+        )
+        self._sched_metrics_collector.start()
 
-        logger.info("Async scheduler server started, frontend: %s", self.frontend_address)
+        logger.info("Control plane started, frontend: %s", self.frontend_address)
 
-        # Async main loop (fully non-blocking)
+    async def run_request_loop(self) -> None:
+        """Serve DEALER requests until stop(). Used by Mgmt lifespan as a background task."""
+        await self._run_async_loop()
+
+    async def start(self):
+        """Standalone entry: start control plane then block on the recv loop."""
+        await self.start_control_plane()
         try:
             await self._run_async_loop()
         except KeyboardInterrupt:
             logger.info("Received interrupt signal")
         finally:
             await self.stop()
+
+    def _snapshot_sched_metrics(self) -> dict[tuple[int, int], tuple[int, float, float, int, int]]:
+        """Snapshot per-endpoint scheduling metrics for the Obs metrics publisher.
+
+        For every available instance's endpoint, capture:
+          - role byte (layout encoding)
+          - fresh_load: authoritative load-balance score (calculate_endpoint_score)
+          - a_tokens: endpoint's current active tokens
+          - cnt: per-endpoint in-flight request count (maintained by Infer Workers in SHM)
+          - total_cnt: cumulative allocation count (workers increment on allocate, never
+            decremented; sourced from the workload SHM ``total_requests`` field)
+        Runs on the background SchedulerMetricsCollector thread (off the hot path).
+
+        ``active_tokens`` is read from the workload SHM (Infer Workers own the per-slot
+        counter via CAS); Mgmt's ``endpoint.workload`` ledger is never updated from SHM,
+        so reading it directly would always yield 0. ``fresh_load`` is computed from the
+        same live tokens to stay consistent with the worker-side scheduling score.
+        ``cnt`` is the per-endpoint in-flight request count, also maintained by workers
+        in the SHM (increment on allocate, decrement on release).
+        """
+        snapshot: dict[tuple[int, int], tuple[int, float, float, int, int]] = {}
+        score_weight = self._endpoint_instance_score_weight
+
+        # 从 workload SHM 读取各 endpoint 的实时 (active_tokens, request_count, total_requests)。
+        # Infer Worker CAS 更新 token / 请求数，Mgmt 侧 endpoint.workload 不会被更新，
+        # 必须从 SHM 拿真实值，否则 a_tokens/fresh_load/cnt/total_cnt 永远为 0。
+        shm_workload: dict[tuple[int, int], tuple[float, int, int]] = {}
+        if self._workload_writer is not None:
+            shm_workload = self._workload_writer.read_endpoint_workload()
+        shm_tokens = {pair: tokens for pair, (tokens, _count, _total) in shm_workload.items()}
+
+        for role in (PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U):
+            instances = self.instance_manager.get_available_instances(role).values()
+            for instance in instances:
+                try:
+                    instance_role = PDRole(instance.role)
+                except ValueError:
+                    instance_role = PDRole.ROLE_U
+                endpoints = instance.get_all_endpoints()
+                # instance_score = 该实例所有 endpoint 的 SHM active_tokens 之和，
+                # 与 LoadBalancePolicy.calculate_endpoint_score 中 gathered_workload 语义一致。
+                instance_token_sum = sum(
+                    shm_tokens.get((instance.id, ep.id), ep.workload.active_tokens if ep.workload else 0.0)
+                    for ep in endpoints
+                )
+                for endpoint in endpoints:
+                    pair = (instance.id, endpoint.id)
+                    # 优先用 SHM 实时值，回退到 endpoint.workload（通常为 0，覆盖刚注册尚未写入 SHM 的边界）。
+                    active_tokens = shm_tokens.get(pair, endpoint.workload.active_tokens if endpoint.workload else 0.0)
+                    # cnt = 该 endpoint 上正在处理的请求数（Infer Worker 维护，释放后递减）。
+                    # total_cnt = 该 endpoint 累计分配的请求数（Infer Worker 维护，只增不减）。
+                    default_cnt = (0.0, 0, 0)
+                    _, cnt, total_cnt = shm_workload.get(pair, default_cnt)
+                    try:
+                        # 统一走 LoadBalancePolicy.calculate_endpoint_score，显式传入 SHM 实时值
+                        # 覆盖 stale 的 workload 缓存，避免复刻公式在计分口径变化时静默漂移。
+                        fresh_load = LoadBalancePolicy.calculate_endpoint_score(
+                            instance,
+                            endpoint,
+                            role=instance_role,
+                            instance_score_weight=score_weight,
+                            endpoint_score=active_tokens,
+                            instance_score=instance_token_sum,
+                        )
+                        if instance_role == PDRole.ROLE_D:
+                            # 与真实调度路径 select_endpoint_candidates_from_list 保持一致：
+                            # D 实例评分叠加 KV usage 惩罚项，指标里的 fresh_load 才是调度真正使用的分。
+                            # Mgmt 侧 gathered_workload 不会被更新，显式传入 SHM 实时实例 token 和。
+                            fresh_load = LoadBalancePolicy._apply_kv_usage_penalty(
+                                fresh_load,
+                                instance,
+                                endpoint,
+                                role=instance_role,
+                                kv_usage_provider=get_endpoint_kv_cache_usage,
+                                instance_score=instance_token_sum,
+                            )
+                    except Exception as e:
+                        logger.warning(
+                            "Failed to score sched-metrics candidate instance_id=%s endpoint_id=%s: %s",
+                            instance.id,
+                            endpoint.id,
+                            e,
+                        )
+                        fresh_load = 0.0
+                    # total_cnt 来自 workload SHM 的累计分配计数（Worker cas_add 维护）。
+                    snapshot[pair] = (
+                        _pack_role(instance_role),
+                        fresh_load,
+                        active_tokens,
+                        cnt,
+                        total_cnt,
+                    )
+        return snapshot
 
     async def _publish_instance_changed(self, event_type=None, instances=None) -> None:
         """Publish instance list changed + version to SUB clients (no-op if PUB not enabled).
@@ -1590,13 +1210,16 @@ class AsyncSchedulerServer:
         }
 
     async def _heartbeat_loop(self) -> None:
-        """Write heartbeat to shm every 1s so Infer can detect Scheduler restart (stale = no change)."""
+        """Write heartbeat to shm every 1s so Infer can detect a dead Mgmt control plane (stale = no change)."""
         while not self._stop_event.is_set():
             try:
                 await asyncio.sleep(1.0)
                 if self._stop_event.is_set() or not self._workload_writer:
                     break
                 self._workload_writer.write_heartbeat()
+                if self._dispatcher is not None:
+                    await self._dispatcher._retry_pending_blocked_and_publish()
+                    self._dispatcher._retry_dirty_snapshot()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -1604,7 +1227,7 @@ class AsyncSchedulerServer:
 
     async def _run_async_loop(self):
         """Async main loop: handle all requests concurrently; main loop never blocks."""
-        logger.info("Async main loop started")
+        logger.info("Control-plane request loop started")
 
         while not self._stop_event.is_set():
             try:
@@ -1637,7 +1260,7 @@ class AsyncSchedulerServer:
 
             log_req_id = (request.data or {}).get(REQUEST_ID_KEY) or request.request_id
             logger.debug(
-                "Scheduler request received request_type=%s req_id=%s",
+                "Control-plane request received request_type=%s req_id=%s",
                 request.request_type,
                 log_req_id,
             )
@@ -1653,7 +1276,7 @@ class AsyncSchedulerServer:
 
             elapsed_ms = (time.time() - handle_start) * 1000
             logger.debug(
-                "Scheduler request done request_type=%s req_id=%s elapsed_ms=%.1f",
+                "Control-plane request done request_type=%s req_id=%s elapsed_ms=%.1f",
                 request.request_type,
                 log_req_id,
                 elapsed_ms,
@@ -1705,42 +1328,3 @@ class AsyncSchedulerServer:
                 await self._transport.send(client_id, error_frames)
             except Exception as e2:
                 logger.error("Error sending error response: %s", e2, exc_info=True)
-
-
-# ==================== Entry points ====================
-
-
-async def run_async_scheduler_server(config: CoordinatorConfig):
-    """Run Scheduler server asynchronously (asyncio entry)."""
-    # Set process title
-    try:
-        import setproctitle
-
-        setproctitle.setproctitle("AsyncSchedulerServer")
-    except ImportError:
-        pass
-
-    logger.info("Async scheduler server process starting (PID: %s)", os.getpid())
-
-    from motor.config.coordinator import DEFAULT_SCHEDULER_PROCESS_CONFIG
-
-    frontend_address = DEFAULT_SCHEDULER_PROCESS_CONFIG.frontend_address
-
-    # Create and start async server
-    server = AsyncSchedulerServer(config, frontend_address)
-
-    try:
-        await server.start()
-    except KeyboardInterrupt:
-        logger.info("Received interrupt signal")
-    finally:
-        await server.stop()
-
-
-def run_async_scheduler_server_proc(config: CoordinatorConfig) -> None:
-    """Async Scheduler server process entry (for sync entry points)."""
-    asyncio.run(run_async_scheduler_server(config))
-
-
-# Backward compat: scheduler_manager (process/) etc. import SchedulerServer from this module
-SchedulerServer = AsyncSchedulerServer

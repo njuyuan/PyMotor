@@ -13,14 +13,20 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import json
 import os
 import subprocess
 import sys
 
 import lib.constant as C
+from lib.service_identity import output_root, validate_namespace_for_deploy
+from lib.service_identity import validate as validate_service_identity
 from lib.tui.step import start_monitor
+from lib.ccae import ccae_reporter_enabled
 from lib.utils import logger, read_json, set_env_to_shell, get_deploy_paths
+from lib.log_mount import common_log_root, apply_document_log_mounts
 from lib.update_config_whitelist import apply_whitelist_update
+from lib.scaling_policy_updater import update_scaling_policy
 from lib.generator import k8s_utils
 from lib.generator.k8s_utils import (
     get_baseline_config_from_configmap,
@@ -35,12 +41,19 @@ from lib.generator.k8s_utils import (
     set_user_config_path,
     resolve_nodeports_for_yaml_files,
 )
+from lib.generator.ccae_reporter import generate_yaml_ccae_reporter
 from lib.generator.controller import generate_yaml_controller
 from lib.generator.coordinator import generate_yaml_coordinator
-from lib.generator.engine import generate_yaml_engine, update_engine_base_name, validate_instance_nums
+from lib.generator.engine import (
+    generate_yaml_engine,
+    update_engine_base_name,
+    validate_instance_nums,
+    update_a5_host_nic_overlay_from_env,
+    update_host_ipc_from_env,
+)
 from lib.generator.kv_cache_store import generate_yaml_kv_store, normalize_kv_cache_store_config
 from lib.generator.storage import generate_yaml_storage_pvc, get_storage_entries
-from lib.generator.kv_conductor import generate_yaml_kv_conductor, normalize_kv_conductor_config
+from lib.generator.kv_conductor import generate_yaml_kv_conductor
 from lib.generator.single_container import generate_yaml_single_container
 from lib.generator.infer_service import (
     generate_yaml_infer_service_set,
@@ -51,17 +64,63 @@ from lib.generator.mf_store import generate_yaml_mf_store
 from lib.config_validator import (
     validate_deploy_mode_consistency,
     validate_deploy_mode_value,
+    validate_kv_cache_store_config,
     validate_only_instance_changed,
     resolve_config_paths,
     validate_pd_hybrid_config,
     validate_pd_hybrid_infer_service_template,
     validate_node_selectors,
+    validate_reserved_labels,
+    validate_template_spec,
 )
+from lib.container_snapshot import resolve_infer_service_template, validate_container_snapshot_config
+from lib.runtime_env import apply_decode_timeout
+
+_DEPLOYMENT_PRECHECK_MESSAGE = (
+    "Deployment pre-check requires attention.\n"
+    "The following items are not configured:\n"
+    " - Inference TLS\n"
+    " - Management API Key authentication\n\n"
+    "Configuration guides (v3.2.0):\n"
+    " - Inference TLS: https://gitcode.com/Ascend/MindIE-Motor/blob/v3.2.0/docs/zh/user_guide/deployment/"
+    "inference_tls_security.md\n"
+    " - Management API Key: https://gitcode.com/Ascend/MindIE-Motor/blob/v3.2.0/docs/zh/user_guide/deployment/"
+    "management_api_security.md\n\n"
+    "Configure the listed items and rerun the command.\n"
+    "To continue with the current settings, rerun the command with --skip-check."
+)
+
+
+def is_security_configured(user_config: dict) -> bool:
+    deploy_config = user_config.get(C.MOTOR_DEPLOY_CONFIG) or {}
+    tls_config = deploy_config.get("tls_config") or {}
+    infer_tls_config = tls_config.get("infer_tls_config") or {}
+    coordinator_config = user_config.get(C.MOTOR_COORDINATOR_CONFIG) or {}
+    management_api_key_config = coordinator_config.get("mgmt_api_key_config") or {}
+    return (
+        infer_tls_config.get("enable_tls") is True
+        and management_api_key_config.get("enable_api_key") is True
+        and bool(management_api_key_config.get("api_key_file"))
+    )
+
+
+def sync_decode_first_token_timeout_from_env(user_config: dict, env_config_path: str | None) -> None:
+    """Keep Coordinator's streaming Decode timeout aligned with the vLLM abort timeout."""
+    if not env_config_path or not os.path.exists(env_config_path):
+        return
+
+    env_config = read_json(env_config_path)
+    apply_decode_timeout(user_config, env_config)
 
 
 def handle_update_config(user_config):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
-    baseline_config = get_baseline_config_from_configmap(deploy_config[C.CONFIG_JOB_ID])
+    if resolve_deploy_mode_for_services(deploy_config) == C.DEPLOY_MODE_RBG:
+        from lib.rbg.lifecycle import get_rbg_baseline_config
+
+        baseline_config = get_rbg_baseline_config(user_config)
+    else:
+        baseline_config = get_baseline_config_from_configmap(deploy_config[C.CONFIG_JOB_ID])
     if baseline_config is None:
         raise FileNotFoundError(
             "ConfigMap motor-config not found or has no user_config in cluster. "
@@ -86,19 +145,31 @@ def handle_update_config(user_config):
     user_config = apply_whitelist_update(user_config, baseline_config)
 
     effective_mode = resolve_deploy_mode_for_services(baseline_deploy)
-    create_motor_config_configmap(
-        deploy_config[C.CONFIG_JOB_ID],
-        user_config=user_config,
-        effective_deploy_mode=effective_mode,
-    )
+    if effective_mode == C.DEPLOY_MODE_RBG:
+        from lib.rbg.lifecycle import update_rbg_runtime_config  # pylint: disable=no-name-in-module
+
+        update_rbg_runtime_config(user_config, baseline_config)
+    else:
+        create_motor_config_configmap(
+            deploy_config[C.CONFIG_JOB_ID],
+            user_config=user_config,
+            effective_deploy_mode=effective_mode,
+        )
     logger.info("Configmap refreshed.")
 
 
 def handle_update_instance_num(user_config, env_config_path=None):
+    log_root = common_log_root(read_json(env_config_path)) if env_config_path else common_log_root({})
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
-    baseline_config = get_baseline_config_from_configmap(deploy_config[C.CONFIG_JOB_ID])
+    if resolve_deploy_mode_for_services(deploy_config) == C.DEPLOY_MODE_RBG:
+        from lib.rbg.lifecycle import get_rbg_baseline_config
+
+        baseline_config = get_rbg_baseline_config(user_config)
+    else:
+        baseline_config = get_baseline_config_from_configmap(deploy_config[C.CONFIG_JOB_ID])
     if baseline_config is None:
         raise FileNotFoundError("ConfigMap motor-config not found. Please deploy once before scaling.")
+    sync_decode_first_token_timeout_from_env(user_config, env_config_path)
     validate_only_instance_changed(user_config, baseline_config)
 
     baseline_deploy = baseline_config.get(C.MOTOR_DEPLOY_CONFIG, {})
@@ -113,45 +184,80 @@ def handle_update_instance_num(user_config, env_config_path=None):
     validate_deploy_mode_value(deploy_mode_arg)
 
     update_kv_store_enabled_flag(user_config)
+    update_kv_conductor_enabled_flag(user_config)
+    update_engine_type_flag(user_config)
     update_engine_base_name(user_config)
-    set_env_to_shell(user_config, env_config_path, deploy_mode_arg)
+    update_a5_host_nic_overlay_from_env(env_config_path)
+    update_host_ipc_from_env(env_config_path)
+    if deploy_mode_arg != C.DEPLOY_MODE_RBG:
+        set_env_to_shell(user_config, env_config_path, deploy_mode_arg)
 
     k8s_utils.g_generate_yaml_list = []
     paths = get_deploy_paths()
 
+    if deploy_mode_arg == C.DEPLOY_MODE_RBG:
+        from lib.rbg.lifecycle import update_rbg_instance_num  # pylint: disable=no-name-in-module
+
+        update_rbg_instance_num(user_config, baseline_config)
+        logger.info("instance num update end.")
+        return
     if deploy_mode_arg == C.DEPLOY_MODE_SINGLE_CONTAINER:
         generate_yaml_single_container(
             paths["single_container_input_yaml"], paths["single_container_output_yaml"], user_config
         )
-        exec_all_kubectl_singer(deploy_config, paths["single_container_output_yaml"])
+        _apply_log_mounts_to_files([paths["single_container_output_yaml"]], log_root)
+        exec_all_kubectl_singer(
+            deploy_config,
+            paths["single_container_output_yaml"],
+            user_config=user_config,
+            effective_deploy_mode=deploy_mode_arg,
+        )
         logger.info("instance num update end.")
         return
     if deploy_mode_arg == C.DEPLOY_MODE_INFER_SERVICE_SET:
-        infer_input = paths["infer_service_input_yaml"]
+        infer_input = resolve_infer_service_template(paths, user_config)
         infer_output = paths["infer_service_output_yaml"]
         if os.path.exists(infer_output):
-            update_infer_service_replicas_only(infer_output, deploy_config)
+            update_infer_service_replicas_only(infer_output, deploy_config, user_config)
         else:
             init_service_domain_name(paths, deploy_config, user_config, skip_kv_store=True)
             if not os.path.exists(infer_input):
                 raise FileNotFoundError(f"InferServiceSet template yaml not found: {infer_input}.")
             init_infer_service_domain_name(infer_input, deploy_config, user_config)
             generate_yaml_infer_service_set(infer_input, infer_output, user_config)
+            _apply_log_mounts_to_files([infer_output], log_root, user_config)
     else:
         init_service_domain_name(paths, deploy_config, user_config)
         if k8s_utils.g_kv_store_enabled:
             normalize_kv_cache_store_config(user_config)
         generate_yaml_engine(paths["engine_input_yaml"], paths["engine_output_yaml"], user_config)
-
+        _apply_log_mounts_to_files(k8s_utils.g_generate_yaml_list, log_root, user_config)
     exec_all_kubectl_multi(deploy_config, baseline_config, deploy_mode_arg, user_config=user_config)
     logger.info("instance num update end.")
 
 
-def deploy_services_multi_yaml(paths, user_config, dry_run=False):
+def _apply_log_mounts_to_files(files, log_root, user_config=None):
+    from lib.utils import load_yaml, write_yaml
+
+    for path in files:
+        docs = load_yaml(path, False)
+        apply_document_log_mounts(docs, log_root, user_config)
+        write_yaml(docs, path, False)
+
+
+def generate_yaml_ccae_reporter_if_enabled(paths, user_config):
+    """The Reporter workload exists only when north_config.name selects it."""
+    if not ccae_reporter_enabled(user_config):
+        return
+    generate_yaml_ccae_reporter(paths["ccae_reporter_input_yaml"], paths["ccae_reporter_output_yaml"], user_config)
+
+
+def deploy_services_multi_yaml(paths, user_config, dry_run=False, log_root=None):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
     init_service_domain_name(paths, deploy_config, user_config)
     generate_yaml_controller(paths["controller_input_yaml"], paths["controller_output_yaml"], user_config)
     generate_yaml_coordinator(paths["coordinator_input_yaml"], paths["coordinator_output_yaml"], user_config)
+    generate_yaml_ccae_reporter_if_enabled(paths, user_config)
     # normalize_kv_cache_store_config must be called before generate_yaml_engine
     # so g_mmc_local_service_mode is set when build_engine_env_items() reads it
     kv_store_config = None
@@ -168,20 +274,24 @@ def deploy_services_multi_yaml(paths, user_config, dry_run=False):
             paths["kv_store_input_yaml"], paths["kv_store_output_yaml"], user_config, kv_store_config
         )
     if k8s_utils.g_kv_conductor_enabled:
-        kv_conductor_config = normalize_kv_conductor_config(user_config)
         generate_yaml_kv_conductor(
-            paths["kv_conductor_input_yaml"], paths["kv_conductor_output_yaml"], user_config, kv_conductor_config
+            paths["kv_conductor_input_yaml"],
+            paths["kv_conductor_output_yaml"],
+            user_config,
+            user_config.get(C.KV_CONDUCTOR_CONFIG),
         )
     if k8s_utils.g_mf_store_enabled:
         generate_yaml_mf_store(paths["mf_store_input_yaml"], paths["mf_store_output_yaml"], user_config)
+    if log_root:
+        _apply_log_mounts_to_files(k8s_utils.g_generate_yaml_list, log_root, user_config)
     if not dry_run:
         exec_all_kubectl_multi(deploy_config, None, C.DEPLOY_MODE_MULTI_DEPLOYMENT_YAML, user_config=user_config)
 
 
-def deploy_services_infer_service_set(paths, user_config, dry_run=False):
+def deploy_services_infer_service_set(paths, user_config, dry_run=False, log_root=None):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
     init_service_domain_name(paths, deploy_config, user_config, skip_kv_store=True)
-    infer_input = paths["infer_service_input_yaml"]
+    infer_input = resolve_infer_service_template(paths, user_config)
     if not os.path.exists(infer_input):
         raise FileNotFoundError(
             f"InferServiceSet template yaml not found: {infer_input}. "
@@ -194,51 +304,93 @@ def deploy_services_infer_service_set(paths, user_config, dry_run=False):
         generate_yaml_storage_pvc(
             paths["storage_pvc_input_yaml"], paths["storage_pvc_output_yaml"], user_config, storage_entries
         )
+    if log_root:
+        _apply_log_mounts_to_files(k8s_utils.g_generate_yaml_list, log_root, user_config)
     if not dry_run:
         deploy_mode_arg = resolve_deploy_mode_for_services(deploy_config)
         exec_all_kubectl_multi(deploy_config, None, deploy_mode_arg, user_config=user_config)
 
 
-def deploy_services_single_container(paths, user_config, dry_run=False):
+def deploy_services_single_container(paths, user_config, dry_run=False, log_root=None):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
     update_kv_store_enabled_flag(user_config)
     generate_yaml_single_container(
         paths["single_container_input_yaml"], paths["single_container_output_yaml"], user_config
     )
+    if log_root:
+        _apply_log_mounts_to_files([paths["single_container_output_yaml"]], log_root)
     if not dry_run:
-        exec_all_kubectl_singer(deploy_config, paths["single_container_output_yaml"])
+        exec_all_kubectl_singer(
+            deploy_config,
+            paths["single_container_output_yaml"],
+            user_config=user_config,
+            effective_deploy_mode=C.DEPLOY_MODE_SINGLE_CONTAINER,
+        )
 
 
 def resolve_deploy_mode_for_services(deploy_config):
     return get_deploy_mode_from_config(deploy_config)
 
 
+def _kubectl_output(*args):
+    from lib.generator.k8s_utils import run_cmd_get_output  # pylint: disable=import-outside-toplevel
+
+    return run_cmd_get_output(["kubectl", *args], timeout=30)
+
+
+def ensure_namespace(namespace):
+    """Create the job namespace when the cluster does not have it yet."""
+    try:
+        _kubectl_output("get", "namespace", namespace)
+    except RuntimeError:
+        logger.info("Namespace %s does not exist; creating it", namespace)
+        _kubectl_output("create", "namespace", namespace)
+
+
 def deploy_services(user_config, env_config_path, dry_run=False, auto_log_collect=False):
+    log_root = common_log_root(read_json(env_config_path)) if env_config_path else common_log_root({})
+    sync_decode_first_token_timeout_from_env(user_config, env_config_path)
+    # Also validate here: TUI / programmatic callers bypass main()'s pre-flight checks.
+    validate_kv_cache_store_config(user_config)
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
+    if not deploy_config.get(C.CONFIG_JOB_ID):
+        deploy_config[C.CONFIG_JOB_ID] = "mindie-motor"
+        logger.info("motor_deploy_config.job_id is empty; using mindie-motor")
+    deploy_mode_arg = resolve_deploy_mode_for_services(deploy_config)
+    validate_service_identity(user_config, deploy_mode_arg)
+    if not dry_run:
+        namespace = deploy_config[C.CONFIG_JOB_ID]
+        validate_namespace_for_deploy(namespace, deploy_mode_arg)
+        ensure_namespace(namespace)
     update_kv_store_enabled_flag(user_config)
     update_kv_conductor_enabled_flag(user_config)
     update_engine_type_flag(user_config)
 
     update_engine_base_name(user_config)
+    update_a5_host_nic_overlay_from_env(env_config_path)
+    update_host_ipc_from_env(env_config_path)
 
-    deploy_mode_arg = resolve_deploy_mode_for_services(deploy_config)
-    if not dry_run:
+    if not dry_run and deploy_mode_arg != C.DEPLOY_MODE_RBG:
         set_env_to_shell(user_config, env_config_path, deploy_mode_arg)
-    else:
+    elif dry_run:
         logger.info("dry-run: skip set_env_to_shell")
 
     if deploy_mode_arg != C.DEPLOY_MODE_SINGLE_CONTAINER and not dry_run:
-        validate_node_selectors(deploy_config)
+        validate_node_selectors(user_config)
 
     k8s_utils.g_generate_yaml_list = []
     paths = get_deploy_paths()
 
     if deploy_mode_arg == C.DEPLOY_MODE_SINGLE_CONTAINER:
-        deploy_services_single_container(paths, user_config, dry_run=dry_run)
+        deploy_services_single_container(paths, user_config, dry_run=dry_run, log_root=log_root)
     elif deploy_mode_arg == C.DEPLOY_MODE_INFER_SERVICE_SET:
-        deploy_services_infer_service_set(paths, user_config, dry_run=dry_run)
+        deploy_services_infer_service_set(paths, user_config, dry_run=dry_run, log_root=log_root)
+    elif deploy_mode_arg == C.DEPLOY_MODE_RBG:
+        from lib.rbg.lifecycle import deploy_services_rbg  # pylint: disable=no-name-in-module
+
+        deploy_services_rbg(user_config, env_config_path, dry_run=dry_run)
     else:
-        deploy_services_multi_yaml(paths, user_config, dry_run=dry_run)
+        deploy_services_multi_yaml(paths, user_config, dry_run=dry_run, log_root=log_root)
 
     if dry_run:
         # Apply path already resolves NodePorts; dry-run must do it after yaml generation.
@@ -249,7 +401,7 @@ def deploy_services(user_config, env_config_path, dry_run=False, auto_log_collec
                 [paths["single_container_output_yaml"]],
                 dry_run=True,
             )
-        else:
+        elif deploy_mode_arg != C.DEPLOY_MODE_RBG:
             resolve_nodeports_for_yaml_files(
                 deploy_config,
                 k8s_utils.g_generate_yaml_list,
@@ -338,7 +490,7 @@ def parse_arguments():
         "--dir",
         type=str,
         help="Directory containing user_config.json and env.json, "
-        "select from examples/infer_engines/ based on your engine and model requirements",
+        "select from model_configs/ based on your engine and model requirements",
     )
     parser.add_argument(
         "--user_config_path",
@@ -358,6 +510,11 @@ def parse_arguments():
         help="Scale instances by comparing ConfigMap baseline with current user_config",
     )
     parser.add_argument(
+        "--update_scaling_policy",
+        metavar="POLICY_FILE",
+        help="Update scalingPolicy from the specified JSON file",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Generate YAML only: skip set_env_to_shell and kubectl apply (normal deploy path only)",
@@ -371,6 +528,11 @@ def parse_arguments():
         "--nostep",
         action="store_true",
         help="Do not display the service startup progress bar after deployment",
+    )
+    parser.add_argument(
+        "--skip-check",
+        action="store_true",
+        help="Acknowledge the deployment pre-check warning and continue",
     )
     return parser.parse_args()
 
@@ -424,7 +586,13 @@ def start_monitoring(user_config):
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
     name_space = deploy_config[C.CONFIG_JOB_ID]
     pod_cnt = calculate_pod_count(deploy_config)
-    start_monitor(name_space, pod_cnt)
+    if resolve_deploy_mode_for_services(deploy_config) == C.DEPLOY_MODE_RBG:
+        from lib.rbg.config import deployment_settings
+
+        settings = deployment_settings(user_config)
+        start_monitor(name_space, pod_cnt, rbg_name=settings["rbg_name"])
+    else:
+        start_monitor(name_space, pod_cnt)
 
 
 def main():
@@ -437,6 +605,14 @@ def main():
         handle_general_config(args)
         return
 
+    if args.update_scaling_policy:
+        update_scaling_policy(
+            args.update_scaling_policy,
+            dry_run=args.dry_run,
+            other_update=args.update_config or args.update_instance_num,
+        )
+        return
+
     # No configuration at all → launch TUI directly (undeployed mode)
     no_config = not (args.config_dir or args.user_config_path or args.env_config_path)
     if no_config:
@@ -446,20 +622,52 @@ def main():
         logger.error("No configuration provided. Use --config_dir <dir> or run in a terminal for interactive mode.")
         sys.exit(1)
 
-    user_config_path, env_config_path = resolve_config_paths(
-        args.config_dir, args.user_config_path, args.env_config_path
-    )
+    try:
+        user_config_path, env_config_path = resolve_config_paths(
+            args.config_dir, args.user_config_path, args.env_config_path
+        )
+    except (FileNotFoundError, ValueError):
+        # resolve_config_paths logs the actionable message before raising; a
+        # configuration typo must not end in a stack trace.
+        sys.exit(1)
 
     set_user_config_path(user_config_path)
-    os.makedirs(C.OUTPUT_ROOT_PATH, exist_ok=True)
-    user_config = read_json(user_config_path)
+    try:
+        user_config = read_json(user_config_path)
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.error(f"Failed to read user config {user_config_path}: {exc}")
+        sys.exit(1)
+    if not isinstance(user_config, dict):
+        logger.error(
+            f"Invalid user config {user_config_path}: expected a JSON object, got {type(user_config).__name__}"
+        )
+        sys.exit(1)
+    if user_config.get(C.MOTOR_DEPLOY_CONFIG, {}).get(C.DEPLOY_MODE_CONFIG_KEY) == C.DEPLOY_MODE_RBG:
+        if args.update_config and args.update_instance_num:
+            raise ValueError("RBG requires selecting only one update operation")
+        if args.dry_run and (args.update_config or args.update_instance_num):
+            raise ValueError("RBG --dry-run supports the deployment command only")
+    if not args.skip_check and not is_security_configured(user_config):
+        print(_DEPLOYMENT_PRECHECK_MESSAGE, file=sys.stderr)
+        sys.exit(1)
+
+    # Records the active service identity, so it must run before anything derives a name
+    # or an output path from it.
+    validate_service_identity(user_config, reuse_existing=args.update_config or args.update_instance_num)
+    os.makedirs(output_root(), exist_ok=True)
+    validate_reserved_labels(user_config)
+    validate_kv_cache_store_config(user_config)
+    validate_template_spec(user_config)
+    validate_container_snapshot_config(user_config)
     if C.HYBRID_INSTANCES_NUM in user_config.get(C.MOTOR_DEPLOY_CONFIG, {}):
         validate_pd_hybrid_config(user_config)
-        paths = get_deploy_paths()
-        validate_pd_hybrid_infer_service_template(user_config, paths["infer_service_input_yaml"])
+        if resolve_deploy_mode_for_services(user_config[C.MOTOR_DEPLOY_CONFIG]) == C.DEPLOY_MODE_INFER_SERVICE_SET:
+            paths = get_deploy_paths()
+            validate_pd_hybrid_infer_service_template(user_config, resolve_infer_service_template(paths, user_config))
     validate_instance_nums(user_config)
 
     if args.update_config:
+        sync_decode_first_token_timeout_from_env(user_config, env_config_path)
         handle_update_config(user_config)
         return
     if args.update_instance_num:

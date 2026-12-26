@@ -13,6 +13,7 @@ import os
 import lib.constant as C
 from lib.utils import (
     apply_coordinator_infer_node_port,
+    apply_service_port,
     apply_volcano_queue_annotations,
     generate_unique_id,
     get_coordinator_service_name,
@@ -35,6 +36,8 @@ from lib.generator.storage import (
     get_storage_entries,
     build_storage_pvc_docs,
 )
+from lib.generator.render import configure_render_sidecar
+from lib.container_ipc import apply_k8s_host_ipc
 
 
 def generate_yaml_single_container(input_yaml, output_file, user_config):
@@ -58,6 +61,8 @@ def generate_yaml_single_container(input_yaml, output_file, user_config):
 
     service_data = data[1]
     service_data[C.METADATA][C.NAME] = get_coordinator_service_name(deploy_config)
+    api_config = (user_config.get(C.MOTOR_COORDINATOR_CONFIG) or {}).get("api_config") or {}
+    apply_service_port(service_data, api_config.get("coordinator_api_infer_port"))
     apply_coordinator_infer_node_port(service_data, deploy_config)
     service_data[C.METADATA][C.LABELS][C.APP] = app_name
     service_data[C.METADATA][C.NAMESPACE] = deploy_config[C.CONFIG_JOB_ID]
@@ -76,6 +81,8 @@ def generate_yaml_single_container(input_yaml, output_file, user_config):
     )
     if k8s_utils.g_kv_store_enabled:
         kv_store_config = normalize_kv_cache_store_config(user_config)
+        if k8s_utils.g_mmc_enable_scale_in_drain:
+            raise ValueError("single_container has no separate target Pod for enable_kv_drain_on_scale_in")
         kv_store_env = gen_kv_store_env(kv_store_config)
         container[C.ENV].extend(kv_store_env)
 
@@ -91,7 +98,7 @@ def generate_yaml_single_container(input_yaml, output_file, user_config):
     elif hardware_type in C.HARDWARE_TYPE_A3:
         apply_node_selector_by_hardware(pod_spec, hardware_type)
         k8s_utils.apply_sp_block_annotation(deployment_data[C.SPEC][C.TEMPLATE][C.METADATA], npu_num, hardware_type)
-    elif hardware_type in C.HARDWARE_TYPE_950I_A5:
+    elif hardware_type in C.HARDWARE_TYPE_A5:
         apply_node_selector_by_hardware(pod_spec, hardware_type)
         apply_a5_engine_pod_config(pod_spec, container, deploy_config)
         apply_a5_workload(deployment_data, deploy_config)
@@ -102,9 +109,17 @@ def generate_yaml_single_container(input_yaml, output_file, user_config):
     storage_entries = get_storage_entries(user_config)
     apply_storage_volumes(sc_pod_spec, container, user_config, storage_entries)
     apply_dshm_size(sc_pod_spec, user_config)
+    apply_k8s_host_ipc(sc_pod_spec, k8s_utils.g_host_ipc_enabled)
+    configure_render_sidecar(sc_pod_spec, user_config)
+    k8s_utils.apply_additional_labels_annotations(deployment_data, user_config.get(C.MOTOR_COORDINATOR_CONFIG, {}))
     if storage_entries:
         # Embed the PVC(s) as extra documents so `kubectl apply -f` creates them with the pod.
         pvc_template = os.path.join(os.path.dirname(input_yaml), "storage_pvc_template.yaml")
         data.extend(build_storage_pvc_docs(pvc_template, user_config, storage_entries))
+    k8s_utils.configure_pod_log_identity(deployment_data[C.SPEC][C.TEMPLATE][C.SPEC])
+    # A separate Reporter Deployment cannot be applied by the single-file path, so it is
+    # embedded here together with the Services that expose the co-located control plane.
+    from lib.generator.ccae_reporter import append_single_container_reporter  # pylint: disable=cyclic-import
 
+    append_single_container_reporter(data, input_yaml, user_config, app_name)
     write_yaml(data, output_file, False)

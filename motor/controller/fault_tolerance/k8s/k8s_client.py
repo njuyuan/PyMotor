@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 # MindIE is licensed under Mulan PSL v2.
 # You can use this software according to the terms and conditions of the Mulan PSL v2.
@@ -8,6 +7,10 @@
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
+
+import threading
+import time
+
 from kubernetes import client, config
 
 from motor.common.logger import get_logger
@@ -20,6 +23,8 @@ class K8sClient:
 
     def __init__(self):
         self.v1 = None
+        self._policy_lock = threading.Lock()
+        self._policy_cache: dict[tuple[str, str | None], tuple[float, str | None]] = {}
         try:
             # Try to load in-cluster config (for Pod environment)
             config.load_incluster_config()
@@ -51,6 +56,64 @@ class K8sClient:
         except Exception as e:
             logger.error("Error getting node hostname for Pod IP %s: %s", pod_ip, e)
             return None
+
+    def get_fault_scheduling(self, pod_ip: str, pod_uid: str | None = None) -> str | None:
+        """Cache by Pod identity for 30s (5s on failure); None is unknown, empty means no label."""
+        if self.v1 is None:
+            return None
+        key = (pod_ip, pod_uid)
+        with self._policy_lock:
+            now = time.monotonic()
+            self._policy_cache = {key: item for key, item in self._policy_cache.items() if item[0] > now}
+            cached = self._policy_cache.get(key)
+            if cached is not None:
+                return cached[1]
+            mode = self._read_fault_scheduling(pod_ip, pod_uid)
+            self._policy_cache[key] = (time.monotonic() + (5 if mode is None else 30), mode)
+            return mode
+
+    def _read_fault_scheduling(self, pod_ip: str, pod_uid: str | None) -> str | None:
+        try:
+            pods = self.v1.list_pod_for_all_namespaces(field_selector=f"status.podIP={pod_ip}", _request_timeout=5)
+            for pod in pods.items:
+                if pod_uid and pod.metadata.uid != pod_uid:
+                    continue
+                return (pod.metadata.labels or {}).get("fault-scheduling", "")
+        except Exception as error:
+            logger.warning("Cannot read fault scheduling for Pod IP %s: %s", pod_ip, error)
+        return None
+
+    def list_pod_ips(
+        self,
+        namespace: str,
+        label_selector: str | None = None,
+        name_prefix: str | None = None,
+    ) -> list[str]:
+        """Return Running pod IPs matching a label or name prefix."""
+        if self.v1 is None:
+            logger.warning("Kubernetes client not available, cannot list pod IPs")
+            return []
+        if not namespace:
+            logger.warning("Skip cluster-wide pod IP listing; namespace is empty")
+            return []
+        try:
+            pods = self.v1.list_namespaced_pod(namespace, label_selector=label_selector or None)
+            ips: list[str] = []
+            for pod in pods.items:
+                name = getattr(getattr(pod, "metadata", None), "name", "") or ""
+                if name_prefix and not name.startswith(name_prefix):
+                    continue
+                status = getattr(pod, "status", None)
+                phase = getattr(status, "phase", "")
+                if phase and phase != "Running":
+                    continue
+                ip = getattr(status, "pod_ip", None) or getattr(status, "podIP", None)
+                if ip:
+                    ips.append(ip)
+            return ips
+        except Exception as e:
+            logger.warning("Failed to list pod IPs namespace=%s: %s", namespace, e)
+            return []
 
     def is_available(self) -> bool:
         """Check if Kubernetes client is available and initialized"""

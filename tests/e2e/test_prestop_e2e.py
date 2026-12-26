@@ -42,12 +42,30 @@ from motor.common.resources.instance import (  # noqa: E402
 
 from motor.controller.core.observer import ObserverEvent  # noqa: E402
 from examples.deployer.prestop.prestop import (  # noqa: E402
+    _http_post_json,
     build_curl_tls_args,
     get_engine_metrics,
     get_engine_type,
     get_infer_tls_config,
+    get_management_tls_config,
     wait_for_engine_drain,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ft_runtime_store():
+    """Keep PAUSED-state tests independent from in-flight FT transactions.
+
+    ``InstanceManager`` consults the process-global FT runtime store for the
+    partial-loss policy. Other suites use the same instance id (1) and can leave
+    a transaction phase behind when xdist schedules them on the same worker.
+    """
+    from motor.controller.fault_tolerance.engine_recovery.runtime import get_ft_runtime_store
+
+    store = get_ft_runtime_store()
+    store.clear()
+    yield
+    store.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +173,26 @@ class TestHeartbeatManagerPrestop:
         with heartbeat_mgr._endpoint_lock:
             heartbeat_mgr._endpoints = []
         heartbeat_mgr.pause_all_endpoints()  # no exception
+
+
+def test_prestop_uses_active_role_credentials_and_honors_deployment_override(monkeypatch):
+    monkeypatch.setenv("ROLE", "both")
+    local = {"enable_tls": True, "cert_file": "union.crt"}
+    config = {"motor_engine_union_config": {"motor_nodemanger_config": {"mgmt_tls_config": local}}}
+    assert get_management_tls_config(config) == local
+    assert get_management_tls_config({"mgmt_tls_config": local}) == local
+    config["motor_deploy_config"] = {"tls_config": {"mgmt_tls_config": {"enable_tls": False}}}
+    assert get_management_tls_config(config) == {"enable_tls": False}
+
+
+def test_prestop_invalid_management_certificate_aborts_before_post():
+    with (
+        patch("motor.common.http.cert_util.CertUtil.create_ssl_context", return_value=None) as create_context,
+        patch("examples.deployer.prestop.prestop.httpx.AsyncClient") as client,
+    ):
+        assert _http_post_json("https://localhost:1026", tls_config={"enable_tls": True}) == (None, None)
+    create_context.assert_called_once()
+    client.assert_not_called()
 
 
 def test_prestop_uses_inference_tls_for_native_metrics():
@@ -314,11 +352,9 @@ class TestControllerInstanceManagerPrestop:
         with (
             patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd,
             patch('threading.Thread') as mock_thread,
-            patch('motor.controller.core.instance_manager.EventPusher') as mock_ep,
         ):
             mock_etcd.return_value = MagicMock()
             mock_thread.return_value = MagicMock()
-            mock_ep.return_value = MagicMock()
             # Clear singleton
             InstanceManager._instances.clear()
             mgr = InstanceManager(MagicMock())
@@ -490,6 +526,8 @@ class TestEventPusherPrestop:
             config = MagicMock()
             config.event_config.event_consumer_sleep_interval = 0.1
             config.event_config.coordinator_heartbeat_interval = 1.0
+            config.fault_tolerance_config.enable_fault_tolerance = False
+            config.fault_tolerance_config.enable_dp_scale_down = False
             ep = EventPusher(config)
             yield ep
 
@@ -755,7 +793,6 @@ class TestE2EPrestopFlow:
         with (
             patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd,
             patch('threading.Thread') as mock_thread,
-            patch('motor.controller.core.instance_manager.EventPusher'),
         ):
             mock_etcd.return_value = MagicMock()
             mock_thread.return_value = MagicMock()
@@ -868,7 +905,6 @@ class TestE2EPrestopFlow:
         with (
             patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd,
             patch('threading.Thread') as mock_thread,
-            patch('motor.controller.core.instance_manager.EventPusher'),
         ):
             mock_etcd.return_value = MagicMock()
             mock_thread.return_value = MagicMock()
@@ -916,7 +952,6 @@ class TestE2EPrestopFlow:
         with (
             patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd,
             patch('threading.Thread') as mock_thread,
-            patch('motor.controller.core.instance_manager.EventPusher'),
         ):
             mock_etcd.return_value = MagicMock()
             mock_thread.return_value = MagicMock()

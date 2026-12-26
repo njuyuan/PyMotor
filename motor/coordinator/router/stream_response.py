@@ -22,12 +22,16 @@ from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
-from motor.common.http.security_utils import sanitize_error_message
 import motor.common.utils.error as cancel_error
+from motor.common.http.security_utils import sanitize_error_message
 from motor.coordinator.router.upstream_error import (
     UpstreamHTTPError,
+    render_sse_error_chunk,
     render_transport_error,
     render_upstream_error,
+)
+from motor.coordinator.metrics.request_lifecycle_metrics import (
+    get_tracker_from_scope,
 )
 
 
@@ -109,6 +113,7 @@ class CommitAwareStreamingResponse(Response):
         media_type: str | None = None,
         background: BackgroundTask | None = None,
         on_first_body_sent: Callable[[], None] | None = None,
+        timeout: float | None = None,
     ) -> None:
         super().__init__(
             content=None,
@@ -121,6 +126,7 @@ class CommitAwareStreamingResponse(Response):
         self._raw_iterator = content
         self.controller = controller
         self._on_first_body_sent = on_first_body_sent
+        self._timeout = timeout
         self._first_body_sent = False
         self._finished = False
         self._consumer_mode: str | None = None
@@ -142,6 +148,9 @@ class CommitAwareStreamingResponse(Response):
                 await stream_task
             else:
                 await disconnect_task
+                tracker = get_tracker_from_scope(scope)
+                if tracker is not None:
+                    tracker.set_terminal_hint("client_disconnect")
                 stream_task.cancel(msg=cancel_error.CLIENT_DISCONNECT)
                 await asyncio.gather(stream_task, return_exceptions=True)
         finally:
@@ -152,9 +161,20 @@ class CommitAwareStreamingResponse(Response):
 
     async def _stream_response(self, scope: Scope, receive: Receive, send: Send) -> None:
         terminal: asyncio.Future[Exception | None] = asyncio.get_running_loop().create_future()
-        pump_task = asyncio.create_task(self._pump_stream(send, terminal))
+        tracker = get_tracker_from_scope(scope)
+        pump_task = asyncio.create_task(self._pump_stream(send, terminal, tracker=tracker))
         ready_task = asyncio.create_task(self.controller.wait_ready())
         cancel_reason = None
+        timeout_handle = None
+        if self._timeout is not None:
+            # Overall wall-clock deadline for the whole streaming request (infer_timeout).
+            # Same mechanism as client disconnect (stream_task.cancel(msg=...)): cancel the
+            # current task with an explicit reason so Task.cancel() cascades that message
+            # into pump_task and the upstream generator reports "Infer timeout" instead of
+            # a bare "Exception" (asyncio.timeout() cancels without a message).
+            timeout_handle = asyncio.get_running_loop().call_later(
+                self._timeout, asyncio.current_task().cancel, cancel_error.INFER_TIMEOUT
+            )
         try:
             done, _ = await asyncio.wait(
                 (terminal, ready_task),
@@ -183,24 +203,58 @@ class CommitAwareStreamingResponse(Response):
             self.controller.mark_committed()
             await pump_task
         except OSError as error:  # pylint: disable=try-except-raise
+            tracker = get_tracker_from_scope(scope)
+            if tracker is not None:
+                tracker.set_terminal_hint("client_disconnect")
             raise ClientDisconnect() from error
         except ClientDisconnect:  # pylint: disable=try-except-raise
+            tracker = get_tracker_from_scope(scope)
+            if tracker is not None:
+                tracker.set_terminal_hint("client_disconnect")
             raise
         except asyncio.CancelledError as error:
             cancel_reason = error.args[0] if error.args else None
-            raise
+            tracker = get_tracker_from_scope(scope)
+            if cancel_reason == cancel_error.INFER_TIMEOUT:
+                if tracker is not None:
+                    tracker.set_terminal_hint("timeout")
+                # Overall streaming timeout (infer_timeout) exceeded: stop the upstream
+                # legs first, then surface 504 (JSON pre-commit / SSE post-commit).
+                await self._cancel_and_wait(pump_task, ready_task, reason=cancel_reason)
+                timeout_error = TimeoutError(f"Streaming request timed out after {self._timeout} seconds")
+                if self.controller.committed:
+                    await self._send_committed_error(send, timeout_error)
+                else:
+                    await self._send_precommit_error(scope, receive, send, timeout_error)
+            else:
+                if tracker is not None:
+                    if cancel_reason == cancel_error.CLIENT_DISCONNECT:
+                        tracker.set_terminal_hint("client_disconnect")
+                    else:
+                        tracker.set_terminal_hint("cancelled")
+                raise
         except Exception as error:
+            tracker = get_tracker_from_scope(scope)
+            if tracker is not None:
+                if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                    tracker.set_terminal_hint("timeout")
+                else:
+                    tracker.set_terminal_hint("failed")
             if self.controller.committed:
                 await self._send_committed_error(send, error)
             else:
                 await self._send_precommit_error(scope, receive, send, error)
         finally:
+            if timeout_handle is not None:
+                timeout_handle.cancel()
             await self._cancel_and_wait(pump_task, ready_task, reason=cancel_reason)
 
     async def _pump_stream(
         self,
         send: Send,
         terminal: asyncio.Future[Exception | None],
+        *,
+        tracker=None,
     ) -> None:
         try:
             async for item in self._raw_iterator:
@@ -210,9 +264,16 @@ class CommitAwareStreamingResponse(Response):
         except asyncio.CancelledError:  # pylint: disable=try-except-raise
             raise
         except OSError as error:
+            if tracker is not None:
+                tracker.set_terminal_hint("client_disconnect")
             raise ClientDisconnect() from error
         except Exception as error:
             if self.controller.commit_sealed:
+                if tracker is not None:
+                    if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                        tracker.set_terminal_hint("timeout")
+                    else:
+                        tracker.set_terminal_hint("failed")
                 await self.controller.wait_committed()
                 await self._send_committed_error(send, error)
             elif not terminal.done():
@@ -248,6 +309,19 @@ class CommitAwareStreamingResponse(Response):
                 content={"detail": error.detail},
                 headers=error.headers,
             )
+        elif isinstance(error, TimeoutError) or (
+            isinstance(error, cancel_error.RequestCancelledError) and error.reason == cancel_error.INFER_TIMEOUT
+        ):
+            response = JSONResponse(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                content={
+                    "error": {
+                        "message": sanitize_error_message(str(error)),
+                        "type": "TimeoutError",
+                        "code": status.HTTP_504_GATEWAY_TIMEOUT,
+                    }
+                },
+            )
         else:
             response = JSONResponse(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -277,10 +351,12 @@ class CommitAwareStreamingResponse(Response):
 
     @staticmethod
     def _committed_error_chunk(error: Exception) -> bytes:
+        if (chunk := render_sse_error_chunk(error)) is not None:
+            return chunk
         if isinstance(error, UpstreamHTTPError) and error.body:
             try:
                 payload = json.loads(error.body)
-                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+                encoded = json.dumps(payload, separators=(",", ":")).encode()
                 return b"data: " + encoded + b"\n\n"
             except (json.JSONDecodeError, UnicodeDecodeError):
                 pass
@@ -288,6 +364,10 @@ class CommitAwareStreamingResponse(Response):
         if isinstance(error, UpstreamHTTPError):
             code = error.status_code
         elif isinstance(error, httpx.TimeoutException):
+            code = status.HTTP_504_GATEWAY_TIMEOUT
+        elif isinstance(error, TimeoutError) or (
+            isinstance(error, cancel_error.RequestCancelledError) and error.reason == cancel_error.INFER_TIMEOUT
+        ):
             code = status.HTTP_504_GATEWAY_TIMEOUT
         elif isinstance(error, httpx.RequestError):
             code = status.HTTP_502_BAD_GATEWAY
@@ -308,7 +388,7 @@ class CommitAwareStreamingResponse(Response):
                 "code": code,
             }
         }
-        return f"data: {json.dumps(payload, ensure_ascii=False, separators=(',', ':'))}\n\n".encode()
+        return f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode()
 
     async def _finish(self, send: Send) -> None:
         if self._finished:

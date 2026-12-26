@@ -27,7 +27,9 @@ from motor.common.resources.instance import (
 from motor.common.resources import EventType
 from motor.common.utils.singleton import ThreadSafeSingleton
 from motor.config.controller import ControllerConfig
+from motor.controller.core import ObserverEvent
 from motor.controller.core.event_pusher import EventPusher
+from motor.controller.fault_tolerance.engine_recovery.runtime import FtPhase, FtRuntime, get_ft_runtime_store
 
 
 # Helper functions
@@ -91,20 +93,20 @@ def test_config():
     d_parallel_config = ParallelConfig(dp_size=dp * 4, tp_size=tp // 2)
 
     return {
-        'dp': dp,
-        'tp': tp,
-        'p_role': p_role,
-        'd_role': d_role,
-        'pod_ips': pod_ips,
-        'p_parallel_config': p_parallel_config,
-        'd_parallel_config': d_parallel_config,
+        "dp": dp,
+        "tp": tp,
+        "p_role": p_role,
+        "d_role": d_role,
+        "pod_ips": pod_ips,
+        "p_parallel_config": p_parallel_config,
+        "d_parallel_config": d_parallel_config,
     }
 
 
 @pytest.fixture(autouse=True)
 def mock_etcd_client():
     """Mock EtcdClient to avoid real ETCD operations in tests"""
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.persist_data.return_value = True
         mock_client.restore_data.return_value = None
@@ -116,7 +118,7 @@ def mock_etcd_client():
 def setup_test_environment():
     """Setup and teardown for each test"""
     # Clear singleton instance before each test
-    if hasattr(ThreadSafeSingleton, '_instances') and InstanceManager in ThreadSafeSingleton._instances:
+    if hasattr(ThreadSafeSingleton, "_instances") and InstanceManager in ThreadSafeSingleton._instances:
         try:
             ThreadSafeSingleton._instances[InstanceManager].stop()
         except Exception:
@@ -130,15 +132,15 @@ def instance_manager(test_config):
     instance_manager = create_instance_manager_with_config()
 
     # Extract pod_ips for cleaner code
-    pod_ips = test_config['pod_ips']
+    pod_ips = test_config["pod_ips"]
     # p0
     instance_manager.add_instance(
         Instance(
             job_name="prefill-0",
             model_name="test_model",
             id=0,
-            role=test_config['p_role'],
-            parallel_config=test_config['p_parallel_config'],
+            role=test_config["p_role"],
+            parallel_config=test_config["p_parallel_config"],
             node_mgrs=[
                 NodeManagerInfo(pod_ip=pod_ips[0], host_ip=pod_ips[0], port="8080"),
                 NodeManagerInfo(pod_ip=pod_ips[1], host_ip=pod_ips[1], port="8080"),
@@ -155,8 +157,8 @@ def instance_manager(test_config):
             job_name="prefill-1",
             model_name="test_model",
             id=1,
-            role=test_config['p_role'],
-            parallel_config=test_config['p_parallel_config'],
+            role=test_config["p_role"],
+            parallel_config=test_config["p_parallel_config"],
             node_mgrs=[
                 NodeManagerInfo(pod_ip=pod_ips[2], host_ip=pod_ips[2], port="8080"),
                 NodeManagerInfo(pod_ip=pod_ips[3], host_ip=pod_ips[3], port="8080"),
@@ -172,8 +174,8 @@ def instance_manager(test_config):
         job_name="decode-0",
         model_name="test_model",
         id=2,
-        role=test_config['d_role'],
-        parallel_config=test_config['d_parallel_config'],
+        role=test_config["d_role"],
+        parallel_config=test_config["d_parallel_config"],
         node_mgrs=[
             NodeManagerInfo(pod_ip=pod_ips[4], host_ip=pod_ips[4], port="8080"),
             NodeManagerInfo(pod_ip=pod_ips[5], host_ip=pod_ips[5], port="8080"),
@@ -203,7 +205,7 @@ def test_singleton_initialization():
     # First instance
     manager1 = InstanceManager()
     assert manager1 is not None
-    assert hasattr(manager1, '_initialized')
+    assert hasattr(manager1, "_initialized")
 
     # Second instance should return the same object
     manager2 = InstanceManager()
@@ -220,7 +222,7 @@ def test_initialization_with_config():
     assert manager.instance_manager_check_interval == config.instance_config.instance_manager_check_interval
 
 
-@patch('motor.controller.core.instance_manager.time.sleep')
+@patch("motor.controller.core.instance_manager.time.sleep")
 def test_start_stop_manager(mock_sleep):
     """Test starting and stopping the instance manager"""
     manager = create_instance_manager_with_config()
@@ -250,7 +252,7 @@ def test_persist_data_success():
 
 def test_persist_data_failure():
     """Test data persistence failure"""
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.persist_data.side_effect = Exception("ETCD error")
         mock_etcd_class.return_value = mock_client
@@ -264,14 +266,14 @@ def test_persist_data_failure():
 
 
 def test_restore_data_success():
-    """Test successful data restoration"""
+    """Restored ACTIVE instances are visible before observers run outside the instance lock."""
     instance_data = {
         "id": 1,
         "job_name": "test_job",
         "model_name": "test_model",
         "role": "prefill",
         "endpoints": {},
-        "status": "initial",
+        "status": "active",
         "parallel_config": None,
         "node_managers": [],
         "gathered_workload": {"active_tokens": 0},
@@ -281,7 +283,7 @@ def test_restore_data_success():
 
     mock_persistent_states = {"state": persistent_state}
 
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.restore_data.return_value = mock_persistent_states
         mock_etcd_class.return_value = mock_client
@@ -289,17 +291,27 @@ def test_restore_data_success():
         manager = create_instance_manager_with_config(enable_etcd=True)
 
         mock_event_pusher = MagicMock(spec=EventPusher)
+        visible_instance_ids = []
+
+        def observe_ready(_instance, event):
+            if event != ObserverEvent.INSTANCE_READY:
+                return
+            assert not manager.ins_lock.locked()
+            visible_instance_ids.append({instance.id for instance in manager.get_instances()})
+
+        mock_event_pusher.update.side_effect = observe_ready
         manager.attach(mock_event_pusher)
 
         result = manager.restore_data()
         assert result is True
         assert 1 in manager.instances
         mock_event_pusher.push_event.assert_called_once_with(EventType.SET)
+        assert visible_instance_ids == [{1}]
 
 
 def test_restore_data_no_data():
     """Test restoration when no data exists"""
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.restore_data.return_value = None
         mock_etcd_class.return_value = mock_client
@@ -332,7 +344,7 @@ def test_restore_data_invalid_checksum():
         )
     }
 
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.restore_data.return_value = mock_persistent_states
         mock_etcd_class.return_value = mock_client
@@ -361,8 +373,8 @@ def test_add_instance(instance_manager, test_config):
             job_name="testAllocInsGroup2",
             model_name="test_model",
             id=100,
-            role=test_config['p_role'],
-            parallel_config=ParallelConfig(dp_size=test_config['dp'], tp_size=test_config['tp'] // 2),
+            role=test_config["p_role"],
+            parallel_config=ParallelConfig(dp_size=test_config["dp"], tp_size=test_config["tp"] // 2),
         )
     )
     assert instance_manager.get_instance_num() == cur_instance_num + 1
@@ -373,8 +385,8 @@ def test_add_instance(instance_manager, test_config):
             job_name="testAllocInsGroup2",
             model_name="test_model",
             id=100,
-            role=test_config['p_role'],
-            parallel_config=ParallelConfig(dp_size=test_config['dp'], tp_size=test_config['tp'] // 2),
+            role=test_config["p_role"],
+            parallel_config=ParallelConfig(dp_size=test_config["dp"], tp_size=test_config["tp"] // 2),
         )
     )
     assert instance_manager.get_instance_num() == cur_instance_num + 1  # Should not increase
@@ -492,7 +504,7 @@ def test_get_instance_by_job_name_returns_newest_when_stale_entries_exist(instan
 
 def test_handle_heartbeat_success(instance_manager, test_config):
     """Test successful heartbeat handling"""
-    pod_ips = test_config['pod_ips']
+    pod_ips = test_config["pod_ips"]
 
     # Test normal heartbeat transition
     heartbeat_msg = get_mock_heartbeat_msg("prefill-0", 0, pod_ips[0])
@@ -503,6 +515,150 @@ def test_handle_heartbeat_success(instance_manager, test_config):
     # Verify instance status changed to INITIAL
     instance = instance_manager.get_instance(0)
     assert instance.status == InsStatus.INITIAL
+
+
+@pytest.mark.parametrize(
+    "scale_down,committed,status,accepted",
+    [
+        (False, [1], {0: EndpointStatus.NORMAL}, False),
+        (True, [], {0: EndpointStatus.NORMAL}, False),
+        (True, [1], {}, False),
+        (True, [1], {0: EndpointStatus.NORMAL}, True),
+        (True, [0, 1], {}, True),
+    ],
+)
+def test_heartbeat_subset_requires_committed_scale_down_rank(instance_manager, scale_down, committed, status, accepted):
+    store = get_ft_runtime_store()
+    store.clear()
+    instance = Instance(id=301, job_name="dp-heartbeat", model_name="model", role="decode")
+    pod_ip = "192.0.2.30"
+    instance.add_endpoints(
+        pod_ip,
+        {rank: Endpoint(id=rank, ip=pod_ip, business_port=str(8000 + rank)) for rank in range(2)},
+    )
+    instance_manager.add_instance(instance)
+    instance_manager.enable_dp_scale_down = scale_down
+    store.put(FtRuntime(instance_id=instance.id, phase=FtPhase.SCALED_DOWN_RUNNING, dead_committed=committed))
+    heartbeat = HeartbeatMsg(job_name=instance.job_name, ins_id=instance.id, ip=pod_ip, status=status)
+
+    try:
+        if accepted:
+            assert instance_manager.handle_heartbeat(heartbeat)[0] is True
+        else:
+            with pytest.raises(HTTPException):
+                instance_manager.handle_heartbeat(heartbeat)
+    finally:
+        store.clear()
+
+
+def test_heartbeat_matches_global_endpoint_id_when_pod_keys_restart_at_zero(instance_manager):
+    instance = Instance(id=302, job_name='cross-pod-heartbeat', model_name='model', role='decode')
+    first_pod_ip = '192.0.2.30'
+    second_pod_ip = '192.0.2.31'
+    instance.add_endpoints(first_pod_ip, {0: Endpoint(id=0, ip=first_pod_ip, business_port='8000')})
+    instance.add_endpoints(second_pod_ip, {0: Endpoint(id=1, ip=second_pod_ip, business_port='8000')})
+    instance_manager.add_instance(instance)
+    instance_manager.enable_dp_scale_down = False
+    heartbeat = HeartbeatMsg(
+        job_name=instance.job_name,
+        ins_id=instance.id,
+        ip=second_pod_ip,
+        status={1: EndpointStatus.NORMAL},
+    )
+
+    assert instance_manager.handle_heartbeat(heartbeat) == (True, 200)
+
+
+def test_scaled_down_state_transition_ignores_committed_abnormal_rank():
+    manager = create_instance_manager_with_config()
+    manager.enable_dp_scale_down = True
+    now = time.time()
+    instance = Instance(
+        id=302,
+        job_name="scaled-down-health",
+        model_name="model",
+        role="decode",
+        endpoints={
+            "192.0.2.30": {
+                0: Endpoint(
+                    id=0, ip="192.0.2.30", business_port="8000", status=EndpointStatus.ABNORMAL, hb_timestamp=0
+                ),
+                1: Endpoint(
+                    id=1, ip="192.0.2.30", business_port="8001", status=EndpointStatus.NORMAL, hb_timestamp=now
+                ),
+            }
+        },
+    )
+    instance.update_instance_status(InsStatus.ACTIVE)
+    store = get_ft_runtime_store()
+    store.clear()
+    store.put(FtRuntime(instance_id=instance.id, phase=FtPhase.SCALED_DOWN_RUNNING, dead_committed=[0]))
+
+    try:
+        assert manager._handle_state_transition(instance) is True
+        assert instance.status == InsStatus.ACTIVE
+    finally:
+        store.clear()
+
+
+def test_warming_up_heartbeat_records_joiner_without_instance_init():
+    """Joiner initial heartbeats update endpoint status and leave an ACTIVE instance ACTIVE."""
+    manager = create_instance_manager_with_config()
+    manager.enable_dp_scale_down = True
+    now = time.time()
+    survivor_ip = "192.0.2.40"
+    joiner_ip = "192.0.2.41"
+    instance = Instance(
+        id=309,
+        job_name="warming-joiner",
+        model_name="model",
+        role="decode",
+        endpoints={
+            survivor_ip: {
+                0: Endpoint(id=0, ip=survivor_ip, business_port="8000", status=EndpointStatus.NORMAL, hb_timestamp=now),
+                1: Endpoint(id=1, ip=survivor_ip, business_port="8001", status=EndpointStatus.NORMAL, hb_timestamp=now),
+            },
+            joiner_ip: {
+                0: Endpoint(id=2, ip=joiner_ip, business_port="8002", status=EndpointStatus.NORMAL, hb_timestamp=now),
+                1: Endpoint(id=3, ip=joiner_ip, business_port="8003", status=EndpointStatus.NORMAL, hb_timestamp=now),
+            },
+        },
+    )
+    instance.update_instance_status(InsStatus.ACTIVE)
+    manager.add_instance(instance)
+    # add_instance stamps every endpoint INITIAL. Survivors are already serving.
+    now = time.time()
+    for endpoint in instance.endpoints[survivor_ip].values():
+        endpoint.status = EndpointStatus.NORMAL
+        endpoint.hb_timestamp = now
+    store = get_ft_runtime_store()
+    store.clear()
+    store.transition(
+        instance.id,
+        phase=FtPhase.WARMING_UP,
+        original_dp_ranks=[0, 1, 2, 3],
+        serving_dp_ranks=[0, 1],
+        dead_committed=[],
+    )
+    heartbeat = HeartbeatMsg(
+        job_name=instance.job_name,
+        ins_id=instance.id,
+        ip=joiner_ip,
+        status={2: EndpointStatus.INITIAL, 3: EndpointStatus.INITIAL},
+    )
+
+    try:
+        assert manager.handle_heartbeat(heartbeat) == (True, 200)
+        joiner = instance.endpoints[joiner_ip]
+        assert joiner[0].status == EndpointStatus.INITIAL
+        assert joiner[1].status == EndpointStatus.INITIAL
+        assert instance.status == InsStatus.ACTIVE
+
+        instance.endpoints[survivor_ip][0].status = EndpointStatus.ABNORMAL
+        assert manager._handle_state_transition(instance) is True
+        assert instance.status == InsStatus.INACTIVE
+    finally:
+        store.clear()
 
 
 def test_handle_heartbeat_invalid_message(instance_manager):
@@ -531,7 +687,7 @@ def test_handle_heartbeat_nonexistent_instance():
 
 def test_state_transitions(instance_manager, test_config):
     """Test various state transitions"""
-    pod_ips = test_config['pod_ips']
+    pod_ips = test_config["pod_ips"]
     instance = instance_manager.get_instance(0)
 
     # INITIAL -> ACTIVE
@@ -655,7 +811,7 @@ def test_separate_instance(instance_manager):
     instance.update_instance_status(InsStatus.ACTIVE)
 
     # Test separating active instance - should trigger persistence
-    with patch.object(instance_manager, 'persist_data', return_value=True) as mock_persist:
+    with patch.object(instance_manager, "persist_data", return_value=True) as mock_persist:
         instance_manager.separate_instance(instance.id)
         assert instance.status == InsStatus.INACTIVE
         assert instance.id in instance_manager.forced_separated_instances
@@ -663,7 +819,7 @@ def test_separate_instance(instance_manager):
         mock_persist.assert_called_once()
 
     # Test separating already inactive instance (should not notify again or trigger persistence)
-    with patch.object(instance_manager, 'persist_data', return_value=True) as mock_persist:
+    with patch.object(instance_manager, "persist_data", return_value=True) as mock_persist:
         original_status = instance.status
         instance_manager.separate_instance(instance.id)
         assert instance.status == original_status  # Should remain INACTIVE
@@ -701,7 +857,7 @@ def test_recover_nonexistent_instance(instance_manager):
 
 def test_observer_pattern(instance_manager):
     """Test observer pattern functionality"""
-    from motor.controller.core import Observer, ObserverEvent
+    from motor.controller.core import Observer
 
     class MockObserver(Observer):
         def __init__(self):
@@ -902,7 +1058,7 @@ def test_instances_management_loop_timeout():
 
 def test_persistence_on_state_change():
     """Test automatic persistence on state changes"""
-    with patch.object(InstanceManager, 'persist_data') as mock_persist:
+    with patch.object(InstanceManager, "persist_data") as mock_persist:
         manager = create_instance_manager_with_config(enable_etcd=True)
         instance = create_test_instance(106, "test_persist", ["192.168.1.7"])
         manager.add_instance(instance)
@@ -944,7 +1100,7 @@ def test_prevent_forced_separation_reactivation():
 
 def test_update_config():
     """Test update_config method updates configuration and recreates ETCD client"""
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_etcd_class.return_value = mock_client
 
@@ -952,10 +1108,12 @@ def test_update_config():
 
         # Create new config with different ETCD settings
         new_config = ControllerConfig()
-        new_config.etcd_config.etcd_host = "new-etcd-host"
+        new_config.etcd_config.etcd_hosts = ["new-etcd-host"]
         new_config.etcd_config.etcd_port = 2380
         new_config.etcd_config.etcd_timeout = 30.0
         new_config.etcd_config.enable_etcd_persistence = True
+        new_config.fault_tolerance_config.enable_fault_tolerance = True
+        new_config.fault_tolerance_config.enable_dp_scale_down = True
 
         # Clear the mock call history to track new calls
         mock_etcd_class.reset_mock()
@@ -965,14 +1123,19 @@ def test_update_config():
 
         # Verify config was updated
         assert manager.etcd_config is new_config.etcd_config
-        assert manager.etcd_config.etcd_host == "new-etcd-host"
+        assert manager.etcd_config.etcd_hosts == ["new-etcd-host"]
         assert manager.etcd_config.etcd_port == 2380
         assert manager.etcd_config.etcd_timeout == 30.0
+        assert manager.enable_dp_scale_down is True
 
         # Verify ETCD client constructor was called with new config
         mock_etcd_class.assert_called_once_with(
             etcd_config=new_config.etcd_config, tls_config=new_config.etcd_tls_config
         )
+
+        new_config.fault_tolerance_config.enable_fault_tolerance = False
+        manager.update_config(new_config)
+        assert manager.enable_dp_scale_down is False
 
 
 # ===== Persistence and Recovery Tests =====
@@ -987,8 +1150,8 @@ def test_persist_and_restore_instance_data_success():
     manager.add_instance(instance)
 
     # Mock successful ETCD operations
-    with patch.object(manager.etcd_client, 'persist_data', return_value=True) as mock_persist:
-        with patch.object(manager.etcd_client, 'restore_data') as mock_restore:
+    with patch.object(manager.etcd_client, "persist_data", return_value=True) as mock_persist:
+        with patch.object(manager.etcd_client, "restore_data") as mock_restore:
             # Persist data
             persist_result = manager.persist_data()
             assert persist_result
@@ -1007,7 +1170,7 @@ def test_persist_and_restore_instance_data_success():
             mock_restore.return_value = mock_persistent_states
 
             # Create new manager instance for restore test
-            with patch('motor.controller.core.instance_manager.EtcdClient'):
+            with patch("motor.controller.core.instance_manager.EtcdClient"):
                 new_manager = create_instance_manager_with_config(enable_etcd=True)
 
                 # Restore data
@@ -1029,7 +1192,7 @@ def test_persist_data_with_checksum_validation():
     instance = create_test_instance(202, "test_checksum", ["192.168.1.2"])
     manager.add_instance(instance)
 
-    with patch.object(manager.etcd_client, 'persist_data', return_value=True) as mock_persist:
+    with patch.object(manager.etcd_client, "persist_data", return_value=True) as mock_persist:
         # Persist data
         result = manager.persist_data()
         assert result
@@ -1076,7 +1239,7 @@ def test_restore_data_with_invalid_checksum():
         )
     }
 
-    with patch.object(manager.etcd_client, 'restore_data', return_value=mock_persistent_states):
+    with patch.object(manager.etcd_client, "restore_data", return_value=mock_persistent_states):
         result = manager.restore_data()
 
         # Should fail because checksum validation fails
@@ -1093,7 +1256,7 @@ def test_persistence_disabled_in_config():
     manager.add_instance(instance)
 
     # Try to persist manually - should still work but not be called from state transitions
-    with patch.object(manager.etcd_client, 'persist_data', return_value=True):
+    with patch.object(manager.etcd_client, "persist_data", return_value=True):
         result = manager.persist_data()
         assert result  # persist_data always calls etcd_client.persist_data regardless of flag
 
@@ -1102,7 +1265,7 @@ def test_persist_empty_instances():
     """Test persisting when no instances exist"""
     manager = create_instance_manager_with_config(enable_etcd=True)
 
-    with patch.object(manager.etcd_client, 'persist_data', return_value=True) as mock_persist:
+    with patch.object(manager.etcd_client, "persist_data", return_value=True) as mock_persist:
         result = manager.persist_data()
         assert result
 
@@ -1120,7 +1283,7 @@ def test_restore_no_instance_data_available():
     """Test restore when no instance data is available in ETCD"""
     manager = create_instance_manager_with_config(enable_etcd=True)
 
-    with patch.object(manager.etcd_client, 'restore_data', return_value=None):
+    with patch.object(manager.etcd_client, "restore_data", return_value=None):
         result = manager.restore_data()
 
         # Should succeed with empty state
@@ -1182,7 +1345,7 @@ def test_restore_data_with_type_conversion():
 
     mock_persistent_states = {"state": persistent_state}
 
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.restore_data.return_value = mock_persistent_states
         mock_etcd_class.return_value = mock_client
@@ -1226,7 +1389,7 @@ def test_restore_data_with_invalid_enum_value():
 
     mock_persistent_states = {"state": persistent_state}
 
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.restore_data.return_value = mock_persistent_states
         mock_etcd_class.return_value = mock_client
@@ -1267,7 +1430,7 @@ def test_restore_data_with_malformed_numeric_data():
 
     mock_persistent_states = {"state": persistent_state}
 
-    with patch('motor.controller.core.instance_manager.EtcdClient') as mock_etcd_class:
+    with patch("motor.controller.core.instance_manager.EtcdClient") as mock_etcd_class:
         mock_client = MagicMock()
         mock_client.restore_data.return_value = mock_persistent_states
         mock_etcd_class.return_value = mock_client
@@ -1377,3 +1540,189 @@ def test_partial_loss_dispatches_stop_with_dedup(instance_manager):
         # a new loss episode dispatches again
         manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT, instance)
         assert mock_client_cls.stop.call_count == 2
+
+
+def test_partial_loss_is_deferred_during_scale_down_transaction():
+    manager = create_instance_manager_with_config()
+    manager.enable_fault_tolerance = True
+    manager.enable_dp_scale_down = True
+    instance = create_test_instance(306, "test_ft_transaction", ["192.168.1.1", "192.168.1.2"])
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    store = get_ft_runtime_store()
+    store.clear()
+    store.transition(instance.id, phase=FtPhase.SCALING_DOWN)
+
+    try:
+        with (
+            patch.object(manager, "_check_node_managers_status") as check_status,
+            patch("motor.controller.core.instance_manager.NodeManagerApiClient") as mock_client_cls,
+        ):
+            manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT, instance)
+
+        assert instance.status == InsStatus.ACTIVE
+        check_status.assert_not_called()
+        mock_client_cls.stop.assert_not_called()
+    finally:
+        store.clear()
+
+
+@pytest.mark.parametrize("fast_recovery_only", [False, True])
+def test_abnormal_heartbeat_is_deferred_while_collecting_engine_ft_status(fast_recovery_only):
+    manager = create_instance_manager_with_config()
+    manager.enable_fault_tolerance = True
+    manager.enable_dp_scale_down = not fast_recovery_only
+    manager.enable_fast_recovery = fast_recovery_only
+    instance = create_test_instance(308, "test_ft_collection", ["192.168.1.1"])
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    next(iter(instance.get_all_endpoints())).status = EndpointStatus.ABNORMAL
+    store = get_ft_runtime_store()
+    store.clear()
+    store.transition(instance.id, phase=FtPhase.WAITING_ENGINE_FAULT, recovery_paused=fast_recovery_only)
+
+    try:
+        assert manager._handle_state_transition(instance) is True
+        assert instance.status == InsStatus.ACTIVE
+    finally:
+        store.clear()
+
+
+def test_scaled_down_heartbeat_ignores_only_committed_ranks():
+    from motor.controller.fault_tolerance.engine_recovery.serving import ServingOverlay
+
+    manager = create_instance_manager_with_config()
+    manager.enable_fault_tolerance = True
+    manager.enable_dp_scale_down = True
+    now = time.time()
+    instance = Instance(
+        id=307,
+        job_name="test_effective_topology",
+        model_name="test_model",
+        role="decode",
+        parallel_config=ParallelConfig(dp_size=2),
+        endpoints={
+            "192.168.1.1": {
+                0: Endpoint(id=0, ip="192.168.1.1", business_port="8000", hb_timestamp=now),
+            },
+            "192.168.1.2": {
+                1: Endpoint(id=1, ip="192.168.1.2", business_port="8001", hb_timestamp=0),
+            },
+        },
+    )
+    manager.add_instance(instance)
+    instance.endpoints["192.168.1.2"][1].hb_timestamp = 0
+    instance.update_instance_status(InsStatus.ACTIVE)
+    store = get_ft_runtime_store()
+    store.clear()
+    store.transition(instance.id, phase=FtPhase.SCALED_DOWN_RUNNING, dead_committed=[1])
+
+    try:
+        assert manager._is_effective_heartbeat_complete(instance) is True
+        instance.endpoints["192.168.1.1"][0].hb_timestamp = 0
+        assert manager._is_effective_heartbeat_complete(instance) is False
+        instance.status = InsStatus.INACTIVE
+        instance.recovery_paused = True
+        with patch.object(manager, "notify"):
+            assert manager.handle_heartbeat(get_mock_heartbeat_msg(instance.job_name, instance.id, "192.168.1.1"))[0]
+        assert instance.status == InsStatus.ACTIVE
+        projected = ServingOverlay.project(instance)
+        assert not projected.recovery_paused
+        assert [endpoint.id for endpoint in projected.get_all_endpoints(True)] == [0]
+    finally:
+        store.clear()
+
+
+def test_scaled_down_instance_does_not_use_legacy_survivor_shutdown():
+    manager = create_instance_manager_with_config()
+    manager.enable_fault_tolerance = True
+    manager.enable_dp_scale_down = True
+    instance = create_test_instance(308, "test_ft_survivor", ["192.168.1.1", "192.168.1.2"])
+    reachable = [MagicMock(pod_ip="192.168.1.2", port="8080")]
+    store = get_ft_runtime_store()
+    store.clear()
+    store.transition(instance.id, phase=FtPhase.SCALED_DOWN_RUNNING, dead_committed=[1])
+
+    try:
+        with patch("motor.controller.core.instance_manager.NodeManagerApiClient") as mock_client_cls:
+            manager._dispatch_partial_loss_shutdown(instance, reachable)
+        mock_client_cls.stop.assert_not_called()
+    finally:
+        store.clear()
+
+
+def test_disabled_dp_scale_down_bypasses_all_partial_loss_runtime_hooks():
+    manager = create_instance_manager_with_config()
+    manager.enable_fault_tolerance = True
+    manager.enable_dp_scale_down = False
+    instance = create_test_instance(309, "test_baseline", ["192.168.1.1"])
+    reachable = [MagicMock(pod_ip="192.168.1.1", port="8080")]
+
+    with (
+        patch("motor.controller.core.instance_manager.partial_loss_policy") as policy,
+        patch.object(manager, "_check_node_managers_status", return_value=(True, reachable)),
+        patch("motor.controller.core.instance_manager.NodeManagerApiClient") as mock_client_cls,
+    ):
+        manager._is_effective_heartbeat_complete(instance)
+        manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT, instance)
+
+    policy.assert_not_called()
+    mock_client_cls.stop.assert_called_once_with(reachable[0])
+
+
+@pytest.mark.parametrize("fast_only", [False, True])
+def test_abnormal_before_ft_pauses_previously_ready_instance_without_forced_isolation(fast_only):
+    manager = create_instance_manager_with_config()
+    manager.enable_dp_scale_down = not fast_only
+    manager.enable_fast_recovery = fast_only
+    instance = create_test_instance(992, "pause-before-ft", ["10.0.0.1"])
+    instance.status = InsStatus.ACTIVE
+    instance.ft_capability.enabled = True
+    manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_ABNORMAL, instance)
+    assert instance.status == InsStatus.INACTIVE
+    assert instance.recovery_paused
+    assert not instance.cancel_inflight
+    assert instance.id not in manager.forced_separated_instances
+
+
+def test_heartbeat_only_pause_self_clear_does_not_leave_instance_blocked():
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(993, "self-clear-pause", ["10.0.0.1"])
+    instance.status = InsStatus.INACTIVE
+    instance.recovery_paused = True
+    manager._handle_active(InsStatus.INACTIVE, InsConditionEvent.INSTANCE_NORMAL, instance)
+    assert not instance.recovery_paused
+
+
+def test_forced_separation_of_already_inactive_recovery_still_notifies_del():
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(994, "isolate-paused", ["10.0.0.1"])
+    instance.status = InsStatus.INACTIVE
+    instance.recovery_paused = True
+    manager.add_instance(instance)
+    with patch.object(manager, "notify") as notify:
+        manager.separate_instance(instance.id)
+    assert instance.id in manager.forced_separated_instances
+    assert not instance.recovery_paused
+    notify.assert_called_once()
+    assert notify.call_args.args[1] == ObserverEvent.INSTANCE_SEPARATED
+
+
+def test_pause_instance_and_remove_instance_notify_observers():
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(995, "pd-switch-target", ["10.0.0.1"])
+    instance.status = InsStatus.ACTIVE
+    manager.add_instance(instance)
+
+    with patch.object(manager, "notify") as notify:
+        assert manager.pause_instance(instance.id) is True
+        assert instance.status == InsStatus.PAUSED
+        assert notify.call_args.args[1] == ObserverEvent.INSTANCE_PAUSED
+
+        assert manager.remove_instance(instance.id) is True
+        assert instance.status == InsStatus.DELETED
+        assert manager.get_instance(instance.id) is None
+        assert notify.call_args.args[1] == ObserverEvent.INSTANCE_REMOVED
+
+    assert manager.pause_instance(99999) is False
+    assert manager.remove_instance(99999) is False

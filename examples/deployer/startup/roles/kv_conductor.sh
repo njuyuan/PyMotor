@@ -11,19 +11,5 @@
 
 set_kv_conductor_env
 
-KV_CONDUCTOR_PORT=${KV_CONDUCTOR_PORT:-13333}
-KV_CONDUCTOR_HOST=${KV_CONDUCTOR_HOST:-0.0.0.0}
-
-# If KV_CONDUCTOR_PORT is a full URL (e.g. "tcp://10.98.27.88:13333"),
-# extract just the trailing port number for the --port argument.
-if [[ "$KV_CONDUCTOR_PORT" == *":"* ]]; then
-    KV_CONDUCTOR_PORT="${KV_CONDUCTOR_PORT##*:}"
-fi
-
-echo "Starting KV Conductor on ${KV_CONDUCTOR_HOST}:${KV_CONDUCTOR_PORT}"
-
-# kv-conductor is bundled inside the motor Python package.
-# RUST_LOG can be set via env to control tracing verbosity (default: info).
-exec python -m motor.kv_conductor \
-    --host "$KV_CONDUCTOR_HOST" \
-    --port "$KV_CONDUCTOR_PORT"
+build_kv_conductor_args || exit 2
+exec "${motor_launch[@]}" python -m motor.kv_conductor "${kv_conductor_args[@]}"

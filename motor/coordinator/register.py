@@ -20,6 +20,10 @@ Default action is ``set`` (replace the whole instance list). ``add`` / ``del``
 are incremental. ``list`` queries currently registered instances.
 Instance ids are derived from role + the complete endpoint group so the same
 group can be added and deleted without remembering numeric ids.
+
+SGLang engines are registered with ``--engine-type sglang`` plus one
+``--bootstrap-port`` per ``--prefill`` group (the engine's
+``disaggregation-bootstrap-port``).
 """
 
 from __future__ import annotations
@@ -31,7 +35,11 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from ipaddress import ip_address
 from pathlib import Path
+
+from motor.common.resources.dispatch import DispatchPlan
+from motor.common.utils.net import format_address, split_address
 
 DEFAULT_BASE_URL = "http://127.0.0.1"
 DEFAULT_MGMT_PORT = 1026
@@ -44,7 +52,7 @@ ACTIONS = ("set", "add", "del", "list")
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Register native vLLM P/D instances to a standalone Motor Coordinator.",
+        description="Register native vLLM/SGLang P/D instances to a standalone Motor Coordinator.",
     )
     parser.add_argument(
         "action",
@@ -66,6 +74,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=[],
         metavar="IP:PORT[,IP:PORT...]",
         help="One decode instance per flag; same grouping rule as --prefill.",
+    )
+    parser.add_argument(
+        "--kv-events-port",
+        action="append",
+        type=int,
+        default=[],
+        metavar="PORT",
+        help=(
+            "KV-events base port for one instance group. Repeat once per --prefill group (prefill-only), "
+            "or once per (--prefill + --decode) group (all --prefill groups first, then --decode groups; "
+            "when both --prefill and --decode are passed, configuring --decode requires providing ports "
+            "for all --prefill groups first); group DPs use PORT + endpoint id."
+        ),
+    )
+    parser.add_argument(
+        "--kv-replay-port",
+        action="append",
+        type=int,
+        default=[],
+        metavar="PORT",
+        help=(
+            "KV-replay base port for one instance group. Repeat once per --prefill group (prefill-only), "
+            "or once per (--prefill + --decode) group (all --prefill groups first, then --decode groups; "
+            "when both --prefill and --decode are passed, configuring --decode requires providing ports "
+            "for all --prefill groups first); group DPs use PORT + endpoint id."
+        ),
+    )
+    parser.add_argument(
+        "--bootstrap-port",
+        action="append",
+        type=int,
+        default=[],
+        metavar="PORT",
+        help=(
+            "SGLang PD bootstrap rendezvous port for one prefill instance group (sglang only). "
+            "Repeat once per --prefill group, in --prefill order; shared by every DP of the group. "
+            "Required by set/add with sglang prefill; del by endpoints must repeat the registered port."
+        ),
     )
     parser.add_argument(
         "--id",
@@ -98,27 +144,77 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Registered model name. Default: queried from the first reachable "
         "engine's /v1/models (requires exactly one served model).",
     )
-    parser.add_argument("--engine-type", default="vllm", help="Engine family registered on instances (default: vllm).")
+    parser.add_argument(
+        "--engine-type",
+        default="vllm",
+        help="Engine family registered on instances: vllm (default) or sglang. "
+        "sglang additionally requires --bootstrap-port for every --prefill group.",
+    )
     parser.add_argument(
         "--timeout", type=int, default=60, help="Seconds to wait for Coordinator liveness (default: 60)."
     )
     parser.add_argument(
         "--no-health-check", action="store_true", help="Skip probing each endpoint's /v1/models before add/set."
     )
+    parser.add_argument(
+        "--dispatch-capability",
+        choices=(DispatchPlan.CONCURRENT_ENGINE_SYNC.value, DispatchPlan.PREFILL_HANDOFF_DECODE.value),
+        help="Declare the dispatch mode of every vLLM instance in this set/add operation.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print the instances JSON without POSTing.")
     args = parser.parse_args(argv)
+    if args.dispatch_capability and args.action not in ("set", "add"):
+        parser.error("--dispatch-capability requires set or add")
     has_groups = bool(args.prefill or args.decode)
     if args.action == "list":
-        if has_groups or args.ids:
-            parser.error("list does not take --prefill / --decode / --id")
+        if has_groups or args.ids or args.kv_events_port or args.kv_replay_port or args.bootstrap_port:
+            parser.error(
+                "list does not take --prefill / --decode / --id / --kv-events-port / --kv-replay-port / --bootstrap-port"
+            )
         return args
     if args.action == "del":
+        if args.kv_events_port or args.kv_replay_port:
+            parser.error("--kv-events-port and --kv-replay-port are only valid with set/add")
         if not has_groups and not args.ids:
             parser.error("del requires --prefill/--decode and/or --id")
     elif not has_groups:
         parser.error("at least one --prefill or --decode endpoint is required")
     elif args.ids:
         parser.error("--id is only valid with del")
+    total_groups = len(args.prefill) + len(args.decode)
+    expected_desc = (
+        f"{len(args.prefill)} (--prefill only) or {total_groups} (--prefill + --decode)"
+        if args.prefill and args.decode
+        else str(total_groups)
+    )
+    if args.kv_events_port and len(args.kv_events_port) not in (len(args.prefill), total_groups):
+        parser.error(
+            f"repeat --kv-events-port once per --prefill group or once per (--prefill + --decode) group "
+            f"(got {len(args.kv_events_port)}, expected {expected_desc})"
+        )
+    if any(port < 1 or port > 65535 for port in args.kv_events_port):
+        parser.error("--kv-events-port must be in range 1-65535")
+    if args.kv_replay_port and len(args.kv_replay_port) not in (len(args.prefill), total_groups):
+        parser.error(
+            f"repeat --kv-replay-port once per --prefill group or once per (--prefill + --decode) group "
+            f"(got {len(args.kv_replay_port)}, expected {expected_desc})"
+        )
+    if any(port < 1 or port > 65535 for port in args.kv_replay_port):
+        parser.error("--kv-replay-port must be in range 1-65535")
+    if args.bootstrap_port and len(args.bootstrap_port) != len(args.prefill):
+        parser.error("repeat --bootstrap-port exactly once per --prefill instance group")
+    if any(port < 1 or port > 65535 for port in args.bootstrap_port):
+        parser.error("--bootstrap-port must be in range 1-65535")
+    engine_type = (args.engine_type or "").strip().lower()
+    if engine_type not in ("vllm", "sglang"):
+        parser.error(f"--engine-type must be one of: vllm, sglang; got {args.engine_type!r}")
+    if args.dispatch_capability and engine_type != "vllm":
+        parser.error("--dispatch-capability requires --engine-type vllm")
+    args.engine_type = engine_type
+    if engine_type != "sglang" and args.bootstrap_port:
+        parser.error("--bootstrap-port is only valid with --engine-type sglang")
+    if engine_type == "sglang" and args.action in ("set", "add") and args.prefill and not args.bootstrap_port:
+        parser.error("--engine-type sglang requires --bootstrap-port for every --prefill instance group")
     return args
 
 
@@ -168,8 +264,8 @@ def mgmt_json(
 
 def parse_endpoint(raw: str) -> tuple[str, str]:
     raw = raw.strip()
-    ip, sep, port = raw.rpartition(":")
-    if not sep or not ip or not port.isdigit():
+    ip, port = split_address(raw)
+    if not ip or not port or not port.isdigit():
         sys.exit(f"ERROR: invalid endpoint '{raw}', expected IP:PORT")
     return ip, port
 
@@ -202,7 +298,7 @@ def iter_engine_endpoints(args: argparse.Namespace) -> list[tuple[str, str]]:
 
 
 def fetch_engine_model_ids(ip: str, port: str) -> tuple[str, list[str]]:
-    url = f"http://{ip}:{port}/v1/models"
+    url = f"http://{format_address(ip, port)}/v1/models"
     _, body = http_json("GET", url, timeout=HEALTH_TIMEOUT_SEC)
     payload = json.loads(body)
     model_ids = [m.get("id") for m in payload.get("data", []) if m.get("id")]
@@ -232,7 +328,7 @@ def probe_endpoint(ip: str, port: str, model_name: str) -> bool:
     try:
         url, model_ids = fetch_engine_model_ids(ip, port)
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        print(f"WARN: http://{ip}:{port}/v1/models unreachable ({exc})", file=sys.stderr)
+        print(f"WARN: http://{format_address(ip, port)}/v1/models unreachable ({exc})", file=sys.stderr)
         return False
     if not model_ids:
         print(f"WARN: {url} returned no models", file=sys.stderr)
@@ -243,31 +339,82 @@ def probe_endpoint(ip: str, port: str, model_name: str) -> bool:
     return True
 
 
-def build_endpoints(group: str, model_name: str | None, probe: bool) -> dict[str, dict[int, dict]]:
+def build_endpoints(
+    group: str,
+    model_name: str | None,
+    probe: bool,
+    kv_events_base_port: int | None = None,
+    kv_replay_base_port: int | None = None,
+    bootstrap_port: int | None = None,
+) -> dict[str, dict[int, dict]]:
     by_ip: dict[str, dict[int, dict]] = {}
-    for ep_id, (ip, port) in enumerate(parse_endpoint_group(group)):
+    parsed_endpoints = parse_endpoint_group(group)
+    if kv_events_base_port is not None and kv_events_base_port + len(parsed_endpoints) - 1 > 65535:
+        sys.exit(
+            f"ERROR: KV-events port range for group '{group}' exceeds 65535: "
+            f"{kv_events_base_port}+{len(parsed_endpoints) - 1}"
+        )
+    if kv_replay_base_port is not None and kv_replay_base_port + len(parsed_endpoints) - 1 > 65535:
+        sys.exit(
+            f"ERROR: KV-replay port range for group '{group}' exceeds 65535: "
+            f"{kv_replay_base_port}+{len(parsed_endpoints) - 1}"
+        )
+    for ep_id, (ip, port) in enumerate(parsed_endpoints):
         if probe and model_name is not None and not probe_endpoint(ip, port, model_name):
             sys.exit(
                 f"ERROR: probe failed for {ip}:{port} in group '{group}'; "
                 "refusing incomplete instance. Pass --no-health-check to skip probes."
             )
-        by_ip.setdefault(ip, {})[ep_id] = {
+        endpoint = {
             "id": ep_id,
             "ip": ip,
             "business_port": port,
             "status": "normal",
             "headless": False,
         }
+        if kv_events_base_port is not None:
+            endpoint["kv_events_port"] = kv_events_base_port + ep_id
+        if kv_replay_base_port is not None:
+            endpoint["kv_replay_port"] = kv_replay_base_port + ep_id
+        if bootstrap_port is not None:
+            endpoint["bootstrap_port"] = bootstrap_port
+        by_ip.setdefault(ip, {})[ep_id] = endpoint
     return by_ip
 
 
 def build_instances(args: argparse.Namespace, model_name: str | None) -> list[dict]:
     instances: list[dict] = []
     probe = args.action != "del" and not args.no_health_check
+    # Normalize the engine family once so the submitted payload (and the coordinator
+    # instance pool) always carries the canonical lowercase value, matching the
+    # external JSON protocol which lowercases engine_type in to_internal().
+    engine_type = (getattr(args, "engine_type", "") or "vllm").strip().lower() or "vllm"
+    dispatch_capability = getattr(args, "dispatch_capability", None)
+    total_groups = len(args.prefill) + len(args.decode)
+    kv_events_ports = getattr(args, "kv_events_port", [])
+    if kv_events_ports and len(kv_events_ports) not in (len(args.prefill), total_groups):
+        sys.exit("ERROR: repeat --kv-events-port once per --prefill group or once per (--prefill + --decode) group")
+    kv_replay_ports = getattr(args, "kv_replay_port", [])
+    if kv_replay_ports and len(kv_replay_ports) not in (len(args.prefill), total_groups):
+        sys.exit("ERROR: repeat --kv-replay-port once per --prefill group or once per (--prefill + --decode) group")
+    bootstrap_ports = getattr(args, "bootstrap_port", [])
+    if bootstrap_ports and len(bootstrap_ports) != len(args.prefill):
+        sys.exit("ERROR: repeat --bootstrap-port exactly once per --prefill instance group")
+    prefill_count = len(args.prefill)
     for role, groups in (("prefill", args.prefill), ("decode", args.decode)):
-        for group in groups:
+        for group_index, group in enumerate(groups):
+            port_idx = group_index if role == "prefill" else prefill_count + group_index
+            kv_events_base_port = kv_events_ports[port_idx] if port_idx < len(kv_events_ports) else None
+            if kv_events_base_port is not None and not 1 <= kv_events_base_port <= 65535:
+                sys.exit("ERROR: --kv-events-port must be in range 1-65535")
+            kv_replay_base_port = kv_replay_ports[port_idx] if port_idx < len(kv_replay_ports) else None
+            if kv_replay_base_port is not None and not 1 <= kv_replay_base_port <= 65535:
+                sys.exit("ERROR: --kv-replay-port must be in range 1-65535")
+            bootstrap_port = bootstrap_ports[group_index] if bootstrap_ports and role == "prefill" else None
+            if bootstrap_port is not None and not 1 <= bootstrap_port <= 65535:
+                sys.exit("ERROR: --bootstrap-port must be in range 1-65535")
             ip, port = first_endpoint(group)
-            by_ip = build_endpoints(group, model_name, probe)
+            by_ip = build_endpoints(group, model_name, probe, kv_events_base_port, kv_replay_base_port, bootstrap_port)
             if not by_ip:
                 print(
                     f"WARN: no endpoint in group '{group}' ({role}); instance skipped",
@@ -275,18 +422,19 @@ def build_instances(args: argparse.Namespace, model_name: str | None) -> list[di
                 )
                 continue
             name = model_name or "unknown"
-            instances.append(
-                {
-                    "job_name": f"{name}-{role}-{ip}-{port}",
-                    "model_name": name,
-                    "engine_type": args.engine_type,
-                    "id": derive_instance_id(role, group),
-                    "role": role,
-                    "status": "active",
-                    "enable_multi_endpoints": True,
-                    "endpoints": by_ip,
-                }
-            )
+            instance = {
+                "job_name": f"{name}-{role}-{ip}-{port}",
+                "model_name": name,
+                "engine_type": engine_type,
+                "id": derive_instance_id(role, group),
+                "role": role,
+                "status": "active",
+                "enable_multi_endpoints": True,
+                "endpoints": by_ip,
+            }
+            if dispatch_capability:
+                instance["dispatch_capabilities"] = [dispatch_capability]
+            instances.append(instance)
     for instance_id in args.ids:
         # These schema placeholders make --dry-run self-contained. Before a live
         # deletion, _prepare_instances_for_refresh replaces them with the identity
@@ -344,6 +492,10 @@ def _print_instance_list(mgmt_url: str, headers: dict[str, str]) -> None:
 
 def _fetch_registered_instances(mgmt_url: str, headers: dict[str, str]) -> list[dict]:
     _, body = mgmt_json("GET", f"{mgmt_url}/instances", headers=headers)
+    return parse_registered_instances(body)
+
+
+def parse_registered_instances(body: str) -> list[dict]:
     try:
         payload = json.loads(body)
         instances = payload.get("instances")
@@ -352,6 +504,14 @@ def _fetch_registered_instances(mgmt_url: str, headers: dict[str, str]) -> list[
     if not isinstance(instances, list) or not all(isinstance(instance, dict) for instance in instances):
         sys.exit("ERROR: invalid GET /instances response: 'instances' must be a list")
     return instances
+
+
+def _normalize_host(host: str) -> str:
+    """Return a canonical host for endpoint matching (brackets removed, IPv6 compressed)."""
+    try:
+        return ip_address(host).compressed
+    except ValueError:
+        return host
 
 
 def _endpoint_signature(instance: dict) -> tuple[tuple[str, str, bool], ...]:
@@ -372,13 +532,69 @@ def _endpoint_signature(instance: dict) -> tuple[tuple[str, str, bool], ...]:
     return tuple(
         sorted(
             (
-                str(endpoint.get("ip", "")),
+                _normalize_host(str(endpoint.get("ip", ""))),
                 str(endpoint.get("business_port", "")),
                 bool(endpoint.get("headless", False)),
             )
             for endpoint in raw_endpoints
         )
     )
+
+
+def _iter_endpoint_dicts(instance: dict) -> list[dict]:
+    """Return endpoint dicts from either the list or the pod-nested dict layout."""
+    endpoints = instance.get("endpoints") or {}
+    if isinstance(endpoints, list):
+        return [endpoint for endpoint in endpoints if isinstance(endpoint, dict)]
+    if isinstance(endpoints, dict):
+        return [
+            endpoint
+            for pod_endpoints in endpoints.values()
+            if isinstance(pod_endpoints, dict)
+            for endpoint in (pod_endpoints or {}).values()
+            if isinstance(endpoint, dict)
+        ]
+    return []
+
+
+def _fill_del_endpoint_metadata(instance: dict, existing: dict) -> None:
+    """Carry registered bootstrap ports into a by-endpoint del payload.
+
+    The coordinator includes bootstrap_port in the delete endpoint identity, so a
+    del-by-endpoint request must replay the registered value. Omitted values are
+    copied from GET /instances by (ip, business_port) so operators do not need to
+    repeat them; a value that contradicts the registered one is rejected early.
+    """
+    # Match endpoints by canonical host so IPv6 spellings/brackets cannot split the
+    # identity. A missing "bootstrap_port" key means an older Coordinator that does not
+    # expose the field; in that case we still replay the registered IP spelling but
+    # cannot validate or autofill the port.
+    registered = {
+        (_normalize_host(str(endpoint.get("ip", ""))), str(endpoint.get("business_port", ""))): endpoint
+        for endpoint in _iter_endpoint_dicts(existing)
+        if endpoint.get("ip")
+    }
+    if not registered:
+        return
+    for endpoint in _iter_endpoint_dicts(instance):
+        key = (_normalize_host(str(endpoint.get("ip", ""))), str(endpoint.get("business_port", "")))
+        registered_endpoint = registered.get(key)
+        if registered_endpoint is None:
+            continue
+        # Replay the registered IP spelling so the coordinator's delete identity matches.
+        endpoint["ip"] = registered_endpoint.get("ip", endpoint["ip"])
+        if "bootstrap_port" not in registered_endpoint:
+            continue
+        registered_port = registered_endpoint.get("bootstrap_port")
+        submitted_port = endpoint.get("bootstrap_port")
+        if submitted_port is None:
+            if registered_port is not None:
+                endpoint["bootstrap_port"] = registered_port
+        elif registered_port is None or submitted_port != registered_port:
+            sys.exit(
+                f"ERROR: bootstrap_port mismatch for {key[0]}:{key[1]}: registered "
+                f"{registered_port}, submitted {submitted_port}; del must replay the registered value"
+            )
 
 
 def _prepare_instances_for_refresh(action: str, instances: list[dict], registered: list[dict]) -> None:
@@ -418,6 +634,9 @@ def _prepare_instances_for_refresh(action: str, instances: list[dict], registere
             instance["id"] = existing["id"]
             instance["job_name"] = existing.get("job_name", instance["job_name"])
             instance["model_name"] = existing.get("model_name", instance["model_name"])
+            if existing.get("engine_type") is not None:
+                instance["engine_type"] = existing["engine_type"]
+            _fill_del_endpoint_metadata(instance, existing)
         return
 
     for instance in instances:
@@ -430,6 +649,20 @@ def _prepare_instances_for_refresh(action: str, instances: list[dict], registere
         same_add_identity = same_endpoint_identity and existing.get("job_name") == instance.get("job_name")
         if not same_endpoint_identity or (action == "add" and not same_add_identity):
             sys.exit(f"ERROR: instance ID {instance['id']} is already registered to a different instance")
+        if (
+            action == "set"
+            and instance.get("engine_type") == "vllm"
+            and existing.get("dispatch_capabilities")
+            and "dispatch_capabilities" not in instance
+        ):
+            instance["dispatch_capabilities"] = existing["dispatch_capabilities"]
+
+
+def submit_instances(mgmt_url: str, mgmt_headers: dict[str, str], action: str, instances: list[dict]) -> None:
+    registered = _fetch_registered_instances(mgmt_url, mgmt_headers)
+    _prepare_instances_for_refresh(action, instances, registered)
+    payload = {"event": action, "instances": instances}
+    mgmt_json("POST", f"{mgmt_url}/instances/refresh", payload, headers=mgmt_headers)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -451,10 +684,7 @@ def main(argv: list[str] | None = None) -> None:
 
     mgmt_headers = _load_mgmt_headers(args.mgmt_api_key_file)
     wait_liveness(mgmt_url, args.timeout)
-    registered = _fetch_registered_instances(mgmt_url, mgmt_headers)
-    _prepare_instances_for_refresh(args.action, instances, registered)
-    payload = {"event": args.action, "instances": instances}
-    mgmt_json("POST", f"{mgmt_url}/instances/refresh", payload, headers=mgmt_headers)
+    submit_instances(mgmt_url, mgmt_headers, args.action, instances)
     names = ", ".join(f"{i['job_name']}({i['role']}/{i['id']})" for i in instances)
     print(f"{args.action} {len(instances)} instance(s): {names}")
     _, readiness = mgmt_json("GET", f"{mgmt_url}/readiness")

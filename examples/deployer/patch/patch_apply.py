@@ -26,13 +26,29 @@ logger = logging.getLogger(__name__)
 
 # (applier script, description)
 APPLIERS = [
+    ("patch_apply_vllm_recompute.py", "vLLM 0.34.0 fault request recompute (PR #50265)"),
     ("patch_apply_shuffle_safetensors.py", "shuffle safetensors (weight loading)"),
     ("patch_apply_ascend_multi_connector.py", "AscendMultiConnector KV event proxy"),
+    ("patch_apply_ascend_store_connector.py", "AscendStoreConnector unique-union KV events"),
+    ("patch_apply_container_snapshot.py", "container snapshot"),
 ]
+
+
+def _vllm_installed() -> bool:
+    """Return True only when the vLLM package is importable in this image."""
+    try:
+        import importlib.util
+
+        return importlib.util.find_spec("vllm") is not None
+    except Exception:
+        return False
 
 
 def main() -> int:
     """Run every applier in order; return 0 when all pass or are skipped."""
+    if not _vllm_installed():
+        logger.info("Skip all patches: vLLM is not installed (SGLang / non-vLLM image)")
+        return 0
     script_dir = os.path.dirname(os.path.abspath(__file__))
     failed = 0
     for script, description in APPLIERS:

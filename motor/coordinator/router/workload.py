@@ -88,10 +88,35 @@ class WorkloadActionHandler:
 
         if action == WorkloadAction.ALLOCATION:
             allocate_workload = calculate_demand_workload(role, req_info)
+            if role == PDRole.ROLE_P:
+                # kv_cache_affinity: a cached prefix does prefill work only for its non-matching
+                # tail, so charge only the unhit (cache-missed) input instead of the full length.
+                from motor.coordinator.scheduler.policy.kv_cache_affinity import KvCacheAffinityPolicy
+
+                unhit_workload = KvCacheAffinityPolicy.unhit_prefill_workload(
+                    req_info,
+                    resource.instance.id,
+                    resource.endpoint.id,
+                )
+                if unhit_workload is not None:
+                    allocate_workload = unhit_workload
             if attempt_seq is None:
-                added = await request_mgr.add_req_workload(req_id, role, allocate_workload)
+                added = await request_mgr.add_req_workload(
+                    req_id,
+                    role,
+                    allocate_workload,
+                    instance_id=resource.instance.id,
+                    endpoint_id=resource.endpoint.id,
+                )
             else:
-                added = await request_mgr.add_req_attempt_workload(req_id, attempt_seq, role, allocate_workload)
+                added = await request_mgr.add_req_attempt_workload(
+                    req_id,
+                    attempt_seq,
+                    role,
+                    allocate_workload,
+                    instance_id=resource.instance.id,
+                    endpoint_id=resource.endpoint.id,
+                )
             if not added:
                 logger.debug(
                     "Request %s attempt %s already allocated for role %s, allocation ignored", req_id, attempt_seq, role
@@ -111,10 +136,10 @@ class WorkloadActionHandler:
                 )
                 return (None, None)
             workload_change = Workload(active_tokens=-current_workload.active_tokens)
-            # Keep the local record until the scheduler ACKs the release (finalize_release).
-            # If the RPC fails permanently or the task is cancelled mid-flight, a later
-            # re-enqueue can still recompute the full negative delta from the retained record
-            # and resend it; the scheduler dedups repeated releases by deterministic operation_id.
+            # Keep the local record until the scheduler ACKs the release (finalize_release), so a
+            # failed/cancelled RPC can recompute and resend. The caller must mark the release done
+            # atomically with the CAS ACK (before finalize_release) so this path is only reachable
+            # when the previous attempt never got an ACK -- there is no CAS-side dedup here.
 
         else:
             logger.warning("Unknown workload action: %s", action)

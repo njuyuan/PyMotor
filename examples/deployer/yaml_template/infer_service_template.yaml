@@ -135,7 +135,7 @@ spec:
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               - name: POD_NAMESPACE
                 valueFrom:
                   fieldRef:
@@ -149,6 +149,8 @@ spec:
                   memory: "4Gi"
                   cpu: "8"
               volumeMounts:
+              - name: plog-path
+                mountPath: /root/ascend/log
               - name: motor-config
                 mountPath: /mnt/configmap
               - name: coredump
@@ -156,6 +158,10 @@ spec:
               - name: mnt
                 mountPath: /mnt
             volumes:
+            - name: plog-path
+              hostPath:
+                path: /root/ascend/log
+                type: DirectoryOrCreate
             - name: motor-config
               configMap:
                 name: motor-config
@@ -184,6 +190,7 @@ spec:
           type: NodePort
       - name: mindie-motor-coordinator-mgmt
         spec:
+          publishNotReadyAddresses: true
           ports:
           - port: 1026
             protocol: TCP
@@ -268,7 +275,7 @@ spec:
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               - name: POD_NAMESPACE
                 valueFrom:
                   fieldRef:
@@ -282,6 +289,8 @@ spec:
                   memory: "128Gi"
                   cpu: "64"
               volumeMounts:
+              - name: plog-path
+                mountPath: /root/ascend/log
               - name: motor-config
                 mountPath: /mnt/configmap
               - name: coredump
@@ -289,6 +298,10 @@ spec:
               - name: mnt
                 mountPath: /mnt
             volumes:
+            - name: plog-path
+              hostPath:
+                path: /root/ascend/log
+                type: DirectoryOrCreate
             - name: motor-config
               configMap:
                 name: motor-config
@@ -326,7 +339,6 @@ spec:
             schedulerName: volcano
             nodeSelector:
               accelerator: huawei-Ascend910
-              accelerator-type: module-910b-8
             terminationGracePeriodSeconds: 30
             automountServiceAccountToken: false
             securityContext:
@@ -348,10 +360,14 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: status.hostIP
+              - name: ASCEND_ALLOCATED_DEVICES
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['huawei.com/Ascend910']
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               lifecycle:
                 preStop:
                   exec:
@@ -388,6 +404,18 @@ spec:
                 mountPath: /root/ascend/log
               - name: cache-path
                 mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
             volumes:
             - name: data
               hostPath:
@@ -402,7 +430,7 @@ spec:
             - name: dshm
               emptyDir:
                 medium: Memory
-                sizeLimit: 4Gi
+                sizeLimit: 256Gi
             - name: coredump
               hostPath:
                 path: /var/coredump
@@ -427,6 +455,21 @@ spec:
               hostPath:
                 path: /root/.cache
                 type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
 
     - name: prefill
       replicas: 4
@@ -453,7 +496,6 @@ spec:
             schedulerName: volcano
             nodeSelector:
               accelerator: huawei-Ascend910
-              accelerator-type: module-910b-8
             terminationGracePeriodSeconds: 30
             automountServiceAccountToken: false
             securityContext:
@@ -475,10 +517,14 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: status.hostIP
+              - name: ASCEND_ALLOCATED_DEVICES
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['huawei.com/Ascend910']
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               lifecycle:
                 preStop:
                   exec:
@@ -515,6 +561,18 @@ spec:
                 mountPath: /root/ascend/log
               - name: cache-path
                 mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
             volumes:
             - name: data
               hostPath:
@@ -529,7 +587,7 @@ spec:
             - name: dshm
               emptyDir:
                 medium: Memory
-                sizeLimit: 4Gi
+                sizeLimit: 256Gi
             - name: coredump
               hostPath:
                 path: /var/coredump
@@ -554,6 +612,21 @@ spec:
               hostPath:
                 path: /root/.cache
                 type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
 
     - name: decode
       replicas: 4
@@ -580,7 +653,6 @@ spec:
             schedulerName: volcano
             nodeSelector:
               accelerator: huawei-Ascend910
-              accelerator-type: module-910b-8
             terminationGracePeriodSeconds: 30
             automountServiceAccountToken: false
             securityContext:
@@ -602,10 +674,14 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: status.hostIP
+              - name: ASCEND_ALLOCATED_DEVICES
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['huawei.com/Ascend910']
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               lifecycle:
                 preStop:
                   exec:
@@ -642,6 +718,18 @@ spec:
                 mountPath: /root/ascend/log
               - name: cache-path
                 mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
             volumes:
             - name: data
               hostPath:
@@ -656,7 +744,7 @@ spec:
             - name: dshm
               emptyDir:
                 medium: Memory
-                sizeLimit: 4Gi
+                sizeLimit: 256Gi
             - name: coredump
               hostPath:
                 path: /var/coredump
@@ -681,6 +769,21 @@ spec:
               hostPath:
                 path: /root/.cache
                 type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
 
     - name: union
       replicas: 4
@@ -707,7 +810,6 @@ spec:
             schedulerName: volcano
             nodeSelector:
               accelerator: huawei-Ascend910
-              accelerator-type: module-910b-8
             terminationGracePeriodSeconds: 30
             automountServiceAccountToken: false
             securityContext:
@@ -729,10 +831,14 @@ spec:
                 valueFrom:
                   fieldRef:
                     fieldPath: status.hostIP
+              - name: ASCEND_ALLOCATED_DEVICES
+                valueFrom:
+                  fieldRef:
+                    fieldPath: metadata.annotations['huawei.com/Ascend910']
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               lifecycle:
                 preStop:
                   exec:
@@ -769,6 +875,18 @@ spec:
                 mountPath: /root/ascend/log
               - name: cache-path
                 mountPath: /root/.cache
+              - name: dcmi
+                mountPath: /usr/local/dcmi
+                readOnly: true
+              - name: npu-smi
+                mountPath: /usr/local/bin/npu-smi
+                readOnly: true
+              - name: ascend-install-info
+                mountPath: /etc/ascend_install.info
+                readOnly: true
+              - name: hccn-tool
+                mountPath: /usr/bin/hccn_tool
+                readOnly: true
             volumes:
             - name: data
               hostPath:
@@ -783,7 +901,7 @@ spec:
             - name: dshm
               emptyDir:
                 medium: Memory
-                sizeLimit: 4Gi
+                sizeLimit: 256Gi
             - name: coredump
               hostPath:
                 path: /var/coredump
@@ -808,6 +926,21 @@ spec:
               hostPath:
                 path: /root/.cache
                 type: DirectoryOrCreate
+            - name: dcmi
+              hostPath:
+                path: /usr/local/dcmi
+            - name: npu-smi
+              hostPath:
+                path: /usr/local/bin/npu-smi
+                type: File
+            - name: ascend-install-info
+              hostPath:
+                path: /etc/ascend_install.info
+                type: File
+            - name: hccn-tool
+              hostPath:
+                path: /usr/bin/hccn_tool
+                type: File
 
     - name: kv-store
       replicas: 0
@@ -838,6 +971,7 @@ spec:
       workload:
         apiVersion: apps/v1
         kind: Deployment
+      metadata: {}
       spec:
         replicas: 1
         selector:
@@ -871,10 +1005,28 @@ spec:
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               - name: ROLE
                 value: kv_store
               command: ["/bin/bash", "-c", "source /mnt/configmap/boot.sh;"]
+              startupProbe:
+                exec:
+                  command: ["bash", "-c", "$CONFIGMAP_PATH/probe.sh startup"]
+                failureThreshold: 30
+                periodSeconds: 10
+                timeoutSeconds: 3
+              livenessProbe:
+                exec:
+                  command: ["bash", "-c", "$CONFIGMAP_PATH/probe.sh liveness"]
+                periodSeconds: 10
+                timeoutSeconds: 3
+                failureThreshold: 3
+              readinessProbe:
+                exec:
+                  command: ["bash", "-c", "$CONFIGMAP_PATH/probe.sh readiness"]
+                periodSeconds: 5
+                timeoutSeconds: 3
+                failureThreshold: 2
               resources:
                 requests:
                   memory: "2Gi"
@@ -934,6 +1086,7 @@ spec:
       workload:
         apiVersion: apps/v1
         kind: Deployment
+      metadata: {}
       spec:
         replicas: 1
         selector:
@@ -967,7 +1120,7 @@ spec:
               - name: CONFIGMAP_PATH
                 value: /mnt/configmap
               - name: CONFIG_PATH
-                value: /usr/local/Ascend/pyMotor/conf
+                value: /usr/local/Ascend/Motor/conf
               - name: ROLE
                 value: kv_conductor
               command: ["/bin/bash", "-c", "source /mnt/configmap/boot.sh;"]
@@ -993,6 +1146,99 @@ spec:
             - name: mnt
               hostPath:
                 path: /mnt
+            - name: coredump
+              hostPath:
+                path: /var/coredump
+                type: DirectoryOrCreate
+    - name: ccae-reporter
+      replicas: 0
+      services:
+      - name: ccae-reporter-controller
+        spec:
+          type: ClusterIP
+          selector:
+            app: mindie-motor-controller
+          ports:
+          - name: api
+            port: 1026
+            protocol: TCP
+            targetPort: 1026
+          - name: observability
+            port: 1027
+            protocol: TCP
+            targetPort: 1027
+      - name: ccae-reporter-coordinator
+        spec:
+          type: ClusterIP
+          selector:
+            app: mindie-motor-coordinator
+          ports:
+          - name: observability
+            port: 1027
+            protocol: TCP
+            targetPort: 1027
+      workload:
+        apiVersion: apps/v1
+        kind: Deployment
+      metadata: {}
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: mindie-motor-ccae-reporter
+        template:
+          metadata:
+            labels:
+              app: mindie-motor-ccae-reporter
+              deploy-name: mindie-motor-ccae-reporter
+          spec:
+            terminationGracePeriodSeconds: 5
+            automountServiceAccountToken: false
+            securityContext:
+              fsGroup: 1001
+            containers:
+            - image: mindie:1.0.0-aarch64-800I-A2
+              imagePullPolicy: IfNotPresent
+              name: mindie-motor-ccae-reporter
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+                seccompProfile:
+                  type: Unconfined
+              env:
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: HOST_IP
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.hostIP
+              - name: CONFIGMAP_PATH
+                value: /mnt/configmap
+              - name: CONFIG_PATH
+                value: /usr/local/Ascend/Motor/conf
+              - name: ROLE
+                value: ccae_reporter
+              command: ["/bin/bash", "-c", "source /mnt/configmap/boot.sh;"]
+              resources:
+                requests:
+                  memory: "2Gi"
+                  cpu: "4"
+                limits:
+                  memory: "4Gi"
+                  cpu: "8"
+              volumeMounts:
+              - name: motor-config
+                mountPath: /mnt/configmap
+              - name: coredump
+                mountPath: /var/coredump
+            volumes:
+            - name: motor-config
+              configMap:
+                name: motor-config
+                defaultMode: 360
             - name: coredump
               hostPath:
                 path: /var/coredump

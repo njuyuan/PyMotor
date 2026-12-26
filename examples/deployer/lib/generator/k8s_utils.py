@@ -10,18 +10,26 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 
 import lib.constant as C
+from lib.prepare_utils import kubectl_from_file_args
+from lib.service_identity import (
+    configmap_name,
+    output_root,
+    retarget_service_accounts,
+    scope_rbac,
+)
 from lib.utils import (
     get_coordinator_service_name,
-    logger,
-    safe_exec_cmd,
     load_yaml,
+    logger,
     pipe_kubectl,
+    safe_exec_cmd,
 )
 
 g_controller_service = "mindie-motor-controller-service"
@@ -32,18 +40,32 @@ g_kv_store_service = "mindie-motor-kvs-master"
 g_kv_conductor_service = "kv-conductor"
 g_kv_store_enabled = False
 g_kv_store_deploy_pod = True
+# True when kv_cache_store_config.master_server_address points at a master managed outside this
+# deployment (same-cluster or external, including etcd:// / redis:// HA forms).
+g_kv_store_external = False
 g_kv_conductor_enabled = False
 g_kv_cache_store_port = C.DEFAULT_KV_CACHE_STORE_PORT
 g_kv_store_backend = C.DEFAULT_KV_STORE_BACKEND
 g_mmc_config_store_port = C.DEFAULT_MMC_CONFIG_STORE_PORT
 g_mmc_metrics_port = C.DEFAULT_MMC_METRICS_PORT
+g_mmc_drain_api_url = ""
+g_mmc_migration_enabled = False
+g_mmc_enable_scale_in_drain = False
 g_mmc_local_service_mode = ""  # 空 → 由 common.sh 按硬件默认
+g_yuanrong_etcd_address = ""
 g_engine_base_name = "mindie-server"
 g_generate_yaml_list = []
 g_user_config_path = None
 g_mf_store_service = "mf_store"
 g_mf_store_enabled = False
 g_engine_type = "vllm"
+# Opt-in: env.json AGRC protocol_desc uboe/ub_ctp/ub_rtp:device. roce:device does not.
+g_a5_host_nic_overlay = False
+# Same-host UBG only (ub_rtp:device). UBOE overlay stays on CNI (!1050 / #682).
+g_a5_ubg_host_network = False
+g_host_ipc_enabled = False
+g_engine_env_config = {}
+_DEPLOYER_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def resolve_nodeports_for_yaml_files(
@@ -68,12 +90,39 @@ def set_user_config_path(path):
     g_user_config_path = path
 
 
+def configure_pod_log_identity(pod_spec: dict) -> None:
+    """Provide a compute-unit prefix; single-container startup appends its local role/index."""
+    container_names = set()
+    for container in pod_spec.get("containers", []):
+        name = container.get("name")
+        if not isinstance(name, str) or len(name) > 63 or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]*[a-z0-9])?", name):
+            raise ValueError(f"Invalid container name {name!r}: expected a DNS label of at most 63 characters")
+        if name in container_names:
+            raise ValueError(f"Duplicate container name {name!r} in Pod")
+        container_names.add(name)
+
+    for container in pod_spec.get("containers", []):
+        environment = container.setdefault("env", [])
+        values = [
+            {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+            {"name": "COMPUTE_UNIT_LOG_SUBPATH", "value": f"$(POD_NAME)/{container['name']}"},
+        ]
+        names = {item["name"] for item in values}
+        environment[:] = [item for item in environment if item.get("name") not in names]
+        environment.extend(values)
+
+
 def build_kv_store_env_items():
     """Return KV-store env items that cannot be derived from config."""
-    items = [
-        {C.NAME: C.ENV_KVS_MASTER_SERVICE, C.VALUE: g_kv_store_service},
-        {C.NAME: C.ENV_KV_STORE_BACKEND, C.VALUE: g_kv_store_backend},
-    ]
+    items = []
+    if g_kv_store_service:
+        # Empty when an explicit HA master address is used: there is no in-cluster service
+        # whose name the engine / coordinator could append a port to.
+        items.append({C.NAME: C.ENV_KVS_MASTER_SERVICE, C.VALUE: g_kv_store_service})
+    items.append({C.NAME: C.ENV_KV_STORE_BACKEND, C.VALUE: g_kv_store_backend})
+    if g_kv_store_external:
+        # Tells the single-container bootstrap not to start a local master.
+        items.append({C.NAME: C.ENV_KV_STORE_EXTERNAL, C.VALUE: "1"})
     if g_kv_store_backend == C.MMC_STORE_BACKEND:
         # memcache C++ layer reads this env var directly at engine startup
         items.append(
@@ -86,7 +135,76 @@ def build_kv_store_env_items():
             items.append(
                 {C.NAME: C.ENV_MMC_LOCAL_SERVICE_MODE, C.VALUE: g_mmc_local_service_mode},
             )
+        if g_mmc_drain_api_url:
+            items.append({C.NAME: C.ENV_MMC_DRAIN_API_URL, C.VALUE: g_mmc_drain_api_url})
+        if g_mmc_migration_enabled:
+            items.append(
+                {C.NAME: C.ENV_MMC_ENABLE_KV_DRAIN_ON_SCALE_IN, C.VALUE: str(g_mmc_enable_scale_in_drain).lower()}
+            )
+            items.append({C.NAME: "POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}})
+    elif g_kv_store_backend == C.YUANRONG_STORE_BACKEND:
+        if g_yuanrong_etcd_address:
+            items.append({C.NAME: C.ENV_ETCD_ADDRESS, C.VALUE: g_yuanrong_etcd_address})
     return items
+
+
+def apply_scale_in_drain_grace(pod_spec, user_config):
+    if not g_kv_store_enabled or not g_mmc_enable_scale_in_drain:
+        return
+    ft = user_config[C.MOTOR_CONTROLLER_CONFIG][C.FAULT_TOLERANCE_CONFIG]
+    timeout = ft.get("kv_migration_timeout_sec", 30)
+    if type(timeout) not in (int, float) or not 1 <= timeout <= 600:
+        raise ValueError("kv_migration_timeout_sec must be in range [1, 600]")
+    # Keep the standard 30s for pause, request draining and shutdown, plus a full KV migration budget.
+    field = "terminationGracePeriodSeconds"
+    pod_spec[field] = max(pod_spec.get(field, 30), 30 + math.ceil(timeout))
+
+
+def add_scale_in_reader(manifest, user_config, namespace, controller):
+    """Give only the opted-in Controller a namespaced view of surviving engine workloads."""
+    ft = (user_config.get(C.MOTOR_CONTROLLER_CONFIG) or {}).get(C.FAULT_TOLERANCE_CONFIG) or {}
+    kv = user_config.get(C.KV_CACHE_STORE_CONFIG) or {}
+    reconfiguration = ft.get("enable_kv_migration_on_reconfiguration", ft.get("enable_hw_evacuate_migration"))
+    if ft.get("enable_kv_migration") is not True or not (
+        kv.get(C.MMC_ENABLE_KV_DRAIN_ON_SCALE_IN) is True or reconfiguration is True
+    ):
+        return
+    account = controller[C.SPEC][C.TEMPLATE][C.SPEC]["serviceAccountName"]
+    role_name = configmap_name() + "-kv-scale-in"
+    api = "rbac.authorization.k8s.io"
+    metadata = {"name": role_name, "namespace": namespace}
+    rules = [
+        {
+            "apiGroups": ["apps"],
+            "resources": ["deployments", "replicasets", "statefulsets"],
+            "verbs": ["list"],
+        }
+    ]
+    if user_config.get("scaling_policy"):
+        rules.append(
+            {
+                "apiGroups": ["mindcluster.huawei.com"],
+                "resources": ["instancesets"],
+                "verbs": ["get"],
+            }
+        )
+    manifest.extend(
+        [
+            {
+                "apiVersion": api + "/v1",
+                "kind": "Role",
+                "metadata": metadata.copy(),
+                "rules": rules,
+            },
+            {
+                "apiVersion": api + "/v1",
+                "kind": "RoleBinding",
+                "metadata": metadata.copy(),
+                "subjects": [{"kind": "ServiceAccount", "name": account, "namespace": namespace}],
+                "roleRef": {"apiGroup": api, "kind": "Role", "name": role_name},
+            },
+        ]
+    )
 
 
 def set_controller_service(service_name):
@@ -114,6 +232,11 @@ def set_kv_store_service(service_name):
     g_kv_store_service = service_name
 
 
+def set_kv_store_external(external: bool):
+    global g_kv_store_external
+    g_kv_store_external = external
+
+
 def set_kv_conductor_service(service_name):
     global g_kv_conductor_service
     g_kv_conductor_service = service_name
@@ -132,8 +255,10 @@ def set_engine_base_name(engine_name):
 def update_kv_store_enabled_flag(user_config):
     global g_kv_store_enabled
     global g_kv_store_deploy_pod
+    global g_kv_store_external
     g_kv_store_enabled = False
     g_kv_store_deploy_pod = True
+    g_kv_store_external = False
 
     engine_section = user_config.get(C.MOTOR_ENGINE_PREFILL_CONFIG) or user_config.get(C.MOTOR_ENGINE_UNION_CONFIG, {})
     kv_connector = engine_section.get(C.ENGINE_CONFIG, {}).get(C.KV_TRANSFER_CONFIG, {}).get(C.KV_CONNECTOR, "")
@@ -341,30 +466,34 @@ def _resolve_accelerator_type_from_nodes(nodes, hardware_type):
 
 
 def get_accelerator_type_from_cluster(hardware_type):
-    """Resolve accelerator-type node label value from cluster nodes via kubectl."""
+    """Resolve accelerator-type node label value from cluster nodes via kubectl.
+
+    Only A2/A3 need this label: both use accelerator=huawei-Ascend910, so
+    accelerator-type is the only thing that keeps the two product forms apart.
+    A5 nodes are selected by accelerator / huawei.com/npu.chip.name only and
+    have no accelerator-type, hence must never reach this function.
+    """
     if hardware_type in _g_accelerator_type_cache:
         return _g_accelerator_type_cache[hardware_type]
 
-    if hardware_type in C.HARDWARE_TYPE_950I_A5:
-        label_selector = f"{C.ACCELERATOR}={C.ACCELERATOR_A5},{C.ACCELERATOR_TYPE}={hardware_type}"
-        nodes = _get_cluster_nodes(label_selector)
-        if not nodes:
-            raise RuntimeError(f"No node in cluster matches {label_selector} for hardware_type={hardware_type}")
-        accelerator_type = hardware_type
-    elif hardware_type in C.HARDWARE_TYPE_A2 or hardware_type in C.HARDWARE_TYPE_A3:
-        nodes = _get_cluster_nodes(f"{C.ACCELERATOR}={C.ACCELERATOR_910}")
-        if not nodes:
-            raise RuntimeError(
-                f"No node in cluster with label {C.ACCELERATOR}={C.ACCELERATOR_910} for hardware_type={hardware_type}"
-            )
-        accelerator_type = _resolve_accelerator_type_from_nodes(nodes, hardware_type)
-    else:
+    if hardware_type in C.HARDWARE_TYPE_A5:
+        raise ValueError(
+            f"hardware_type '{hardware_type}' does not use {C.ACCELERATOR_TYPE}; it is resolved for A2/A3 only"
+        )
+    if hardware_type not in C.HARDWARE_TYPE_A2 and hardware_type not in C.HARDWARE_TYPE_A3:
         known = [
             *sorted(C.HARDWARE_TYPE_A2),
             *sorted(C.HARDWARE_TYPE_A3),
-            *C.HARDWARE_TYPE_950I_A5,
+            *sorted(C.HARDWARE_TYPE_A5),
         ]
         raise ValueError(f"Unknown hardware_type '{hardware_type}'. Supported values: {known}")
+
+    nodes = _get_cluster_nodes(f"{C.ACCELERATOR}={C.ACCELERATOR_910}")
+    if not nodes:
+        raise RuntimeError(
+            f"No node in cluster with label {C.ACCELERATOR}={C.ACCELERATOR_910} for hardware_type={hardware_type}"
+        )
+    accelerator_type = _resolve_accelerator_type_from_nodes(nodes, hardware_type)
 
     logger.info(
         "Resolved %s=%s from cluster for hardware_type=%s",
@@ -377,14 +506,14 @@ def get_accelerator_type_from_cluster(hardware_type):
 
 
 def get_baseline_config_from_configmap(job_id):
-    """Get current deployed user_config from cluster ConfigMap. Returns None if CM missing or no user_config."""
+    """Get current deployed user_config from this service's ConfigMap. None if absent."""
     try:
         out = run_cmd_get_output(
             [
                 "kubectl",
                 "get",
                 "configmap",
-                C.MOTOR_CONFIG_CONFIGMAP_NAME,
+                configmap_name(),
                 "-n",
                 job_id,
                 "-o",
@@ -397,6 +526,122 @@ def get_baseline_config_from_configmap(job_id):
         return json.loads(data[C.DATA]["user_config.json"])
     except (RuntimeError, json.JSONDecodeError, KeyError):
         return None
+
+
+def get_rbg_scaling_current(rbg: dict) -> dict:
+    """Read and verify the live RBG's Policy/HPA resources (not an atomic snapshot).
+
+    Returns exactly policy (native object or None) and hpas (role -> native HPA).
+    Missing resources differ from API/identity errors, which always propagate.
+    Callers must refresh and revalidate before writes; this function never writes.
+    """
+
+    metadata = rbg["metadata"]
+    namespace, name, uid = metadata["namespace"], metadata["name"], metadata["uid"]
+    roles = {role["name"] for role in rbg["spec"]["roles"]}
+
+    def validate(obj: dict, kind: str, api: str) -> None:
+        meta = obj["metadata"]
+        invalid_identity = (
+            (obj.get("kind") != kind)
+            or (obj.get("apiVersion") != api)
+            or (meta.get("namespace") != namespace)
+            or (not meta.get("name"))
+        )
+        if (
+            invalid_identity
+            or (not meta.get("uid"))
+            or (not meta.get("resourceVersion"))
+            or (meta.get("deletionTimestamp"))
+        ):
+            raise ValueError(f"Invalid live {kind} in RBG scaling snapshot")
+
+    validate(rbg, C.RBG_KIND, C.RBG_API_VERSION)
+    if metadata.get("labels", {}).get(C.RBG_MANAGED_LABEL) != C.RBG_MANAGED_VALUE or (
+        metadata.get("labels", {}).get(C.RBG_GROUP_LABEL) != name
+    ):
+        raise ValueError("RBG scaling snapshot requires a managed RBG")
+
+    def query(resource: str, object_name: str | None = None) -> dict | list[dict] | None:
+        args = ["kubectl", "get", resource]
+        if object_name:
+            args.extend([object_name, "--ignore-not-found=true"])
+        output = run_cmd_get_output([*args, "-n", namespace, "-o", "json"])
+        if object_name and not output:
+            return None
+        value = json.loads(output)
+        if object_name:
+            if value["metadata"]["name"] != object_name:
+                raise ValueError("Scaling snapshot query returned a different object")
+            return value
+        if not isinstance(value.get("items"), list):
+            raise TypeError("Invalid scaling snapshot list response")
+        return value["items"]
+
+    def managed_attachment(obj: dict) -> None:
+        meta = obj["metadata"]
+        labels = meta.get("labels", {})
+        owners = meta.get("ownerReferences", [])
+        if (
+            labels.get(C.RBG_MANAGED_LABEL) != C.RBG_MANAGED_VALUE
+            or labels.get(C.RBG_GROUP_LABEL) != name
+            or (
+                len(owners) != 1
+                or any(
+                    owners[0].get(key) != expected
+                    for key, expected in {
+                        "apiVersion": C.RBG_API_VERSION,
+                        "kind": C.RBG_KIND,
+                        "name": name,
+                        "uid": uid,
+                    }.items()
+                )
+            )
+        ):
+            raise ValueError("Unverified Policy/HPA ownership in scaling snapshot")
+
+    policy = query(C.RBG_POLICY_RESOURCE, name)
+    if policy is not None:
+        validate(policy, C.RBG_POLICY_KIND, C.RBG_API_VERSION)
+        managed_attachment(policy)
+    adapters = query(C.RBG_ADAPTER_RESOURCE)
+    by_name = {obj["metadata"]["name"]: obj for obj in adapters}
+    hpas = {}
+    for hpa in query(C.RBG_HPA_RESOURCE):
+        target = hpa.get("spec", {}).get("scaleTargetRef", {})
+        claims_group = hpa["metadata"].get("labels", {}).get(C.RBG_GROUP_LABEL) == name
+        if target.get("kind") != C.RBG_SCALING_ADAPTER_KIND:
+            if claims_group:
+                raise ValueError("Managed HPA does not target a ScalingAdapter")
+            continue
+        adapter = by_name.get(target.get("name"))
+        if adapter is None:
+            raise ValueError("HPA targets a missing ScalingAdapter; ownership is ambiguous")
+        reference = adapter.get("spec", {}).get("scaleTargetRef", {})
+        if reference.get("name") != name:
+            if claims_group:
+                raise ValueError("Managed HPA targets a different RBG")
+            continue
+        validate(adapter, C.RBG_SCALING_ADAPTER_KIND, C.RBG_API_VERSION)
+        if not any(
+            owner.get("apiVersion") == C.RBG_API_VERSION
+            and owner.get("kind") == C.RBG_KIND
+            and owner.get("name") == name
+            and owner.get("uid") == uid
+            for owner in adapter["metadata"].get("ownerReferences", [])
+        ):
+            raise ValueError("ScalingAdapter does not belong to the current RBG UID")
+        validate(hpa, C.RBG_HPA_KIND, C.RBG_HPA_API_VERSION)
+        managed_attachment(hpa)
+        if target.get("apiVersion") != C.RBG_API_VERSION:
+            raise ValueError("HPA target API version mismatch")
+        role = reference.get("role")
+        if role not in roles or role in hpas:
+            raise ValueError("Unknown or duplicate HPA role in scaling snapshot")
+        if target.get("name") != f"{name}-{role}":
+            raise ValueError("ScalingAdapter name must be <rbg-name>-<role-name>")
+        hpas[role] = hpa
+    return {"policy": policy, "hpas": hpas}
 
 
 def apply_configmap(create_cmd):
@@ -432,22 +677,17 @@ def extract_rbac_resources(docs):
 
 
 def set_rbac_namespace(rbac_resources, namespace):
-    """Set namespace for RBAC resources"""
-    for rbac_resource in rbac_resources:
-        if rbac_resource.get(C.KIND) == C.SERVICE_ACCOUNT:
-            rbac_resource[C.METADATA][C.NAMESPACE] = namespace
-        elif rbac_resource.get(C.KIND) == "ClusterRole":
-            rbac_resource[C.METADATA][C.NAME] = f"{rbac_resource[C.METADATA][C.NAME]}-{namespace}"
-        elif rbac_resource.get(C.KIND) == C.CLUSTER_ROLE_BINDING:
-            rbac_resource[C.METADATA][C.NAME] = f"{rbac_resource[C.METADATA][C.NAME]}-{namespace}"
-            # Update roleRef to reference the namespace-scoped ClusterRole name
-            role_ref = rbac_resource.get("roleRef")
-            if role_ref:
-                role_ref[C.NAME] = f"{role_ref[C.NAME]}-{namespace}"
-            if C.SUBJECTS in rbac_resource:
-                for subject in rbac_resource[C.SUBJECTS]:
-                    if subject.get(C.KIND) == C.SERVICE_ACCOUNT:
-                        subject[C.NAMESPACE] = namespace
+    """Scope RBAC resources to the namespace, and to the service when one is named.
+
+    Returns the ServiceAccount rename map for set_workload_service_accounts; the map is
+    empty in the compatible mode.
+    """
+    return scope_rbac(rbac_resources, namespace)
+
+
+def set_workload_service_accounts(doc, accounts):
+    """Repoint serviceAccountName at the renamed, service-owned ServiceAccount."""
+    retarget_service_accounts(doc, accounts)
 
 
 def set_services_namespace(service_list, namespace):
@@ -512,8 +752,9 @@ def _user_config_path_for_configmap(user_config=None, effective_deploy_mode=None
     config_copy = json.loads(json.dumps(user_config))
     motor_deploy = config_copy.setdefault(C.MOTOR_DEPLOY_CONFIG, {})
     motor_deploy[C.DEPLOY_MODE_CONFIG_KEY] = effective_deploy_mode
-    os.makedirs(C.OUTPUT_ROOT_PATH, exist_ok=True)
-    effective_path = os.path.join(C.OUTPUT_ROOT_PATH, ".motor_config_user_config.json")
+    out_root = output_root()
+    os.makedirs(out_root, exist_ok=True)
+    effective_path = os.path.join(out_root, ".motor_config_user_config.json")
     with open(effective_path, "w", encoding="utf-8") as f:
         json.dump(config_copy, f, indent=2)
         f.write("\n")
@@ -521,41 +762,24 @@ def _user_config_path_for_configmap(user_config=None, effective_deploy_mode=None
 
 
 def create_motor_config_configmap(job_id, user_config=None, effective_deploy_mode=None):
-    """Create or update ConfigMap motor-config with all mounted files (scripts + user_config.json)."""
+    """Create or update this service's motor-config ConfigMap (scripts + user_config.json)."""
     config_path = _user_config_path_for_configmap(user_config, effective_deploy_mode)
-    os.makedirs(C.OUTPUT_ROOT_PATH, exist_ok=True)
-    coordinator_conflict = os.path.join(C.OUTPUT_ROOT_PATH, C.NODEPORT_CONFLICT_COORDINATOR_FILE)
-    controller_conflict = os.path.join(C.OUTPUT_ROOT_PATH, C.NODEPORT_CONFLICT_CONTROLLER_FILE)
+    out_root = output_root()
+    os.makedirs(out_root, exist_ok=True)
+    coordinator_conflict = os.path.join(out_root, C.NODEPORT_CONFLICT_COORDINATOR_FILE)
+    controller_conflict = os.path.join(out_root, C.NODEPORT_CONFLICT_CONTROLLER_FILE)
     for path in (coordinator_conflict, controller_conflict):
         if not os.path.exists(path):
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write("")
+    from_file_args = list(kubectl_from_file_args(_DEPLOYER_DIR))
     apply_configmap(
         [
             "kubectl",
             "create",
             "configmap",
-            C.MOTOR_CONFIG_CONFIGMAP_NAME,
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/boot.sh",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/common.sh",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/hccl_tools.py",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/mooncake/mooncake_config.py",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/controller.sh",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/coordinator.sh",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/engine.sh",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/kv_cache_store.sh",
-            f"--from-file=kv_store_backends.mooncake.mooncake.sh=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/mooncake/mooncake.sh",
-            f"--from-file=kv_store_backends.memcache.memcache.sh=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/memcache.sh",
-            f"--from-file=kv_store_backends.memcache.memcache_meta_service.py=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/memcache_meta_service.py",
-            f"--from-file=kv_store_backends.memcache.mmc-local-inprocess.conf=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/mmc-local-inprocess.conf",
-            f"--from-file=kv_store_backends.memcache.mmc-local-standalone.conf=./{C.STARTUP_ROOT_PATH}/roles/kv_store_backends/memcache/mmc-local-standalone.conf",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/kv_conductor.sh",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/mf_store.sh",
-            f"--from-file=./{C.STARTUP_ROOT_PATH}/roles/all_combine_in_single_container.sh",
-            "--from-file=./probe/probe.sh",
-            "--from-file=./probe/probe.py",
-            "--from-file=./prestop/prestop.sh",
-            "--from-file=./prestop/prestop.py",
+            configmap_name(),
+            *from_file_args,
             f"--from-file=user_config.json={config_path}",
             f"--from-file={C.NODEPORT_CONFLICT_COORDINATOR_FILE}={coordinator_conflict}",
             f"--from-file={C.NODEPORT_CONFLICT_CONTROLLER_FILE}={controller_conflict}",
@@ -592,12 +816,16 @@ def exec_all_kubectl_multi(
         elastic_distributed_engine_deploy(deploy_config, baseline_deploy_config, out_deploy_yaml_path)
 
 
-def exec_all_kubectl_singer(deploy_config, yaml_file):
+def exec_all_kubectl_singer(deploy_config, yaml_file, user_config=None, effective_deploy_mode=None):
     """Execute kubectl commands for single container deployment."""
     job_id = deploy_config[C.CONFIG_JOB_ID]
     # Resolve NodePorts before any cluster mutation (configmap / apply).
     resolve_nodeports_for_yaml_files(deploy_config, [yaml_file])
-    create_motor_config_configmap(job_id)
+    create_motor_config_configmap(
+        job_id,
+        user_config=user_config,
+        effective_deploy_mode=effective_deploy_mode,
+    )
     safe_exec_cmd(["kubectl", "apply", "-f", yaml_file, "-n", job_id])
 
 
@@ -818,3 +1046,40 @@ def scale_engine(deploy_config, baseline_deploy_config):
     out_deploy_yaml_path = C.OUTPUT_ROOT_PATH
     create_motor_config_configmap(job_id)
     elastic_distributed_engine_deploy(deploy_config, baseline_deploy_config, out_deploy_yaml_path)
+
+
+def _merge_kv_into_metadata(metadata, kv_dict, metadata_key):
+    if not isinstance(kv_dict, dict) or not kv_dict or not isinstance(metadata, dict):
+        return
+    target = metadata.setdefault(metadata_key, {})
+    if not isinstance(target, dict):
+        target = {}
+        metadata[metadata_key] = target
+    for key, value in kv_dict.items():
+        if isinstance(key, str) and key.strip():
+            target[key] = value
+
+
+def _merge_annotations_into_metadata(metadata, annotations_dict):
+    _merge_kv_into_metadata(metadata, annotations_dict, C.ANNOTATIONS)
+
+
+def _merge_labels_into_metadata(metadata, labels_dict):
+    _merge_kv_into_metadata(metadata, labels_dict, C.LABELS)
+
+
+def apply_additional_labels_annotations_to_metadata(metadata, role_config):
+    if not isinstance(role_config, dict):
+        return
+    additional_annotations = role_config.get(C.ADDITIONAL_ANNOTATIONS)
+    _merge_annotations_into_metadata(metadata, additional_annotations)
+    additional_labels = role_config.get(C.ADDITIONAL_LABELS)
+    _merge_labels_into_metadata(metadata, additional_labels)
+
+
+def apply_additional_labels_annotations(workload, role_config):
+    if not isinstance(workload, dict):
+        return
+    apply_additional_labels_annotations_to_metadata(workload.get(C.METADATA), role_config)
+    pod_template = workload.get(C.SPEC, {}).get(C.TEMPLATE, {})
+    apply_additional_labels_annotations_to_metadata(pod_template.get(C.METADATA), role_config)

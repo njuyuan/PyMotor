@@ -7,17 +7,20 @@
 # EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
+
+from __future__ import annotations
+
 import json
 import os
 import shutil
 import subprocess
 
 import lib.constant as C
-from lib.utils import logger, load_yaml
+from lib.utils import load_yaml, logger, obtain_engine_e_instance_total, obtain_engine_instance_total
+from lib.generator.engine import build_engine_node_selector
 from lib.generator.infer_service import get_infer_role, _find_infer_service_set_doc
 from lib.generator.k8s_utils import get_accelerator_type_from_cluster, get_deploy_mode_from_config
 from lib.update_config_whitelist import collect_changed_paths
-
 
 PD_SEPARATION_DEPLOY_KEYS = {
     C.P_INSTANCES_NUM,
@@ -35,6 +38,48 @@ PD_HYBRID_REQUIRED_DEPLOY_KEYS = {
 }
 
 
+def validate_reserved_labels(user_config: dict) -> None:
+    """Reject user-defined labels that override deployer-managed labels.
+
+    The ownership labels are reserved alongside ``app``: overriding them would break which
+    service a resource belongs to.
+    """
+    if not isinstance(user_config, dict):
+        return
+
+    conflicts = []
+    for config_name, component_config in user_config.items():
+        if not isinstance(component_config, dict):
+            continue
+        additional_labels = component_config.get(C.ADDITIONAL_LABELS)
+        if not isinstance(additional_labels, dict):
+            continue
+        conflicting_labels = sorted(label for label in additional_labels if label in C.RESERVED_DEPLOYER_LABELS)
+        if conflicting_labels:
+            conflicts.append(f"{config_name}.{C.ADDITIONAL_LABELS}: {', '.join(conflicting_labels)}")
+
+    if conflicts:
+        raise ValueError(f"User-defined labels contain reserved labels: {'; '.join(conflicts)}")
+
+
+def validate_template_spec(user_config: dict) -> None:
+    """Ensure every role-level templateSpec is a JSON object."""
+    if not isinstance(user_config, dict):
+        return
+    invalid = []
+    for config_name, component_config in user_config.items():
+        if not isinstance(component_config, dict):
+            continue
+        for spec_key in (C.TEMPLATE_SPEC_SNAKE, C.TEMPLATE_SPEC):
+            template_spec = component_config.get(spec_key)
+            if template_spec is None:
+                continue
+            if not isinstance(template_spec, dict):
+                invalid.append(f"{config_name}.{spec_key}")
+    if invalid:
+        raise ValueError(f"{C.TEMPLATE_SPEC_SNAKE}/{C.TEMPLATE_SPEC} must be a JSON object: {', '.join(invalid)}")
+
+
 def resolve_config_paths(config_dir, user_config_path, env_config_path):
     if not config_dir and not user_config_path and not env_config_path:
         logger.error("No configuration provided. Please use one of the following options:")
@@ -42,9 +87,9 @@ def resolve_config_paths(config_dir, user_config_path, env_config_path):
         logger.error("  --config <file>        : Path to user_config.json (requires --env)")
         logger.error("  --env <file>           : Path to env.json (requires --config)")
         logger.error("Example:")
-        logger.error("  python deploy.py --config_dir ../infer_engines/vllm")
+        logger.error("  python deploy.py --config_dir ../../model_configs/vllm")
         logger.error(
-            "  python deploy.py --config ../infer_engines/vllm/user_config.json --env ../infer_engines/vllm/env.json"
+            "  python deploy.py --config ../../model_configs/vllm/user_config.json --env ../../model_configs/vllm/env.json"
         )
         raise ValueError("Missing required configuration. Use --config_dir or both --config and --env.")
 
@@ -153,7 +198,7 @@ def validate_pd_hybrid_infer_service_template(user_config, infer_service_templat
     """Require union role in InferServiceSet template when PD hybrid uses CRD deploy mode."""
     deploy_config = user_config.get(C.MOTOR_DEPLOY_CONFIG, {})
     deploy_mode = deploy_config.get(C.DEPLOY_MODE_CONFIG_KEY, C.DEPLOY_MODE_INFER_SERVICE_SET)
-    if deploy_mode == C.DEPLOY_MODE_MULTI_DEPLOYMENT_YAML:
+    if deploy_mode in (C.DEPLOY_MODE_MULTI_DEPLOYMENT_YAML, C.DEPLOY_MODE_RBG):
         return
     if not os.path.exists(infer_service_template_path):
         raise FileNotFoundError(
@@ -167,36 +212,20 @@ def validate_pd_hybrid_infer_service_template(user_config, infer_service_templat
         raise ValueError("PD hybrid with infer_service_set requires a 'union' role in infer_service_template.yaml.")
 
 
-def _get_pd_heterogeneous_config(deploy_config):
-    """Extract PD heterogeneous config from deploy_config, returns None if disabled."""
-    if deploy_config.get(C.ENABLE_PD_HETEROGENEOUS) is not True:
-        return None
-    label_key = deploy_config.get(C.PD_HETEROGENEOUS_LABEL_KEY, C.DEFAULT_PD_HETEROGENEOUS_LABEL_KEY)
-    prefill_value = deploy_config.get(C.PD_HETEROGENEOUS_PREFILL_LABEL_VALUE, C.DEFAULT_PD_HETEROGENEOUS_PREFILL_VALUE)
-    decode_value = deploy_config.get(C.PD_HETEROGENEOUS_DECODE_LABEL_VALUE, C.DEFAULT_PD_HETEROGENEOUS_DECODE_VALUE)
-    return {
-        "label_key": label_key,
-        "prefill_value": prefill_value,
-        "decode_value": decode_value,
-    }
-
-
 def _get_hardware_node_labels(hardware_type):
     """Extract nodeSelector labels determined by hardware_type.
 
     Returns dict of label key-value pairs. Raises ValueError for unknown types.
     """
     if hardware_type in C.HARDWARE_TYPE_A2 or hardware_type in C.HARDWARE_TYPE_A3:
+        # A2/A3 share "accelerator", so accelerator-type is required too.
         return {
             C.ACCELERATOR: C.ACCELERATOR_910,
             C.ACCELERATOR_TYPE: get_accelerator_type_from_cluster(hardware_type),
         }
-    if hardware_type in C.HARDWARE_TYPE_950I_A5:
-        return {
-            C.ACCELERATOR: C.ACCELERATOR_A5,
-            C.ACCELERATOR_TYPE: get_accelerator_type_from_cluster(hardware_type),
-        }
-    known = [*sorted(C.HARDWARE_TYPE_A2), *sorted(C.HARDWARE_TYPE_A3), *C.HARDWARE_TYPE_950I_A5]
+    if hardware_type in C.HARDWARE_TYPE_A5:
+        return {C.ACCELERATOR: C.ACCELERATOR_A5}
+    known = [*sorted(C.HARDWARE_TYPE_A2), *sorted(C.HARDWARE_TYPE_A3), *sorted(C.HARDWARE_TYPE_A5)]
     raise ValueError(f"Unknown hardware_type '{hardware_type}'. Supported values: {known}")
 
 
@@ -238,26 +267,107 @@ def _validate_node_labels_exist(labels, node_desc):
     logger.info(f"Node selector validated for {node_desc}: {labels} -> {len(nodes)} node(s) found")
 
 
-def validate_node_selectors(deploy_config):
-    """Validate that cluster nodes exist for every nodeSelector combination to be used.
-
-    Always validates base hardware labels (accelerator-type, accelerator).
-    When PD heterogeneous deployment is enabled, additionally validates the
-    combined prefill/decode labels per node type.
-    """
-    hardware_type = deploy_config.get(C.HARDWARE_TYPE)
+def validate_node_selectors(user_config):
+    """Check the configured selectors of enabled engine roles, including Encode."""
+    deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
+    hardware_type = deploy_config.get(C.HARDWARE_TYPE, C.HARDWARE_TYPE_800I_A2)
     base_labels = _get_hardware_node_labels(hardware_type)
-
-    pd_config = _get_pd_heterogeneous_config(deploy_config)
-
-    if pd_config is not None:
-        label_key = pd_config["label_key"]
-        prefill_labels = {**base_labels, label_key: pd_config["prefill_value"]}
-        decode_labels = {**base_labels, label_key: pd_config["decode_value"]}
-        _validate_node_labels_exist(prefill_labels, "prefill(P)")
-        _validate_node_labels_exist(decode_labels, "decode(D)")
-        logger.info(
-            f"PD heterogeneous node selectors validated: prefill -> {prefill_labels}, decode -> {decode_labels}"
-        )
+    encode_total = obtain_engine_e_instance_total(deploy_config)
+    prefill_or_union_total, decode_total = obtain_engine_instance_total(deploy_config, default_pd_instances=1)
+    roles = [(C.NODE_TYPE_E, "encode(E)", encode_total)]
+    if C.HYBRID_INSTANCES_NUM in deploy_config:
+        roles.append((C.NODE_TYPE_U, "union(U)", prefill_or_union_total))
     else:
-        _validate_node_labels_exist(base_labels, "engine")
+        roles += [
+            (C.NODE_TYPE_P, "prefill(P)", prefill_or_union_total),
+            (C.NODE_TYPE_D, "decode(D)", decode_total),
+        ]
+    selectors = [
+        (build_engine_node_selector(user_config, node_type), description)
+        for node_type, description, count in roles
+        if count > 0
+    ]
+    for labels, description in selectors or [(base_labels, "engine")]:
+        _validate_node_labels_exist(labels, description)
+
+
+_ALLOWED_HA_SCHEMES = ("etcd://", "redis://")
+
+
+def _split_host_port(value: str) -> tuple[str, int] | None:
+    """Return ``(host, port)`` for ``host:port`` / ``[IPv6]:port``, else ``None``.
+
+    An unbracketed IPv6 literal is rejected: ``2001:db8::1`` would otherwise be split into
+    host ``2001:db8:`` + port ``1`` and pass validation.
+    """
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1 or end + 1 >= len(value) or value[end + 1] != ":":
+            return None
+        host, port_text = value[1:end], value[end + 2 :]
+        if ":" not in host:
+            return None
+    else:
+        host, sep, port_text = value.rpartition(":")
+        if not sep or ":" in host:
+            return None
+    if not host or not port_text.isdigit():
+        return None
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return None
+    return host, port
+
+
+def validate_master_server_address(value: str) -> None:
+    """Validate an explicit mooncake master address.
+
+    Accepted forms:
+      * ``host:port`` / ``[IPv6]:port`` -- single master;
+      * ``etcd://h1:2379;h2:2379;...``  -- etcd-backed HA (leader discovery);
+      * ``redis://host:port``           -- redis-backed HA.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"'{C.MASTER_SERVER_ADDRESS}' in '{C.KV_CACHE_STORE_CONFIG}' must be a non-empty string")
+    address = value.strip()
+    if any(ch.isspace() for ch in address):
+        raise ValueError(f"'{C.MASTER_SERVER_ADDRESS}' must not contain whitespace: {address!r}")
+    if "://" in address:
+        scheme, _, body = address.partition("://")
+        if f"{scheme}://" not in _ALLOWED_HA_SCHEMES:
+            raise ValueError(
+                f"Unsupported scheme in '{C.MASTER_SERVER_ADDRESS}': {scheme!r}. "
+                f"Expected one of {', '.join(_ALLOWED_HA_SCHEMES)} or a plain 'host:port'"
+            )
+        endpoints = body.split(";") if scheme == "etcd" else [body]
+        if not endpoints or any(not endpoint for endpoint in endpoints):
+            raise ValueError(f"Empty endpoint in '{C.MASTER_SERVER_ADDRESS}': {address!r}")
+        for endpoint in endpoints:
+            if _split_host_port(endpoint) is None:
+                raise ValueError(f"Invalid endpoint {endpoint!r} in '{C.MASTER_SERVER_ADDRESS}'; expected 'host:port'")
+        return
+    if _split_host_port(address) is None:
+        raise ValueError(
+            f"Invalid '{C.MASTER_SERVER_ADDRESS}': {address!r}; "
+            f"expected 'host:port', 'etcd://h1:2379;h2:2379' or 'redis://host:6379'"
+        )
+
+
+def validate_kv_cache_store_config(user_config: dict) -> None:
+    """Validate the optional explicit mooncake master address in ``kv_cache_store_config``."""
+    kv_config = user_config.get(C.KV_CACHE_STORE_CONFIG) if isinstance(user_config, dict) else None
+    if not isinstance(kv_config, dict) or C.MASTER_SERVER_ADDRESS not in kv_config:
+        return
+    value = kv_config[C.MASTER_SERVER_ADDRESS]
+    if value is None or (isinstance(value, str) and not value.strip()):
+        # Runtime treats an empty value as "not configured" (resolve_external_master and
+        # mooncake_config both fall back to KVS_MASTER_SERVICE), so do not reject templates
+        # or TUI output that keep the optional field with an empty default.
+        return
+    backend = kv_config.get(C.KV_STORE_BACKEND, C.DEFAULT_KV_STORE_BACKEND)
+    if backend != "mooncake":
+        raise ValueError(
+            f"'{C.MASTER_SERVER_ADDRESS}' is only supported when "
+            f"'{C.KV_CACHE_STORE_CONFIG}.{C.KV_STORE_BACKEND}' is 'mooncake', got {backend!r}"
+        )
+    validate_master_server_address(value)

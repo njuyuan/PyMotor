@@ -8,31 +8,40 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+import copy
 import os
 import json
+import ipaddress
+import re
 from typing import Any
 from enum import Enum
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-from motor.common.resources.instance import ParallelConfig, PDRole
+from motor.common.resources.instance import FtCapabilitySnapshot, ParallelConfig, PDRole
 from motor.common.resources.dispatch import (
     DISPATCH_PROFILE_KEY,
     DispatchPlan,
     DispatchProfile,
     classify_vllm_dispatch_profile,
     dispatch_capabilities_for_profile,
+    supports_vllm_decode_colocation,
 )
+from motor.common.resources.kv_connector import get_transport_connector, is_multi_connector
 from motor.config.resolver import ConfigResolver
 from motor.config.tls_config import TLSConfig
+from motor.config.validators import validate_log_level, validate_port, validate_positive
 from motor.common.utils.env import Env
 from motor.common.utils.patch_check import safe_open
 from motor.common.logger import get_logger
 from motor.config.config_utils import (
+    FAULT_TOLERANCE_CONFIG_KEY,
+    fast_recovery_budget,
     ConfigKey,
     format_config_summary_header,
     raise_if_config_errors,
     reload_dataclass_config_from_json,
+    resolve_vllm_model_names,
     save_instance_config_to_json,
     _update_tls_config,
     MGMT_TLS_CONFIG,
@@ -55,17 +64,17 @@ MOTOR_ENGINE_PREFILL_CONFIG_KEY = "motor_engine_prefill_config"
 MOTOR_ENGINE_DECODE_CONFIG_KEY = "motor_engine_decode_config"
 MOTOR_ENGINE_UNION_CONFIG_KEY = "motor_engine_union_config"
 MOTOR_CONTAINER_SNAPSHOT_CONFIG_KEY = "motor_container_snapshot_config"
+MOTOR_CONTROLLER_CONFIG_KEY = "motor_controller_config"
+VLLM_STARTUP_ACCELERATION_CONFIG_KEY = "vllm_startup_acceleration_config"
 ENGINE_CONFIG_KEY = "engine_config"
+KV_EVENTS_CONFIG_KEY = "kv-events-config"
+KV_EVENTS_CONFIG_UNDERSCORE_KEY = "kv_events_config"
+KV_EVENTS_ENDPOINT_KEY = "endpoint"
+KV_EVENTS_REPLAY_ENDPOINT_KEY = "replay_endpoint"
 KV_TRANSFER_CONFIG_KEY = "kv_transfer_config"
-KV_CONNECTOR_KEY = "kv_connector"
-MULTICONNECTOR = "MultiConnector"
-KV_CONNECTOR_EXTRA_CONFIG_KEY = "kv_connector_extra_config"
-CONNECTORS_KEY = "connectors"
 KV_PORT_KEY = "kv_port"
 DISAGGREGATION_BOOTSTRAP_PORT_KEY = "disaggregation_bootstrap_port"
 DISAGGREGATION_BOOTSTRAP_PORT_CLI_KEY = "disaggregation-bootstrap-port"
-LOOPUP_RPC_PORT_KEY = "lookup_rpc_port"
-UCM_CONNECTOR = "UCMConnector"
 SERVER_LIST = "server_list"
 DEVICE = "device"
 HARDWARE_TYPE_KEY = "hardware_type"
@@ -83,24 +92,97 @@ SNAPSHOT_METADATA_PATH_KEY = "snapshot_metadata_path"
 logger = get_logger(__name__)
 
 
+def _controller_fault_tolerance(user_config: dict) -> dict:
+    controller = user_config.get(MOTOR_CONTROLLER_CONFIG_KEY)
+    settings = controller.get(FAULT_TOLERANCE_CONFIG_KEY) if isinstance(controller, dict) else None
+    return settings if isinstance(settings, dict) else {}
+
+
+def _validate_yuanrong_etcd_address(address: str) -> str:
+    """Validate the effective comma-separated IPv4 / DNS / bracketed IPv6 endpoints."""
+    address = address.strip()
+    message = "kv_cache_store_config.etcd_address or ETCD_ADDRESS must contain valid host:port endpoints"
+    if not address:
+        raise ValueError(message)
+    for endpoint in address.split(","):
+        match = re.fullmatch(r"(\[[^\]]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})", endpoint)
+        if match is None or not 1 <= int(match[2]) <= 65535:
+            raise ValueError(message)
+        host = match[1]
+        try:
+            if host.startswith("["):
+                ipaddress.IPv6Address(host[1:-1])
+            elif re.fullmatch(r"[0-9.]+", host):
+                ipaddress.IPv4Address(host)
+            elif len(host) > 253 or not all(
+                re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in host.split(".")
+            ):
+                raise ValueError(message)
+        except ValueError as exc:
+            raise ValueError(message) from exc
+    return address
+
+
+def _parse_yuanrong_positive_int(value: object, field_name: str, maximum: int | None = None) -> int:
+    """Parse a required positive Yuanrong integer from user_config.json."""
+    range_description = f"between 1 and {maximum}" if maximum is not None else "a positive integer"
+    message = f"kv_cache_store_config.{field_name} must be {range_description}"
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        raise ValueError(message)  # noqa: TRY004
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(message) from exc
+    if parsed <= 0 or (maximum is not None and parsed > maximum):
+        raise ValueError(message)  # noqa: TRY004
+    return parsed
+
+
+_YUANRONG_RESERVED_ARGS = frozenset({"w", "worker_address", "etcd_address", "shared_memory_size_mb"})
+
+
+def _validate_yuanrong_args(value: object, field_name: str) -> list[dict[str, Any]]:
+    """Validate one ordered Yuanrong CLI argument section.
+
+    Every list item maps exactly one argument name to its value. Argument names
+    omit the CLI prefix: one-character names become ``-x`` and longer names
+    become ``--name`` when the command is built.
+    """
+    if not isinstance(value, list):
+        raise ValueError(f"{field_name} must be an array")  # noqa: TRY004
+
+    validated: list[dict[str, Any]] = []
+    scalar_types = (str, int, float, bool)
+    for index, item in enumerate(value):
+        if not isinstance(item, dict) or len(item) != 1:
+            raise ValueError(f"{field_name}[{index}] must be an object containing exactly one argument")
+        arg_name, arg_value = next(iter(item.items()))
+        if (
+            not isinstance(arg_name, str)
+            or not arg_name
+            or arg_name.startswith("-")
+            or any(char.isspace() for char in arg_name)
+        ):
+            raise ValueError(f"{field_name}[{index}] has invalid argument name {arg_name!r}")
+        if arg_name in _YUANRONG_RESERVED_ARGS:
+            raise ValueError(f"{field_name}[{index}] contains Motor-managed argument {arg_name!r}")
+        if arg_value is not None and not isinstance(arg_value, scalar_types):
+            raise ValueError(f"{field_name}[{index}] value must be a scalar or null")
+        validated.append({arg_name: arg_value})
+    return validated
+
+
 class HardwareType(str, Enum):
     TYPE_800I_A2 = "800I-A2"
     TYPE_800I_A3 = "800I-A3"
-    # A5 系列
-    TYPE_350_ATLAS_8 = "350-Atlas-8"
-    TYPE_350_ATLAS_16 = "350-Atlas-16"
-    TYPE_350_ATLAS_4P_8 = "350-Atlas-4p-8"
-    TYPE_350_ATLAS_4P_16 = "350-Atlas-4p-16"
-    TYPE_850_ATLAS_8P_8 = "850-Atlas-8p-8"
-    TYPE_850_SUPERPOD_ATLAS_8 = "850-SuperPod-Atlas-8"
-    TYPE_950_SUPERPOD_ATLAS_8 = "950-SuperPod-Atlas-8"
+    TYPE_ASCEND950 = "Ascend950"
 
     def __repr__(self) -> str:
         return str.__repr__(self.value)
 
     @classmethod
     def is_a5(cls, hardware_type: str) -> bool:
-        return hardware_type in {member.value for member in cls if member not in (cls.TYPE_800I_A2, cls.TYPE_800I_A3)}
+        return hardware_type == cls.TYPE_ASCEND950.value
 
 
 @dataclass
@@ -113,21 +195,28 @@ class BasicConfig:
     model_name: str = ""
     engine_type: str | None = None
     dispatch_capabilities: list[str] = field(default_factory=list)
+    ft_capability: FtCapabilitySnapshot = field(default_factory=FtCapabilitySnapshot)
     hardware_type: HardwareType = HardwareType.TYPE_800I_A3
 
     # Heartbeat sending configuration
     heartbeat_interval_seconds: int = 3
-    # Daemon loop check interval (suicide poll, etc.)
+    # Daemon loop check interval
     daemon_loop_interval: float = 5.0
 
     # Device information
     device_num: int = 0
     # Parallel configuration
     parallel_config: ParallelConfig = field(default_factory=ParallelConfig)
+    # Port for the frontend coordination store that survivors rebuild when FT
+    # scale-down removes the DP master. Must differ from dp_master_port and stay
+    # below the ephemeral range so random engine ports cannot take it.
+    coord_store_port: int = 29510
     # Multi-endpoints configuration
     enable_multi_endpoints: bool = True
     # Cross-node PCP configuration
     nnodes: int = 1
+    # Consecutive abnormal arbitration rounds before a software fault is reported.
+    heartbeat_fault_report_threshold: int = 5
 
 
 @dataclass
@@ -145,6 +234,91 @@ class APIConfig:
     # http config
     pod_ip: str | None = field(default_factory=lambda: Env.pod_ip or "127.0.0.1")
     node_manager_port: int = 1026
+
+
+_ROLE_ENGINE_SECTION = {
+    "encode": MOTOR_ENGINE_ENCODE_CONFIG_KEY,
+    "prefill": MOTOR_ENGINE_PREFILL_CONFIG_KEY,
+    "decode": MOTOR_ENGINE_DECODE_CONFIG_KEY,
+    "union": MOTOR_ENGINE_UNION_CONFIG_KEY,
+    "both": MOTOR_ENGINE_UNION_CONFIG_KEY,
+}
+
+
+def zmq_star_port(pattern: Any) -> int | None:
+    """Return the port in ``tcp://*:5557``. Other shapes are not a publish base."""
+    if not isinstance(pattern, str) or "*:" not in pattern:
+        return None
+    port_text = pattern.rsplit("*:", 1)[-1].strip()
+    try:
+        port = int(port_text)
+    except ValueError:
+        return None
+    if 1 <= port <= 65535:
+        return port
+    return None
+
+
+def _section_dp_size(section: Any) -> int:
+    if not isinstance(section, dict):
+        return 1
+    try:
+        size = int(ConfigResolver(section).get_parallel_config().get(DP, 1) or 1)
+    except (TypeError, ValueError):
+        return 1
+    return size if size > 0 else 1
+
+
+def _single_container_kv_event_shift(user_config: dict[str, Any], role: str, index: int) -> int:
+    """Ports already taken by earlier instances that share this container's IP."""
+    deploy = user_config.get("motor_deploy_config") or {}
+    if role == "decode":
+        try:
+            prefill_instances = int(deploy.get("p_instances_num") or 0)
+        except (TypeError, ValueError):
+            prefill_instances = 0
+        prefill_dp = _section_dp_size(user_config.get(MOTOR_ENGINE_PREFILL_CONFIG_KEY))
+        decode_dp = _section_dp_size(user_config.get(MOTOR_ENGINE_DECODE_CONFIG_KEY))
+        return prefill_instances * prefill_dp + index * decode_dp
+    section_key = _ROLE_ENGINE_SECTION.get(role)
+    return index * _section_dp_size(user_config.get(section_key) if section_key else None)
+
+
+def published_kv_event_ports(
+    user_config: dict[str, Any] | None,
+    role: str | None,
+    *,
+    instance_index: int | None,
+    single_container: bool,
+) -> tuple[int | None, int | None]:
+    """Rank-0 KV-event and replay ports this NodeManager's engine will bind.
+
+    Single-container instances share one IP, so the base moves by the DP span of
+    earlier instances. Coordinator records these numbers instead of recomputing them.
+    """
+    if not isinstance(user_config, dict) or not role:
+        return None, None
+    section_key = _ROLE_ENGINE_SECTION.get(role)
+    section = user_config.get(section_key) if section_key else None
+    if not isinstance(section, dict):
+        return None, None
+    engine = section.get(ENGINE_CONFIG_KEY)
+    if not isinstance(engine, dict):
+        return None, None
+    events = engine.get(KV_EVENTS_CONFIG_KEY)
+    if not isinstance(events, dict):
+        events = engine.get(KV_EVENTS_CONFIG_UNDERSCORE_KEY)
+    if not isinstance(events, dict):
+        return None, None
+    events_port = zmq_star_port(events.get(KV_EVENTS_ENDPOINT_KEY))
+    replay_port = zmq_star_port(events.get(KV_EVENTS_REPLAY_ENDPOINT_KEY))
+    if single_container and instance_index is not None:
+        shift = _single_container_kv_event_shift(user_config, role, int(instance_index))
+        if events_port is not None:
+            events_port += shift
+        if replay_port is not None:
+            replay_port += shift
+    return events_port, replay_port
 
 
 @dataclass
@@ -197,8 +371,8 @@ class SingleContainerNodemanagerConfig:
             config.dp_rpc_port = int(union_parallel_config["dp_rpc_port"]) + index
             return config
 
-        p_instances_num = user_config_data['motor_deploy_config']['p_instances_num']
-        d_instances_num = user_config_data['motor_deploy_config']['d_instances_num']
+        p_instances_num = user_config_data["motor_deploy_config"]["p_instances_num"]
+        d_instances_num = user_config_data["motor_deploy_config"]["d_instances_num"]
         encode_section = user_config_data.get(MOTOR_ENGINE_ENCODE_CONFIG_KEY, {})
         prefill_section = user_config_data[MOTOR_ENGINE_PREFILL_CONFIG_KEY]
         decode_section = user_config_data[MOTOR_ENGINE_DECODE_CONFIG_KEY]
@@ -224,58 +398,36 @@ class SingleContainerNodemanagerConfig:
         e_device_offset = d_device_offset + e_world_size
 
         kv_port_offset = 0
-        lookup_rpc_port_offset = 0
         dp_rpc_port_offset = 0
 
-        if Env.role == 'prefill':
+        if Env.role == "prefill":
             config.node_manager_port_offset = index
             config.base_port_offset = index * d_dp_size * 2
             config.device_offset = index * p_world_size
             config.device_num = p_world_size
             kv_port_offset = config.device_offset
-            lookup_rpc_port_offset = index
             dp_rpc_port_offset = index
-        elif Env.role == 'decode':
+        elif Env.role == "decode":
             config.node_manager_port_offset = d_node_manager_port_offset
             config.base_port_offset = d_base_port_offset
             config.device_offset = d_device_offset
             config.device_num = d_world_size
             kv_port_offset = config.device_offset
-            lookup_rpc_port_offset = p_instances_num + index
             dp_rpc_port_offset = p_instances_num + index
-        elif Env.role == 'encode':
+        elif Env.role == "encode":
             config.node_manager_port_offset = e_node_manager_port_offset
             config.base_port_offset = e_base_port_offset
             config.device_offset = e_device_offset
             config.device_num = e_world_size
             kv_port_offset = config.device_offset
-            lookup_rpc_port_offset = index
             dp_rpc_port_offset = index
 
         kv_config = user_config_data[MOTOR_ENGINE_PREFILL_CONFIG_KEY][ENGINE_CONFIG_KEY].get(KV_TRANSFER_CONFIG_KEY, {})
         if kv_config:
-            if kv_config[KV_CONNECTOR_KEY] == MULTICONNECTOR:
-                extra_config = kv_config.get(KV_CONNECTOR_EXTRA_CONFIG_KEY)
-                connectors = extra_config.get(CONNECTORS_KEY) if isinstance(extra_config, dict) else None
-                if not isinstance(connectors, list) or len(connectors) < 2:
-                    raise ValueError(
-                        f"{KV_TRANSFER_CONFIG_KEY}.{KV_CONNECTOR_EXTRA_CONFIG_KEY}.{CONNECTORS_KEY} "
-                        f"must be a list of at least 2 connectors (transport first, store second) "
-                        f"when {KV_CONNECTOR_KEY} is {MULTICONNECTOR}"
-                    )
-                if not all(isinstance(connector, dict) for connector in connectors[:2]):
-                    raise ValueError(
-                        f"{KV_TRANSFER_CONFIG_KEY}.{KV_CONNECTOR_EXTRA_CONFIG_KEY}.{CONNECTORS_KEY} "
-                        "entries must be objects (connector configs)"
-                    )
-                config.kv_port = int(connectors[0][KV_PORT_KEY]) + kv_port_offset
-                store = connectors[1]
-                # UCM store carries no lookup_rpc_port. Skip ONLY UCM (use .get() to avoid a
-                # KeyError on the kv_connector lookup); every other store still direct-indexes
-                # lookup_rpc_port, so a genuine AscendStore missing its port fails fast exactly
-                # as before instead of being silently skipped.
-                if store.get(KV_CONNECTOR_KEY) != UCM_CONNECTOR:
-                    config.lookup_rpc_port = int(store[LOOPUP_RPC_PORT_KEY]) + lookup_rpc_port_offset
+            if is_multi_connector(kv_config):
+                transport = get_transport_connector(kv_config)
+                if transport is not None:
+                    config.kv_port = int(transport[KV_PORT_KEY]) + kv_port_offset
             else:
                 config.kv_port = int(kv_config[KV_PORT_KEY]) + kv_port_offset
 
@@ -288,32 +440,56 @@ class SingleContainerNodemanagerConfig:
 class NodeManagerFaultToleranceConfig:
     """Fault tolerance configuration for NodeManager"""
 
-    enable_fault_tolerance: bool = False
-    poll_interval_sec: float = 5.0
-    #: Polling interval for engine FT status (vLLM /fault_tolerance/status).
-    poll_timeout_sec: float = 5.0
+    # Internal execution gate derived from the Controller-level switches in
+    # the shared user_config. It is not a NodeManager user-facing switch.
+    enable_dp_scale_down_proxy: bool = False
+    enable_kv_migration: bool = False
+    enable_fast_recovery_proxy: bool = False
+    # Copied from Controller fault_tolerance_config.enable_dp_scale_up.
+    enable_dp_scale_up: bool = False
+
+    #: Polling interval for engine FT status (vLLM /v1/fault_tolerance/status).
+    poll_interval_sec: float = 1.0
     #: HTTP timeout for a single status poll.
+    poll_timeout_sec: float = 5.0
+    # Consecutive transport failures must reach this threshold before the
+    # runtime engine is reported DEAD.
     max_poll_failures: int = 3
-    #: Consecutive poll failures before the engine is reported as dead.
+    #: Consecutive HTTP 404 responses required before an endpoint is treated
+    #: as not implementing the optional FT status API. A single 404 may be a
+    #: transient routing/startup artifact, so one response never disables
+    #: polling permanently.
+    max_consecutive_404: int = 3
+    #: Re-probe interval (seconds) for endpoints currently classified as
+    #: FT-API-unsupported; a recovered engine image regains polling without
+    #: waiting for a relaunch or config refresh.
+    unsupported_reprobe_interval_sec: float = 60.0
     #: In-place engine relaunch (container keeps running). Mirrors the
     #: Controller-side switch of the same name — the NodeManager holds its
     #: own copy because the two run in separate processes with separate
-    #: configs. Disabling it restores the legacy behavior: a dead engine is
-    #: reported but the suicide arbitration is not frozen, so the pod
-    #: self-terminates (k8s restarts the container) instead.
+    #: configs. When disabled, reports do not freeze heartbeat arbitration.
     enable_engine_relaunch: bool = True
-    #: Suicide-freeze window after a successful death report while waiting
+    #: Arbitration freeze window after a successful death report while waiting
     #: for the Controller to dispatch the relaunch. Must cover the worst-case
     #: dispatch latency: death report (~15s) + strategy-center cycle
     #: (strategy_center_check_interval, default 10s) + serial probe/dispatch
     #: per NodeManager (retries + backoff). A false alarm unfreezes when the
     #: deadline expires.
     engine_restart_wait_timeout_sec: float = 180.0
-    #: Suicide-freeze window while engines are being re-pulled. Must exceed
+    #: Derived from Controller budgets; zero disables the software fast-recovery guard.
+    fast_recovery_budget_sec: float = 0.0
+    #: Arbitration freeze window while engines are being re-pulled. Must exceed
     #: the Controller relaunch completion timeout (600s) plus margin; the
-    #: deadline (not a boolean) keeps the container-restart fallback alive
-    #: even when the abort message is lost.
+    #: deadline lets arbitration resume even if the abort message is lost.
     engine_restart_freeze_sec: float = 720.0
+
+
+@dataclass
+class YuanrongWorkerLauncherConfig:
+    """Ordered ``dscli start`` arguments on both sides of the ``-w`` marker."""
+
+    start_args: list[dict[str, Any]] = field(default_factory=list)
+    worker_args: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -335,7 +511,48 @@ class KVCacheStoreConfig:
     # --- MemCache ---
     local_service_mode: str = ""
     # "standalone" / "inprocess" — the only user-facing config key for memcache.
-    local_config_path: str = "/usr/local/Ascend/pyMotor/conf/mmc-local-inprocess.conf"
+    # Internal client config path. The deployer can override it via MMC_LOCAL_CONFIG_PATH.
+    local_config_path: str = "/usr/local/Ascend/Motor/conf/mmc-local-inprocess.conf"
+
+    # --- Mooncake ---
+    store_mode: str = ""
+    # "" / "embedded" (default): engines contribute memory themselves.
+    # "standalone": the daemon runs a dedicated store process; engines are pure requesters.
+    global_segment_size: str = ""
+    # Pool memory contributed by this pod, e.g. "600GB"; consumed by the engine
+    # connector in embedded mode, by the store process in standalone mode.
+    local_buffer_size: str = ""
+    # Engine-side staging buffer in standalone mode (default "1GB"); the store always uses 0.
+    store_http_port: int = 0
+    # REST port of mooncake_store_service (its --port arg). 0 = ephemeral port:
+    # the API has no consumer in Motor deployments and only needs to bind
+    # successfully, so let the kernel pick a free port to avoid conflicts
+    # (hostNetwork pods on the same node share the host port space).
+    metadata_server: str = "P2PHANDSHAKE"
+    protocol: str = "ascend"
+    device_name: str = ""
+    master_server_address: str = ""
+    # Explicit mooncake master endpoint, used verbatim by the standalone store process.
+    # Supports "host:port", "etcd://h1:2379;h2:2379" (HA) and "redis://host:6379" (HA);
+    # empty means "derive from service + port" (the default in-cluster path).
+
+    # --- Yuanrong ---
+    etcd_address: str = ""
+    # Worker listen port — used for health checks, DS_WORKER_ADDR and
+    # --worker_address. Required for the Yuanrong backend.
+    worker_port: int = 0
+    # Worker shared-memory limit passed to dscli. Required for the Yuanrong backend.
+    shared_memory_size_mb: int = 0
+    worker_launcher: YuanrongWorkerLauncherConfig = field(default_factory=YuanrongWorkerLauncherConfig)
+
+
+@dataclass
+class VLLMStartupAccelerationConfig:
+    """vLLM startup acceleration settings owned by NodeManager."""
+
+    enable_startup_plan: bool = False
+    enable_graph_reuse: bool = False
+    cache_root: str = ""
 
 
 @dataclass
@@ -350,13 +567,22 @@ class NodeManagerConfig:
     snapshot_config: SnapshotConfig = field(default_factory=SnapshotConfig)
     logging_config: LoggingConfig = field(default_factory=LoggingConfig)
     single_container_config: SingleContainerNodemanagerConfig = field(default_factory=SingleContainerNodemanagerConfig)
+    # Rank-0 ports this process will bind. Reported upstream so Coordinator does not recompute them.
+    kv_events_port: int | None = None
+    kv_replay_port: int | None = None
     fault_tolerance_config: NodeManagerFaultToleranceConfig = field(default_factory=NodeManagerFaultToleranceConfig)
     port_allocator_config: PortAllocatorConfig = field(default_factory=PortAllocatorConfig)
     kv_cache_store_config: KVCacheStoreConfig = field(default_factory=KVCacheStoreConfig)
+    vllm_startup_acceleration_config: VLLMStartupAccelerationConfig = field(
+        default_factory=VLLMStartupAccelerationConfig
+    )
 
     # Internal fields
     config_path: str | None = field(default=None, init=False)
     last_modified: float | None = field(default=None, init=False)
+    # The user_config object already parsed by from_json. Port setup reads it
+    # again for conductor and render ports instead of opening the file twice.
+    user_config: dict[str, Any] | None = field(default=None, init=False)
 
     def __post_init__(self):
         """Validate configuration after initialization"""
@@ -375,6 +601,51 @@ class NodeManagerConfig:
         self.validate_config()
 
     @classmethod
+    def from_dict(cls, raw: Any, config_path: str | None = None) -> "NodeManagerConfig":
+        """Build a NodeManagerConfig from an in-memory user_config dict without re-reading disk."""
+        config = cls()
+        config.config_path = config_path
+
+        config_data = {}
+        raw_copy = copy.deepcopy(raw) if raw is not None else None
+        if raw_copy is not None:
+            config.single_container_config = SingleContainerNodemanagerConfig.from_json(raw_copy)
+            if isinstance(raw_copy, dict):
+                config.user_config = raw_copy
+                instance_index = int(Env.index) if Env.index is not None else None
+                config.kv_events_port, config.kv_replay_port = published_kv_event_ports(
+                    raw_copy,
+                    Env.role,
+                    instance_index=instance_index,
+                    single_container=config.single_container_config.single_container_flag,
+                )
+
+            if isinstance(raw_copy, dict):
+                cls._discard_user_dispatch_capabilities(raw_copy)
+                config_data = cls._load_node_manager_config_data(raw_copy)
+            else:
+                config_data = raw_copy
+
+            cls._update_from_config_data(config, config_data)
+            # KV-only Pods can have no engine role. Read the shared gate independently of role resolution.
+            if isinstance(raw_copy, dict) and MOTOR_CONTROLLER_CONFIG_KEY in raw_copy:
+                controller_ft = _controller_fault_tolerance(raw_copy)
+                config.fault_tolerance_config.enable_kv_migration = controller_ft.get("enable_kv_migration", False)
+            cls._set_native_bootstrap_port(config, raw_copy)
+
+        cls._set_device_count_from_config(config, raw_copy)
+        cls._parse_kv_cache_store_config(config, raw_copy)
+
+        config.validate_config()
+
+        config_path_obj = Path(config_path) if config_path else None
+        if config_path_obj is not None and config_path_obj.exists():
+            config.last_modified = config_path_obj.stat().st_mtime
+
+        logger.info("Configuration loading completed")
+        return config
+
+    @classmethod
     def from_json(cls, config_path: str | None = None) -> "NodeManagerConfig":
         """Load configuration from user_config.json"""
         if config_path is None:
@@ -383,39 +654,18 @@ class NodeManagerConfig:
         config_path_obj = Path(config_path) if config_path else None
         logger.info("Loading configuration files: config=%s", config_path_obj)
 
-        config = cls()
-        config.config_path = config_path
-
-        config_data = {}
         raw = None
         if config_path_obj is not None and os.path.exists(str(config_path_obj)):
             with safe_open(str(config_path_obj), "r") as f:
                 raw = json.load(f)
             logger.info("Successfully loaded config file: %s", config_path_obj)
-
-            config.single_container_config = SingleContainerNodemanagerConfig.from_json(raw)
-
-            if isinstance(raw, dict):
-                cls._discard_user_dispatch_capabilities(raw)
-                config_data = cls._load_node_manager_config_data(raw)
-            else:
-                config_data = raw
-
-            cls._update_from_config_data(config, config_data)
-            cls._set_native_bootstrap_port(config, raw)
         else:
-            logger.warning("Config file does not exist, using default configuration: %s", config_path_obj)
+            logger.warning(
+                "Config file does not exist, using default configuration: %s",
+                config_path_obj,
+            )
 
-        cls._set_device_count_from_config(config, raw)
-        cls._parse_kv_cache_store_config(config, raw)
-
-        config.validate_config()
-
-        if config_path_obj is not None and config_path_obj.exists():
-            config.last_modified = config_path_obj.stat().st_mtime
-
-        logger.info("Configuration loading completed")
-        return config
+        return cls.from_dict(raw, config_path=config_path)
 
     @classmethod
     def _discard_user_dispatch_capabilities(cls, user_cfg: dict[str, Any]) -> None:
@@ -466,11 +716,31 @@ class NodeManagerConfig:
         if not engine_config_key or engine_config_key not in user_cfg:
             return user_cfg
 
+        resolve_vllm_model_names(user_cfg)
         engine_config = user_cfg[engine_config_key]
         if "motor_nodemanger_config" in engine_config:
             config_data = engine_config.get("motor_nodemanger_config", {})
         else:
             config_data = {}
+
+        # Controller is the single source of truth for the Motor feature
+        # switch. NodeManager derives a private proxy gate from the same
+        # user_config so customers never configure a second P/D switch.
+        controller_ft = _controller_fault_tolerance(user_cfg)
+        proxy_enabled = controller_ft.get("enable_fault_tolerance", True) in (True, 1) and controller_ft.get(
+            "enable_dp_scale_down", False
+        ) in (True, 1)
+        node_manager_ft = config_data.get(FAULT_TOLERANCE_CONFIG_KEY)
+        if not isinstance(node_manager_ft, dict):
+            node_manager_ft = {}
+            config_data[FAULT_TOLERANCE_CONFIG_KEY] = node_manager_ft
+        node_manager_ft["enable_dp_scale_down_proxy"] = proxy_enabled
+        node_manager_ft["enable_fast_recovery_proxy"] = controller_ft.get("enable_fault_tolerance", True) in (
+            True,
+            1,
+        ) and controller_ft.get("enable_fast_recovery", False) in (True, 1)
+        node_manager_ft["fast_recovery_budget_sec"] = fast_recovery_budget(user_cfg)
+        node_manager_ft["enable_dp_scale_up"] = controller_ft.get("enable_dp_scale_up", False) in (True, 1)
 
         if BASIC_CONFIG_KEY not in config_data:
             config_data[BASIC_CONFIG_KEY] = {}
@@ -479,6 +749,7 @@ class NodeManagerConfig:
         config_data[BASIC_CONFIG_KEY][MODEL_NAME_KEY] = resolver.get_model_name("")
         config_data[BASIC_CONFIG_KEY][ENGINE_TYPE_KEY] = engine_config.get(ENGINE_TYPE_KEY)
         config_data[BASIC_CONFIG_KEY][DISPATCH_CAPABILITIES_KEY] = cls._infer_dispatch_capabilities(engine_config)
+        config_data[BASIC_CONFIG_KEY]["ft_capability"] = cls._infer_ft_capability(engine_config).model_dump()
         config_data[BASIC_CONFIG_KEY][HARDWARE_TYPE_KEY] = user_cfg["motor_deploy_config"][HARDWARE_TYPE_KEY]
 
         # Read nnodes from engine_config for cross-node PCP support
@@ -490,6 +761,16 @@ class NodeManagerConfig:
 
         if Env.role in ("encode", "prefill", "decode", "union", "both"):
             config_data[BASIC_CONFIG_KEY]["parallel_config"] = resolver.get_parallel_config()
+            # Keep the DP store port in NodeManager's local configuration.  The
+            # Controller deliberately does not need to know this engine detail.
+            dp_port = engine_cfg.get(
+                "data_parallel_master_port",
+                engine_cfg.get("data-parallel-master-port", 29500),
+            )
+            try:
+                config_data[BASIC_CONFIG_KEY]["parallel_config"]["dp_master_port"] = int(dp_port)
+            except (TypeError, ValueError):
+                raise ValueError("data_parallel_master_port must be an integer")
             config_data[BASIC_CONFIG_KEY][ENABLE_MULTI_ENDPOINTS_KEY] = resolver.get_enable_multi_endpoints()
 
         # Adjust local_world_size for cross-node PCP/PP. Only PCP and PP ranks can span
@@ -564,8 +845,8 @@ class NodeManagerConfig:
             port = int(value)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"{field_name} must be an integer port") from exc
-        if not 1 <= port <= 65535:
-            raise ValueError(f"{field_name} must be in range 1-65535")
+        if error := validate_port(port, field_name):
+            raise ValueError(error)
         return port
 
     @classmethod
@@ -584,6 +865,8 @@ class NodeManagerConfig:
                 explicit_profile=engine_config.get(DISPATCH_PROFILE_KEY),
             )
             capabilities = dispatch_capabilities_for_profile(profile)
+            if supports_vllm_decode_colocation(native_engine_config):
+                capabilities.append(DispatchPlan.DECODE_COLOCATION.value)
             if not capabilities and profile == DispatchProfile.UNKNOWN:
                 logger.warning(
                     "Unable to infer vLLM dispatch capability from kv_transfer_config. "
@@ -591,6 +874,24 @@ class NodeManagerConfig:
                 )
             return capabilities
         return []
+
+    @staticmethod
+    def _infer_ft_capability(engine_section: dict[str, Any]) -> FtCapabilitySnapshot:
+        """Normalize static control-plane gates; the engine owns actual expert placement."""
+        engine_type = str(engine_section.get(ENGINE_TYPE_KEY, "")).strip().lower()
+        native = engine_section.get(ENGINE_CONFIG_KEY, {})
+        if not isinstance(native, dict):
+            native = {}
+
+        enabled = any(native.get(key) in (True, 1) for key in ("enable_fault_tolerance", "enable-fault-tolerance"))
+        external_lb = any(
+            native.get(key) in (True, 1) for key in ("data_parallel_external_lb", "data-parallel-external-lb")
+        )
+        return FtCapabilitySnapshot(
+            enabled=enabled,
+            scale_down_supported=engine_type == ENGINE_TYPE_VLLM and enabled,
+            external_lb=external_lb,
+        )
 
     @classmethod
     def _update_from_config_data(cls, config: "NodeManagerConfig", cfg: dict[str, Any]):
@@ -619,6 +920,12 @@ class NodeManagerConfig:
         if "port_allocator_config" in cfg:
             update_config_from_dict(config.port_allocator_config, cfg["port_allocator_config"])
 
+        if VLLM_STARTUP_ACCELERATION_CONFIG_KEY in cfg:
+            startup_config = cfg[VLLM_STARTUP_ACCELERATION_CONFIG_KEY]
+            if not isinstance(startup_config, dict):
+                raise ValueError(f"{VLLM_STARTUP_ACCELERATION_CONFIG_KEY} must be an object")
+            update_config_from_dict(config.vllm_startup_acceleration_config, startup_config)
+
         if "endpoint_config" in cfg:
             update_config_from_dict(config.endpoint_config, cfg["endpoint_config"])
 
@@ -633,6 +940,9 @@ class NodeManagerConfig:
                 pc = basic_cfg["parallel_config"]
                 if isinstance(pc, dict):
                     config.basic_config.parallel_config = ParallelConfig(**pc)
+            ft_capability = basic_cfg.get("ft_capability")
+            if isinstance(ft_capability, dict):
+                config.basic_config.ft_capability = FtCapabilitySnapshot(**ft_capability)
 
         if config.single_container_config.single_container_flag:
             config.api_config.node_manager_port += config.single_container_config.node_manager_port_offset
@@ -680,7 +990,7 @@ class NodeManagerConfig:
     def _parse_kv_cache_store_config(cls, config: "NodeManagerConfig", raw: dict | None):
         """Populate ``kv_cache_store_config`` from ``user_config.json``.
 
-        Env vars serve as fallback for values only the deployer provides.
+        The Memcache client config path comes from the deployer's environment or the built-in default.
         When the config section is missing, env vars alone can enable KV store.
         """
         if not isinstance(raw, dict):
@@ -716,16 +1026,75 @@ class NodeManagerConfig:
             env_port = os.getenv("KV_CACHE_STORE_PORT", "")
             if env_port:
                 kcfg.port = int(env_port)
-        config_path = kv.get("local_config_path", "") or os.getenv("MMC_LOCAL_CONFIG_PATH", "")
+        config_path = os.getenv("MMC_LOCAL_CONFIG_PATH", "")
         if config_path:
             kcfg.local_config_path = config_path
+
+        # --- Yuanrong ---
+        if kcfg.backend == "yuanrong":
+            if "worker_port" not in kv:
+                raise ValueError("kv_cache_store_config.worker_port is required for the yuanrong backend")
+            kcfg.worker_port = _parse_yuanrong_positive_int(kv["worker_port"], "worker_port", maximum=65535)
+            if "shared_memory_size_mb" not in kv:
+                raise ValueError("kv_cache_store_config.shared_memory_size_mb is required for the yuanrong backend")
+            kcfg.shared_memory_size_mb = _parse_yuanrong_positive_int(
+                kv["shared_memory_size_mb"],
+                "shared_memory_size_mb",
+            )
+            config_etcd_address = kv.get("etcd_address", "")
+            etcd_address = os.getenv("ETCD_ADDRESS", "").strip() or (
+                str(config_etcd_address).strip() if config_etcd_address is not None else ""
+            )
+            kcfg.etcd_address = _validate_yuanrong_etcd_address(etcd_address)
+            if "worker_args" in kv:
+                raise ValueError("kv_cache_store_config.worker_args is unsupported; use worker_launcher.worker_args")
+            worker_launcher = kv.get("worker_launcher", {})
+            if not isinstance(worker_launcher, dict):
+                raise ValueError("kv_cache_store_config.worker_launcher must be an object")  # noqa: TRY004
+            unknown_launcher_keys = set(worker_launcher) - {"start_args", "worker_args"}
+            if unknown_launcher_keys:
+                raise ValueError(
+                    f"kv_cache_store_config.worker_launcher contains unsupported fields: {sorted(unknown_launcher_keys)}"
+                )
+            kcfg.worker_launcher.start_args = _validate_yuanrong_args(
+                worker_launcher.get("start_args", []),
+                "kv_cache_store_config.worker_launcher.start_args",
+            )
+            kcfg.worker_launcher.worker_args = _validate_yuanrong_args(
+                worker_launcher.get("worker_args", []),
+                "kv_cache_store_config.worker_launcher.worker_args",
+            )
+
+        # --- Mooncake ---
+        if kcfg.backend == "mooncake":
+            if "store_mode" in kv:
+                kcfg.store_mode = kv["store_mode"]
+            if kcfg.store_mode not in ("", "embedded", "standalone"):
+                logger.warning(
+                    "kv_cache_store_config.store_mode=%r is invalid, falling back to 'embedded'",
+                    kcfg.store_mode,
+                )
+                kcfg.store_mode = "embedded"
+            kcfg.global_segment_size = kv.get("global_segment_size", "") or kcfg.global_segment_size
+            kcfg.local_buffer_size = kv.get("local_buffer_size", "") or kcfg.local_buffer_size
+            kcfg.metadata_server = kv.get("metadata_server", "") or kcfg.metadata_server
+            kcfg.protocol = kv.get("protocol", "") or kcfg.protocol
+            kcfg.master_server_address = str(kv.get("master_server_address", "") or kcfg.master_server_address).strip()
+            if "device_name" in kv:
+                kcfg.device_name = kv["device_name"]
+            store_http_port = kv.get("store_http_port", 0)
+            if store_http_port:
+                kcfg.store_http_port = int(store_http_port)
 
     @classmethod
     def _set_device_count_for_single_container(cls, config: "NodeManagerConfig"):
         """Set device count for single container mode using parallel_config.world_size"""
         device_count = config.basic_config.parallel_config.world_size
         if device_count > 0:
-            logger.info("Single container mode: using world_size %d from parallel_config", device_count)
+            logger.info(
+                "Single container mode: using world_size %d from parallel_config",
+                device_count,
+            )
             config.basic_config.device_num = device_count
         else:
             logger.warning("Single container mode: world_size is 0, falling back to single_container_config.device_num")
@@ -789,33 +1158,63 @@ class NodeManagerConfig:
         errors = []
 
         # Validate API configuration
-        if self.api_config.node_manager_port <= 0 or self.api_config.node_manager_port > 65535:
-            errors.append("node_manager_port must be in range 1-65535")
+        if error := validate_port(self.api_config.node_manager_port, "node_manager_port"):
+            errors.append(error)
 
         # Validate network configuration
-        if self.endpoint_config.base_port < 0 or self.endpoint_config.base_port > 65535:
-            errors.append("base_port must be in range 0-65535")
+        if error := validate_port(self.endpoint_config.base_port, "base_port", allow_zero=True):
+            errors.append(error)
 
-        if self.endpoint_config.endpoint_num < 0:
-            errors.append("endpoint_num cannot be negative")
+        if error := validate_positive(self.endpoint_config.endpoint_num, "endpoint_num", allow_zero=True):
+            errors.append(error)
 
         # Validate device configuration
-        if self.basic_config.heartbeat_interval_seconds <= 0:
-            errors.append("heartbeat_interval_seconds must be greater than 0")
+        if error := validate_positive(self.basic_config.heartbeat_interval_seconds, "heartbeat_interval_seconds"):
+            errors.append(error)
+
+        threshold = self.basic_config.heartbeat_fault_report_threshold
+        if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 1:
+            errors.append("heartbeat_fault_report_threshold must be a positive integer")
 
         if self.snapshot_config.enable_snapshot and self.basic_config.engine_type != ENGINE_TYPE_VLLM:
             errors.append("Native Snapshot currently supports only the vllm engine type")
 
-        # Validate logging configuration
-        valid_log_levels = ["DEBUG", "INFO", "WARNING", "ERROR"]
-        if self.logging_config.log_level.upper() not in valid_log_levels:
-            errors.append(f"log_level must be one of: {', '.join(valid_log_levels)}")
+        startup_config = self.vllm_startup_acceleration_config
+        if not isinstance(startup_config.enable_startup_plan, bool):
+            errors.append("enable_startup_plan must be a boolean")
 
-        if self.logging_config.log_max_line_length <= 0:
-            errors.append("log_max_line_length must be greater than 0")
+        if not isinstance(startup_config.enable_graph_reuse, bool):
+            errors.append("enable_graph_reuse must be a boolean")
+
+        if startup_config.enable_startup_plan or startup_config.enable_graph_reuse:
+            if self.basic_config.engine_type != ENGINE_TYPE_VLLM:
+                errors.append("vLLM startup acceleration supports only the vllm engine type")
+
+        if not isinstance(startup_config.cache_root, str):
+            errors.append("cache_root must be a string")
+        elif startup_config.cache_root and not Path(startup_config.cache_root).is_absolute():
+            errors.append("cache_root must be an absolute path when specified")
+
+        # Validate logging configuration
+        if error := validate_log_level(self.logging_config.log_level):
+            errors.append(error)
+
+        if error := validate_positive(self.logging_config.log_max_line_length, "log_max_line_length"):
+            errors.append(error)
 
         # Validate fault tolerance configuration
         ft_config = self.fault_tolerance_config
+        if not isinstance(ft_config.enable_kv_migration, bool):
+            errors.append("enable_kv_migration must be a boolean")
+        parallel_config = self.basic_config.parallel_config
+        if (
+            ft_config.enable_dp_scale_down_proxy
+            and parallel_config.dp_master_port + parallel_config.dp_size - 1 > 65535
+        ):
+            errors.append(
+                "data_parallel_master_port must reserve dp_size consecutive ports within 1-65535 "
+                "when DP scale-down is enabled"
+            )
         if not (60 <= ft_config.engine_restart_wait_timeout_sec <= 3600):
             errors.append("engine_restart_wait_timeout_sec must be in range 60-3600")
 
@@ -844,10 +1243,13 @@ class NodeManagerConfig:
         # Handle BaseModel objects that can't be serialized by asdict
         if hasattr(self.basic_config.parallel_config, "model_dump"):
             config_dict["basic_config"]["parallel_config"] = self.basic_config.parallel_config.model_dump()
+        if hasattr(self.basic_config.ft_capability, "model_dump"):
+            config_dict["basic_config"]["ft_capability"] = self.basic_config.ft_capability.model_dump()
 
         # Remove internal fields that shouldn't be in the output
         config_dict.pop("config_path", None)
         config_dict.pop("last_modified", None)
+        config_dict.pop("user_config", None)
         config_dict["basic_config"].pop(DISPATCH_CAPABILITIES_KEY, None)
 
         return config_dict
@@ -904,8 +1306,11 @@ class NodeManagerConfig:
             f"    ├─ Enabled:              {self.kv_cache_store_config.enable}\n"
             f"    ├─ Backend:              {self.kv_cache_store_config.backend}\n"
             f"    ├─ Service:              {self.kv_cache_store_config.service or '(env: KVS_MASTER_SERVICE)'}\n"
+            f"    ├─ Master Address:       {self.kv_cache_store_config.master_server_address or '(derived)'}\n"
             f"    ├─ Deploy Mode:          {self.kv_cache_store_config.mode}\n"
             f"    ├─ Runtime Mode:         {self.kv_cache_store_config.local_service_mode or '(default)'}\n"
+            f"    ├─ Store Mode:           {self.kv_cache_store_config.store_mode or '(embedded)'}\n"
+            f"    ├─ Global Segment Size:  {self.kv_cache_store_config.global_segment_size or '(default)'}\n"
             f"    ├─ Port:                 {self.kv_cache_store_config.port}\n"
             f"    └─ Local Config Path:    {self.kv_cache_store_config.local_config_path}\n"
             f"{'=' * 80}"

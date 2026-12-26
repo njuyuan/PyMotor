@@ -265,7 +265,7 @@ async def test_vllm_handoff_preserves_chat_tools_logprobs_and_usage_over_http(mo
     assert body["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "weather"
     assert body["choices"][0]["logprobs"]["content"][0]["logprob"] == -0.1
     assert body["usage"]["prompt_tokens_details"] == {"cached_tokens": 4}
-    assert "token_ids" not in body["choices"][0]
+    assert body["choices"][0]["token_ids"] is None
     assert "kv_transfer_params" not in body
     assert req_info.state == ReqState.DECODE_END
     assert scheduler.cb_events == [(1, "success"), (2, "success")]
@@ -486,9 +486,10 @@ async def test_native_pd_client_uses_coordinator_inference_tls_config(monkeypatc
     endpoint = next(iter(next(iter(scheduler.p.endpoints.values())).values()))
     resource = ScheduledResource(instance=scheduler.p, endpoint=endpoint)
     fake_client = object()
-    pool = HTTPClientPool()
     get_client = AsyncMock(return_value=fake_client)
-    monkeypatch.setattr(pool, "get_client", get_client)
+    # Patch the class, not the singleton instance: undoing an instance-level setattr leaves the
+    # bound method in the singleton __dict__, shadowing class-level patches in later test files.
+    monkeypatch.setattr(HTTPClientPool, "get_client", get_client)
 
     async with router._client_for(resource) as client:
         assert client is fake_client
@@ -497,4 +498,6 @@ async def test_native_pd_client_uses_coordinator_inference_tls_config(monkeypatc
         ip=endpoint.ip,
         port=endpoint.business_port,
         tls_config=config.infer_tls_config,
+        keepalive_expiry=config.timeout_config.engine_client_keepalive_expiry,
     )
+    assert "get_client" not in HTTPClientPool().__dict__

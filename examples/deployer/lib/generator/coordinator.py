@@ -13,17 +13,26 @@ from lib.utils import (
     apply_coordinator_infer_node_port,
     apply_coordinator_obs_node_port,
     apply_node_selector_override,
+    apply_service_port,
+    apply_template_spec,
     generate_unique_id,
     get_coordinator_service_name,
     is_observability_service_name,
     load_yaml,
     logger,
     modify_log_mount,
+    resolve_workload_image,
     write_yaml,
 )
 from lib.generator import k8s_utils
-from lib.generator.k8s_utils import extract_resources, set_rbac_namespace, set_services_namespace
+from lib.generator.k8s_utils import (
+    extract_resources,
+    set_rbac_namespace,
+    set_services_namespace,
+    apply_additional_labels_annotations,
+)
 from lib.generator.engine import apply_a5_dns_config, set_engine_weight_mount
+from lib.generator.render import configure_render_sidecar
 
 
 def modify_coordinator_replicas(data, user_config):
@@ -38,12 +47,13 @@ def modify_coordinator_replicas(data, user_config):
 def modify_coordinator_deployment(deployment_data, user_config):
     if not deployment_data:
         return
+    apply_template_spec(deployment_data, user_config.get(C.MOTOR_COORDINATOR_CONFIG, {}))
     deploy_config = user_config[C.MOTOR_DEPLOY_CONFIG]
     namespace = deploy_config[C.CONFIG_JOB_ID]
     deployment_data[C.METADATA][C.NAMESPACE] = namespace
 
     container = deployment_data[C.SPEC][C.TEMPLATE][C.SPEC][C.CONTAINERS][0]
-    container[C.IMAGE] = deploy_config[C.IMAGE_NAME]
+    container[C.IMAGE] = resolve_workload_image(user_config, user_config.get(C.MOTOR_COORDINATOR_CONFIG))
 
     if C.ENV not in container:
         container[C.ENV] = []
@@ -74,6 +84,7 @@ def modify_coordinator_deployment(deployment_data, user_config):
     apply_node_selector_override(pod_spec, deploy_config, C.COORDINATOR_NODE_SELECTOR)
     apply_a5_dns_config(deployment_data[C.SPEC][C.TEMPLATE][C.SPEC], deploy_config)
     modify_log_mount(deployment_data, user_config, "mindie-motor-coordinator")
+    apply_additional_labels_annotations(deployment_data, user_config.get(C.MOTOR_COORDINATOR_CONFIG, {}))
 
 
 def modify_coordinator_yaml(data, user_config):
@@ -92,16 +103,22 @@ def modify_coordinator_yaml(data, user_config):
     # An upper-layer gateway then routes requests based on these tenant-specific
     # service endpoints.
     coordinator_service_name = get_coordinator_service_name(deploy_config)
+    api_config = (user_config.get(C.MOTOR_COORDINATOR_CONFIG) or {}).get("api_config") or {}
     for service_data in service_list:
         svc_name = service_data[C.METADATA][C.NAME]
         if svc_name == "mindie-motor-coordinator-infer":
             service_data[C.METADATA][C.NAME] = coordinator_service_name
+            apply_service_port(service_data, api_config.get("coordinator_api_infer_port"))
             apply_coordinator_infer_node_port(service_data, deploy_config)
         elif is_observability_service_name(svc_name):
+            apply_service_port(service_data, api_config.get("coordinator_obs_port"))
             apply_coordinator_obs_node_port(service_data, deploy_config)
+        elif "mgmt" in svc_name.lower():
+            apply_service_port(service_data, api_config.get("coordinator_api_mgmt_port"))
     set_services_namespace(service_list, namespace)
     container = deployment_data[C.SPEC][C.TEMPLATE][C.SPEC][C.CONTAINERS][0]
     set_engine_weight_mount(deployment_data, container, deploy_config)
+    configure_render_sidecar(deployment_data[C.SPEC][C.TEMPLATE][C.SPEC], user_config)
 
 
 def generate_yaml_coordinator(input_yaml, output_file, user_config):

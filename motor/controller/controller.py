@@ -12,10 +12,14 @@
 
 from motor.common.app.application import Application
 from motor.common.logger import get_logger
-from motor.common.standby.standby_manager import CONTROLLER_REPORT_EVENT_KEY, StandbyManager
+from motor.common.standby.standby_manager import (
+    CONTROLLER_REPORT_EVENT_KEY,
+    StandbyManager,
+)
 from motor.config.controller import ControllerConfig
+from motor.controller.api_client.coordinator_api_client import CoordinatorApiClient
 from motor.controller.api_server import ControllerAPI
-from motor.controller.core import EventPusher, InstanceAssembler, InstanceManager
+from motor.controller.core import EventPusher, InstanceAssembler, InstanceManager, PDSwitchManager
 
 logger = get_logger(__name__)
 
@@ -54,11 +58,12 @@ class Controller(Application):
         self.add_module("EventPusher", EventPusher(self.config))
 
         if self.config.fault_tolerance_config.enable_fault_tolerance:
-            from motor.controller.fault_tolerance import FaultManager
+            from motor.controller.fault_tolerance.fault_manager import FaultManager
 
             self.add_module("FaultManager", FaultManager(self.config))
 
         self.add_module("InstanceManager", InstanceManager(self.config))
+        self.add_module("PDSwitchManager", PDSwitchManager(self.config))
 
         if self.config.observability_config.observability_enable:
             from motor.controller.observability.observability import Observability
@@ -79,11 +84,18 @@ class Controller(Application):
                 instance_manager.attach(module)
         logger.info("All observers attached to instance manager")
 
+        # Attach EventPusher to InstanceCircuitBreaker
+        event_pusher = self.get_module("EventPusher")
+        breaker = self.get_module("InstanceAssembler").get_instance_circuit_breaker()
+        breaker.attach(event_pusher.push_event)
+        CoordinatorApiClient.register_instance_refresh_filter(breaker.apply_circuit_breaks_to_refresh_event)
+
     # ------------------------------------------------------------------
     # startup (override to support master/standby mode)
     # ------------------------------------------------------------------
 
     def _start_modules(self) -> None:
+        CoordinatorApiClient.start_discovery()
         self._start_config_watcher()
 
         if self._standby_enabled:
@@ -199,7 +211,7 @@ class Controller(Application):
         """Dynamically start FaultManager and attach to InstanceManager."""
         logger.info("Fault tolerance feature enabled, starting FaultManager...")
         try:
-            from motor.controller.fault_tolerance import FaultManager
+            from motor.controller.fault_tolerance.fault_manager import FaultManager
 
             fault_manager = FaultManager(self.config)
             self.add_module("FaultManager", fault_manager)

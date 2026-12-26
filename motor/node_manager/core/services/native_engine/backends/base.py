@@ -8,7 +8,10 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-from typing import Protocol
+from collections.abc import Mapping
+from copy import deepcopy
+from pathlib import PurePosixPath
+from typing import Any, Protocol
 
 from motor.common.logger import get_logger
 from motor.config.endpoint import EndpointConfig
@@ -20,6 +23,8 @@ from motor.node_manager.core.services.native_engine.models import (
 )
 
 logger = get_logger(__name__)
+
+SERVICE_ENGINE_LOG_PATH_ENV = "SERVICE_ENGINE_LOG_PATH"
 
 
 class NativeEngineBackend(Protocol):
@@ -38,6 +43,17 @@ class BaseNativeEngineBackend:
     engine_type: str
     command_prefix: tuple[str, ...]
 
+    @staticmethod
+    def _get_engine_log_path(environment: Mapping[str, str]) -> PurePosixPath | None:
+        engine_log_path = environment.get(SERVICE_ENGINE_LOG_PATH_ENV)
+        if not engine_log_path:
+            logger.warning("%s is not set; preserving native engine log paths", SERVICE_ENGINE_LOG_PATH_ENV)
+            return None
+        engine_root = PurePosixPath(engine_log_path)
+        if not engine_root.is_absolute() or ".." in engine_root.parts:
+            raise ValueError(f"{SERVICE_ENGINE_LOG_PATH_ENV} must be an absolute path without '..'")
+        return engine_root
+
     def prepare(self, context: LaunchContext) -> LaunchSpec:
         self._validate_context(context)
         endpoint_config = build_endpoint_config(context, self.engine_type)
@@ -47,6 +63,7 @@ class BaseNativeEngineBackend:
                 f"Node Manager engine type {self.engine_type}"
             )
         self._validate_endpoint_config(endpoint_config)
+        self._configure_log_cli_paths(endpoint_config, context)
 
         # Import lazily to keep backend selection independent from engine-specific config modules.
         from motor.node_manager.core.services.native_engine.config_factory import ConfigFactory
@@ -59,7 +76,7 @@ class BaseNativeEngineBackend:
                 env=context.environment,
             ),
             probe=ProbeSpec(
-                path="/snapshot/health" if endpoint_config.snapshot_metadata is not None else "/health",
+                snapshot=context.snapshot_metadata is not None,
                 timeout_seconds=float(health_config.health_collector_timeout),
                 startup_timeout_seconds=float(health_config.startup_timeout),
                 max_attempts=health_config.health_collector_timeout_retry_attempts,
@@ -73,6 +90,9 @@ class BaseNativeEngineBackend:
         pass
 
     def _validate_endpoint_config(self, endpoint_config: EndpointConfig) -> None:
+        pass
+
+    def _configure_log_cli_paths(self, endpoint_config: EndpointConfig, context: LaunchContext) -> None:
         pass
 
 
@@ -97,4 +117,36 @@ def build_endpoint_config(context: LaunchContext, engine_type: str) -> EndpointC
     )
     endpoint_config.validate()
     endpoint_config.load_deploy_config()
+    if context.engine_config_overrides:
+        _merge_engine_config_overrides(
+            endpoint_config.deploy_config.engine_config.configs,
+            context.engine_config_overrides,
+        )
     return endpoint_config
+
+
+def _merge_engine_config_overrides(
+    target: dict[str, Any],
+    overrides: Mapping[str, Any],
+    path: str = "engine_config",
+) -> None:
+    """Merge Motor-owned launch overrides without discarding unrelated native settings."""
+    for key, value in overrides.items():
+        key_path = "%s.%s" % (path, key)
+        if isinstance(value, Mapping):
+            current = target.get(key)
+            if current is None:
+                current = {}
+                target[key] = current
+            if not isinstance(current, dict):
+                raise ValueError("%s must be an object when a Motor-managed override is applied" % key_path)
+            _merge_engine_config_overrides(current, value, key_path)
+            continue
+        if key in target and target[key] != value:
+            logger.warning(
+                "Motor-managed engine configuration overrides %s=%r with %r",
+                key_path,
+                target[key],
+                value,
+            )
+        target[key] = deepcopy(value)

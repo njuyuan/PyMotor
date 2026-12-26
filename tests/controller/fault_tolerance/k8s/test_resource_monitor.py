@@ -21,6 +21,8 @@ Test cases are organized according to the following logical blocks:
 8. Node status extraction
 """
 
+import json
+
 import pytest
 from unittest.mock import patch, Mock
 
@@ -71,112 +73,32 @@ def create_test_monitor(
     )
 
 
-def test_resource_monitor_initialization_with_valid_params():
-    """Test ResourceMonitor initialization with valid parameters"""
-    monitor = create_test_monitor(retry_interval=30)
+def test_resource_monitor_initialization():
+    node_handler = Mock()
+    configmap_handler = Mock()
+    monitor = create_test_monitor(
+        retry_interval=30,
+        node_handler=node_handler,
+        configmap_handler=configmap_handler,
+    )
 
-    assert monitor.node_name == DEFAULT_NODE_NAME
-    assert monitor.namespace == DEFAULT_NAMESPACE
-    assert monitor.configmap_name_prefix == DEFAULT_CONFIGMAP_PREFIX
-    assert monitor.retry_interval == 30
-    assert monitor.node_change_handler is None
-    assert monitor.configmap_change_handler is None
-    assert monitor.stop_event.is_set() is False
-    assert not monitor.monitor_threads
-
-
-def test_resource_monitor_initialization_with_handlers():
-    """Test ResourceMonitor initialization with change handlers"""
-
-    def node_handler(status, ip):
-        pass
-
-    def configmap_handler(faults, ip):
-        pass
-
-    monitor = create_test_monitor(node_handler=node_handler, configmap_handler=configmap_handler)
-
+    assert (
+        monitor.node_name,
+        monitor.namespace,
+        monitor.configmap_name_prefix,
+        monitor.retry_interval,
+    ) == (DEFAULT_NODE_NAME, DEFAULT_NAMESPACE, DEFAULT_CONFIGMAP_PREFIX, 30)
     assert monitor.node_change_handler is node_handler
     assert monitor.configmap_change_handler is configmap_handler
-
-
-def test_resource_monitor_kubernetes_config_incluster_success():
-    """Test successful loading of in-cluster Kubernetes config"""
-    # This test is skipped when kubernetes is not available
-    # In real environment with kubernetes, this would work
-    # For testing purposes, we verify the logic by checking the attributes
-    monitor = create_test_monitor()
-
-    # When kubernetes is not available, v1 client is not created
-    # This test verifies the initialization logic
-    assert monitor.node_name == DEFAULT_NODE_NAME
-    assert monitor.namespace == DEFAULT_NAMESPACE
-    assert monitor.configmap_name_prefix == DEFAULT_CONFIGMAP_PREFIX
-
-
-def test_resource_monitor_kubernetes_config_incluster_failure_kubeconfig_success():
-    """Test fallback to kubeconfig when in-cluster config fails"""
-    # Simplified test - in real environment this would test config loading
-    # Here we just verify basic initialization works
-    monitor = create_test_monitor()
-
-    assert monitor.node_name == DEFAULT_NODE_NAME
-    assert monitor.retry_interval == DEFAULT_RETRY_INTERVAL
-
-
-def test_resource_monitor_kubernetes_config_both_fail():
-    """Test when both in-cluster and kubeconfig loading fail"""
-    # Simplified test - in real environment this would test error handling
-    monitor = create_test_monitor()
-
-    # Verify basic attributes are set
-    assert monitor.node_change_handler is None
-    assert monitor.configmap_change_handler is None
-
-
-def test_resource_monitor_kubernetes_not_available():
-    """Test when Kubernetes client is not available"""
-    monitor = create_test_monitor()
-
-    # Verify that v1 client was not created (when config loading fails, __init__ returns early)
+    assert not monitor.stop_event.is_set()
+    assert not monitor.monitor_threads
     assert not hasattr(monitor, "v1")
 
 
-def test_start_monitoring_success(caplog):
-    """Test successful start of monitoring"""
-    # This test would require kubernetes to be available
-    # In test environment, we verify that when kubernetes is not available,
-    # monitoring does not start
+def test_start_monitoring_without_kubernetes():
     monitor = create_test_monitor()
-
-    # Start monitoring
     monitor.start_monitoring()
-
-    # Verify that no monitoring threads were started (kubernetes not available)
-    assert len(monitor.monitor_threads) == 0
-
-
-def test_start_monitoring_hostname_not_found(caplog):
-    """Test start monitoring when hostname cannot be found"""
-    # Simplified test - in test environment without kubernetes
-    monitor = create_test_monitor()
-
-    # Start monitoring
-    monitor.start_monitoring()
-
-    # Verify that no monitoring threads were started
-    assert len(monitor.monitor_threads) == 0
-
-
-def test_start_monitoring_kubernetes_not_available(caplog):
-    """Test start monitoring when Kubernetes is not available"""
-    monitor = create_test_monitor()
-
-    # Start monitoring
-    monitor.start_monitoring()
-
-    # Verify that no monitoring threads were started (v1 is not set when config loading fails)
-    assert len(monitor.monitor_threads) == 0
+    assert not monitor.monitor_threads
 
 
 def test_stop_monitoring():
@@ -207,64 +129,9 @@ def test_stop_monitoring():
     assert not monitor.monitor_threads
 
 
-def test_is_alive_kubernetes_available():
-    """Test is_alive when Kubernetes is available"""
-    # In test environment, kubernetes is not available
+def test_is_alive_without_kubernetes():
     monitor = create_test_monitor()
-
-    # Test when stop event is not set but no threads (kubernetes not available)
     assert monitor.is_alive() is False
-
-
-def test_is_alive_kubernetes_not_available():
-    """Test is_alive when Kubernetes is not available"""
-    monitor = create_test_monitor()
-
-    # Simulate Kubernetes not available (no v1 attribute)
-    if hasattr(monitor, "v1"):
-        delattr(monitor, "v1")
-
-    assert monitor.is_alive() is False
-
-
-def test_is_alive_stop_event_set():
-    """Test is_alive when stop event is set"""
-    monitor = create_test_monitor()
-
-    # Set stop event
-    monitor.stop_event.set()
-
-    assert monitor.is_alive() is False
-
-
-def test_is_alive_no_threads():
-    """Test is_alive when no monitoring threads exist"""
-    monitor = create_test_monitor()
-
-    assert monitor.is_alive() is False
-
-
-def test_is_alive_threads_not_alive():
-    """Test is_alive when monitoring threads are not alive"""
-    monitor = create_test_monitor()
-
-    # Add thread that is not alive
-    mock_thread = Mock()
-    mock_thread.is_alive.return_value = False
-    monitor.monitor_threads = [mock_thread]
-
-    assert monitor.is_alive() is False
-
-
-def test_monitor_methods_exist():
-    """Test that monitor methods exist and are callable"""
-    monitor = create_test_monitor()
-
-    # Verify monitor methods exist
-    assert hasattr(monitor, "_monitor_node")
-    assert callable(monitor._monitor_node)
-    assert hasattr(monitor, "_monitor_configmap")
-    assert callable(monitor._monitor_configmap)
 
 
 def test_handle_node_change_added_modified():
@@ -442,10 +309,7 @@ def test_handle_configmap_change_added_modified():
 def test_handle_configmap_change_deduplication_with_actual_change():
     """Test that handler is called when fault information actually changes.
 
-    "Actual change" means a change visible at the storage level (unique fault_code
-    or associated fault_level/type changes).  Mere NPU name rotation with the same
-    code+level is NOT an actual change, because the storage model uses a dict keyed
-    by fault_code.
+    Fault codes, affected devices, and fault policy levels affect recovery.
 
     NOTE: fault_level in ConfigMap JSON uses OriginFaultLevel string values
     (e.g. "RestartNPU", "SeparateNPU"), NOT "L5"/"L6" shorthand.
@@ -698,75 +562,147 @@ def test_process_configmap_data_exception_handling():
     assert not result
 
 
-def test_get_node_ready_status_ready_true():
-    """Test extracting ready status when Ready condition is True"""
+@pytest.mark.parametrize(
+    "condition_type,status,expected",
+    [
+        ("Ready", "True", NodeStatus.READY),
+        ("Ready", "False", NodeStatus.NOT_READY),
+        ("MemoryPressure", "False", NodeStatus.NOT_READY),
+        (None, None, NodeStatus.NOT_READY),
+        ("empty", None, NodeStatus.NOT_READY),
+    ],
+)
+def test_get_node_ready_status(condition_type, status, expected):
     monitor = create_test_monitor()
+    node = Mock()
+    node.metadata.name = "test-node"
+    if condition_type is None:
+        node.status.conditions = None
+    elif condition_type == "empty":
+        node.status.conditions = []
+    else:
+        condition = Mock(type=condition_type, status=status)
+        node.status.conditions = [condition]
 
-    mock_node = Mock()
-    mock_node.metadata = Mock()
-    mock_node.metadata.name = "test-node"
-    mock_node.status = Mock()
-    mock_condition = Mock()
-    mock_condition.type = "Ready"
-    mock_condition.status = "True"
-    mock_node.status.conditions = [mock_condition]
-
-    assert monitor._get_node_ready_status(mock_node) == NodeStatus.READY
+    assert monitor._get_node_ready_status(node) == expected
 
 
-def test_get_node_ready_status_ready_false():
-    """Test extracting ready status when Ready condition is False"""
+@pytest.mark.parametrize(
+    "before,after,changed",
+    [
+        (["Ascend910-0", "Ascend910-2"], ["Ascend910-2"], True),
+        (["Ascend910-2"], ["Ascend910-0", "Ascend910-2"], True),
+        (["Ascend910-0"], ["Ascend910-2"], True),
+        (["Ascend910-0", "Ascend910-2"], ["Ascend910-2", "Ascend910-0"], False),
+        (["Ascend910-0"], ["Ascend910-0", "Ascend910-0"], False),
+        (["Ascend910-0"], [], True),
+    ],
+    ids=["clear-one", "new-device", "move-device", "reorder", "duplicate", "clear-all"],
+)
+def test_configmap_hbm_device_membership_changes(before, after, changed):
+    """A cleared UCE must reach Motor even when another NPU retains the same code."""
     monitor = create_test_monitor()
+    monitor.configmap_change_handler = Mock()
+    cm = Mock()
+    cm.metadata.name = "fault-config-test-node"
+    for names, update_time in [(before, 1), (after, 2)]:
+        faults = [
+            {
+                "fault_type": "CardUnhealthy",
+                "npu_name": name,
+                "fault_level": "RestartBusiness",
+                "fault_code": "80E01801",
+            }
+            for name in names
+        ]
+        cm.data = {
+            "DeviceInfoCfg": json.dumps(
+                {
+                    "DeviceInfo": {
+                        "DeviceList": {"huawei.com/Ascend910-Fault": faults},
+                        "UpdateTime": update_time,
+                    },
+                    "SuperPodID": 0,
+                    "ServerIndex": 42,
+                }
+            )
+        }
+        monitor._handle_configmap_change("MODIFIED", cm, cm.metadata.name)
+    assert monitor.configmap_change_handler.call_count == 1 + int(changed)
+    if changed:
+        delivered = monitor.configmap_change_handler.call_args.args[0]
+        assert {fault.npu_name for fault in delivered} == set(after)
 
-    mock_node = Mock()
-    mock_node.metadata = Mock()
-    mock_node.metadata.name = "test-node"
-    mock_node.status = Mock()
-    mock_condition = Mock()
-    mock_condition.type = "Ready"
-    mock_condition.status = "False"
-    mock_node.status.conditions = [mock_condition]
 
-    assert monitor._get_node_ready_status(mock_node) == NodeStatus.NOT_READY
-
-
-def test_get_node_ready_status_no_ready_condition():
-    """Test extracting ready status when no Ready condition exists"""
+@pytest.mark.parametrize("field,value", [("origin_fault_level", "SeparateNPU"), ("fault_category", "software")])
+def test_fault_policy_change_is_delivered_even_with_same_code_and_level(field, value):
+    """Original severity and category affect normalization even when code/device stay fixed."""
     monitor = create_test_monitor()
-
-    mock_node = Mock()
-    mock_node.metadata = Mock()
-    mock_node.metadata.name = "test-node"
-    mock_node.status = Mock()
-    mock_condition = Mock()
-    mock_condition.type = "MemoryPressure"
-    mock_condition.status = "False"
-    mock_node.status.conditions = [mock_condition]
-
-    assert monitor._get_node_ready_status(mock_node) == NodeStatus.NOT_READY
+    fault = FaultInfo(npu_name="npu-0", fault_code=0x80E01801, origin_fault_level="RestartBusiness")
+    monitor.last_fault_infos = [fault]
+    changed = fault.model_copy(update={field: value})
+    assert monitor._has_fault_info_changed([changed])
 
 
-def test_get_node_ready_status_no_conditions():
-    """Test extracting ready status when conditions is None"""
+def test_device_update_keeps_dpu_and_delete_clears_only_dpu():
+    """Each source replaces only its own snapshot. Deleting the DPU ConfigMap clears only DPU."""
     monitor = create_test_monitor()
+    handler = Mock()
+    monitor.configmap_change_handler = handler
+    dpu = FaultInfo(npu_name="Ascend910-0", fault_code=21000024, fault_level=6)
+    device = FaultInfo(npu_name="npu-0", fault_code=0x1000, fault_level=3)
+    monitor._publish_merged_faults("dpu", [dpu])
+    monitor._publish_merged_faults("device", [device])
+    assert {item.fault_code for item in handler.call_args.args[0]} == {21000024, 0x1000}
 
-    mock_node = Mock()
-    mock_node.metadata = Mock()
-    mock_node.metadata.name = "test-node"
-    mock_node.status = Mock()
-    mock_node.status.conditions = None
+    device_again = FaultInfo(npu_name="npu-1", fault_code=0x1001, fault_level=3)
+    monitor._publish_merged_faults("device", [device_again])
+    assert {item.fault_code for item in handler.call_args.args[0]} == {21000024, 0x1001}
 
-    assert monitor._get_node_ready_status(mock_node) == NodeStatus.NOT_READY
+    dpu_v2 = FaultInfo(npu_name="Ascend910-1", fault_code=21000026, fault_level=6)
+    monitor._publish_merged_faults("dpu", [dpu_v2])
+    assert {item.fault_code for item in handler.call_args.args[0]} == {21000026, 0x1001}
+
+    configmap = Mock()
+    configmap.metadata.name = "dpuinfo-test-node"
+    configmap.metadata.namespace = "kube-system"
+    configmap.data = {}
+    monitor._handle_configmap_change("DELETED", configmap, "dpuinfo-test-node")
+    assert [item.fault_code for item in handler.call_args.args[0]] == [0x1001]
 
 
-def test_get_node_ready_status_empty_conditions():
-    """Test extracting ready status when conditions list is empty"""
+def test_malformed_dpu_config_keeps_existing_dpu_faults():
+    """Unparseable DpuInfoCfg keeps the DPU snapshot. An empty DPUInfo clears it."""
     monitor = create_test_monitor()
+    handler = Mock()
+    monitor.configmap_change_handler = handler
+    dpu = FaultInfo(npu_name="Ascend910-0", fault_code=21000024, fault_level=6)
+    monitor._publish_merged_faults("dpu", [dpu])
+    handler.reset_mock()
 
-    mock_node = Mock()
-    mock_node.metadata = Mock()
-    mock_node.metadata.name = "test-node"
-    mock_node.status = Mock()
-    mock_node.status.conditions = []
+    configmap = Mock()
+    configmap.metadata.name = "dpuinfo-test-node"
+    configmap.metadata.namespace = "kube-system"
+    configmap.data = {"DpuInfoCfg": "{not-json"}
+    monitor._handle_configmap_change("MODIFIED", configmap, "dpuinfo-test-node")
+    handler.assert_not_called()
+    assert [item.fault_code for item in monitor._dpu_fault_infos] == [21000024]
 
-    assert monitor._get_node_ready_status(mock_node) == NodeStatus.NOT_READY
+    configmap.data = {"DpuInfoCfg": json.dumps({"DPUInfo": 123})}
+    monitor._handle_configmap_change("MODIFIED", configmap, "dpuinfo-test-node")
+    handler.assert_not_called()
+    assert [item.fault_code for item in monitor._dpu_fault_infos] == [21000024]
+
+    configmap.data = {"DpuInfoCfg": json.dumps({"DPUInfo": {"DPUList": {"AffectedNPU": [0]}}})}
+    monitor._handle_configmap_change("MODIFIED", configmap, "dpuinfo-test-node")
+    handler.assert_not_called()
+    assert [item.fault_code for item in monitor._dpu_fault_infos] == [21000024]
+
+    configmap.data = {"DpuInfoCfg": json.dumps({"DPUInfo": {"NodeEvent": 123}})}
+    monitor._handle_configmap_change("MODIFIED", configmap, "dpuinfo-test-node")
+    handler.assert_not_called()
+    assert [item.fault_code for item in monitor._dpu_fault_infos] == [21000024]
+
+    configmap.data = {"DpuInfoCfg": json.dumps({"DPUInfo": {}})}
+    monitor._handle_configmap_change("MODIFIED", configmap, "dpuinfo-test-node")
+    assert [item.fault_code for item in handler.call_args.args[0]] == []

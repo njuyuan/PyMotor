@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 from functools import wraps
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import HTTPException, status
+from starlette.types import ASGIApp
 
 from motor.common.logger import ApiAccessFilter, get_logger
 from motor.config.coordinator import CoordinatorConfig
@@ -37,10 +38,17 @@ class BaseCoordinatorServer:
         self._config_lock = threading.RLock()
         self.coordinator_config: CoordinatorConfig | None = None
         self._initialize_config(config)
+        if self.coordinator_config.discover_registered_model is True:
+            from motor.coordinator.api_client.conductor_api_client import ConductorApiClient
+            from motor.coordinator.api_client.controller_api_client import ControllerApiClient
+
+            # Management and each inference worker own one server per process; these clients share its config.
+            ConductorApiClient.coordinator_config = self.coordinator_config
+            ControllerApiClient.coordinator_config = self.coordinator_config
         self._service_start_timestamp = int(datetime.now(timezone.utc).timestamp())
 
     @staticmethod
-    def create_base_uvicorn_config(app: FastAPI, host: str, port: int) -> dict[str, Any]:
+    def create_base_uvicorn_config(app: ASGIApp, host: str, port: int) -> dict[str, Any]:
         """Unified Uvicorn base config."""
         api_filter = ApiAccessFilter(
             {

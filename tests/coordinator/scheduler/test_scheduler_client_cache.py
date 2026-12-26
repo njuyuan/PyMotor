@@ -15,15 +15,86 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from motor.common.http.http_client import HTTPClientPool
 from motor.common.resources.endpoint import Endpoint, EndpointStatus
-from motor.common.resources.instance import Instance, PDRole
+from motor.common.resources.instance import Instance, PDRole, InsStatus
+from motor.coordinator.domain.instance_status import _summarize_instance
 from motor.coordinator.scheduler.runtime.scheduler_client import (
     AsyncSchedulerClient,
     SchedulerClientConfig,
+    _collect_active_endpoints_from_cache,
 )
 
 
-# --- Live workload / instance membership refresh before selection ---
+@pytest.mark.asyncio
+async def test_retry_pause_blocks_scheduling_but_preserves_http_endpoint():
+    client = AsyncSchedulerClient(SchedulerClientConfig())
+    endpoint = Endpoint(id=0, ip="192.0.2.1", business_port="8000", status=EndpointStatus.NORMAL)
+    instance = Instance(
+        job_name="decode",
+        model_name="model",
+        id=1,
+        role=PDRole.ROLE_D,
+        endpoints={endpoint.ip: {0: endpoint}},
+        recovery_paused=True,
+    )
+    await client._cache.apply_add([instance])
+    assert client.is_instance_blocked(1)
+    assert await client.get_unblocked_instances(PDRole.ROLE_D) == []
+    assert _summarize_instance(instance, pool="available")["healthy"] is False
+    assert _summarize_instance(instance, pool="available")["recovery_paused"] is True
+    assert _collect_active_endpoints_from_cache(client._cache) == [(endpoint.ip, "8000")]
+    endpoint.status = EndpointStatus.ABNORMAL
+    assert _collect_active_endpoints_from_cache(client._cache) == [(endpoint.ip, "8000")]
+    endpoint.headless = True
+    assert not _collect_active_endpoints_from_cache(client._cache)
+    endpoint.headless = False
+    endpoint.status = EndpointStatus.NORMAL
+    instance.recovery_paused = False
+    await client._cache.apply_add([instance])
+    assert not client.is_instance_blocked(1)
+    assert await client.get_unblocked_instances(PDRole.ROLE_D) == [1]
+    instance.status = InsStatus.ACTIVE
+    endpoint.status = EndpointStatus.ABNORMAL
+    assert _collect_active_endpoints_from_cache(client._cache) == [(endpoint.ip, "8000")]
+    endpoint.status = EndpointStatus.NORMAL
+    client._cb_blocked_instances.add(1)
+    assert client.is_instance_blocked(1)
+    assert await client.get_unblocked_instances(PDRole.ROLE_D) == []
+    await client._cache.apply_remove([instance])
+    assert not _collect_active_endpoints_from_cache(client._cache)
+
+
+@pytest.mark.asyncio
+async def test_pause_cancels_only_paused_endpoint_and_reuses_client_on_resume():
+    client = AsyncSchedulerClient(SchedulerClientConfig())
+    instance = _mk_instance(1, PDRole.ROLE_D, endpoint_id=10)
+    endpoint = next(iter(next(iter(instance.endpoints.values())).values()))
+    pool = HTTPClientPool()
+    paused = await pool.get_client(endpoint.ip, endpoint.business_port)
+    other = await pool.get_client("192.0.2.99", "8000")
+    cancel_paused, cancel_other = AsyncMock(), AsyncMock()
+    paused.register_canceller("old-attempt", cancel_paused)
+    other.register_canceller("unaffected", cancel_other)
+    try:
+        instance.recovery_paused = True
+        await client._cache.apply_add([instance])
+        await client._notify_instance_refreshed()
+        cancel_paused.assert_awaited_once()
+        cancel_other.assert_not_awaited()
+        assert client.is_instance_blocked(instance.id)
+        assert await pool.get_client(endpoint.ip, endpoint.business_port) is paused
+        assert not paused.is_closed
+
+        cancel_paused.reset_mock()
+        instance.recovery_paused = False
+        await client._cache.apply_add([instance])
+        await client._notify_instance_refreshed()
+        cancel_paused.assert_not_awaited()
+        assert not client.is_instance_blocked(instance.id)
+    finally:
+        await pool.close_client(endpoint.ip, endpoint.business_port)
+        await pool.close_client("192.0.2.99", "8000")
 
 
 @pytest.mark.asyncio
@@ -290,3 +361,32 @@ async def test_notify_full_pull_with_no_active_endpoints_still_notifies_refreshe
 
     client.get_available_instances.assert_awaited_once()
     refreshed.assert_awaited_once_with([])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [False, True])
+async def test_non_abort_retry_preserves_connection_until_resume(abort):
+    client = AsyncSchedulerClient(SchedulerClientConfig())
+    instance = _mk_instance(101, PDRole.ROLE_D, endpoint_id=10)
+    endpoint = next(iter(next(iter(instance.endpoints.values())).values()))
+    pool = HTTPClientPool()
+    http = await pool.get_client(endpoint.ip, endpoint.business_port)
+    cancel = AsyncMock()
+    http.register_canceller("existing-decode", cancel)
+    instance.set_recovery_paused(True, cancel_inflight=False)
+    try:
+        await client._cache.apply_add([instance])
+        await client._notify_instance_refreshed()
+        cancel.assert_not_awaited()
+        assert await client.get_unblocked_instances(PDRole.ROLE_D) == []
+        instance.set_recovery_paused(abort)
+        await client._cache.apply_add([instance])
+        await client._notify_instance_refreshed()
+        if abort:
+            cancel.assert_awaited_once()
+        else:
+            cancel.assert_not_awaited()
+            assert not client.is_instance_blocked(instance.id)
+        assert not http.is_closed
+    finally:
+        await pool.close_client(endpoint.ip, endpoint.business_port)

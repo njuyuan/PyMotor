@@ -5,7 +5,7 @@ nav:
   - 用户指南:
       - 简介: user_guide/README.md
       - 用户手册目录: user_guide/menu_user_manual.md
-      - 快速开始: user_guide/quick_start_motor.md
+      - 快速开始: user_guide/quick_start.md
       - 环境准备: user_guide/environment_preparation.md
       - 通信矩阵: user_guide/communication_matrix_motor.md
       - 服务部署:
@@ -15,56 +15,101 @@ nav:
               - PD分离服务部署: user_guide/deployment/k8s/pd_disaggregation_deployment.md
               - PD混部服务部署: user_guide/deployment/k8s/pd_aggregation_deployment.md
           - Docker 部署:
+              - Controller / Coordinator 主备部署: user_guide/deployment/docker/ha.md
               - 单容器部署: user_guide/deployment/docker/single_container.md
-              - 多容器部署: user_guide/deployment/docker/multi_container.md
+              - 宿主机部署：PD分离: user_guide/deployment/docker/host/pd_disaggregation_deployment.md
+              - 宿主机部署：PD混部: user_guide/deployment/docker/host/pd_aggregation_deployment.md
+              - 云平台部署：PD分离: user_guide/deployment/docker/container/pd_disaggregation_deployment.md
+              - 云平台部署：PD混部: user_guide/deployment/docker/container/pd_aggregation_deployment.md
+              - ModelArts PD 分离部署: user_guide/deployment/docker/modelarts_role_discovery_pd_deployment.md
+              - ModelArts PD 分离部署详细说明: user_guide/deployment/docker/modelarts_role_discovery_pd_deployment_details.md
+          - Slurm 部署:
+              - 概述: user_guide/deployment/slurm/README.md
+              - 环境准备: user_guide/deployment/slurm/environment_preparation.md
+              - 服务部署: user_guide/deployment/slurm/service_deployment.md
           - Coordinator 独立部署: user_guide/deployment/standalone.md
+          - 三方引擎接入（RAS 纳管）: user_guide/deployment/third_party_engine_integration.md
           - 部署案例:
               - ModelArts 与元戎:
-                  - 简介: user_guide/deployment/cases/ModelArts&yuanrong/README.md
-                  - GLM5 8机大EP部署: user_guide/deployment/cases/ModelArts&yuanrong/ModelArts_GLM5_yuanrong_PyMotor_8Node_BigEP_Deployment_Guide.md
+                  - 简介: user_guide/deployment/cases/ModelArts_yuanrong/README.md
+                  - GLM5 8机大EP部署: user_guide/deployment/cases/ModelArts_yuanrong/ModelArts_GLM5_yuanrong_Motor_8Node_BigEP_Deployment_Guide.md
+              - K8s Motor+MemCache: user_guide/deployment/cases/K8S_Motor_Memcache/README.md
       - 配置说明:
           - 全量配置参数说明: user_guide/configuration/config_reference.md
           - 热更新配置项说明: user_guide/configuration/update_config_whitelist.md
+      - 推理引擎对接说明: user_guide/supported_inference_engines.md
       - 特性指南:
-          - 推理引擎对接说明: user_guide/features/supported_inference_engines.md
-          - EPD 分离: user_guide/features/EPD_disaggregation.md
-          - PD 分离: user_guide/features/pd_disaggregation.md
-          - KV Cache 亲和: user_guide/features/kvcache_affinity.md
-          - KV Cache Store:
-              - 概述: user_guide/features/kv_cache_store/README.md
-              - MemCache 后端: user_guide/features/kv_cache_store/backend/memcache.md
-              - Mooncake 后端: user_guide/features/kv_cache_store/backend/mooncake.md
-              - UCM 部署: user_guide/features/kv_cache_store/backend/ucm.md
-              - Yuanrong 后端: user_guide/features/kv_cache_store/backend/yuanrong.md
-          - 手动扩缩容: user_guide/features/manual_scaling.md
-          - 主备倒换: user_guide/features/fault_tolerance/standby.md
-          - 链路追踪: user_guide/features/tracing.md
-          - ScaleP2D 故障恢复: user_guide/features/fault_tolerance/scale_p2d.md
-          - 容器快照: user_guide/features/container_snapshot.md
-          - D2D 权重加载加速: user_guide/features/startup_acceleration.md
-          - 虚推健康探测: user_guide/features/sim_inference.md
-          - 故障场景重调度: user_guide/features/fault_tolerance/rescheduler.md
-          - 精度检测: user_guide/features/precision_detection.md
+          - 特性支持列表: user_guide/features/supported_features.md
+          - 推理与调度:
+              - PD 分离: user_guide/features/inference_scheduling/pd_disaggregation.md
+              - EPD 分离: user_guide/features/inference_scheduling/EPD_disaggregation.md
+              - 动态分桶调度: user_guide/features/inference_scheduling/dynamic_bucket.md
+              - 自定义选点插件快速接入: user_guide/features/inference_scheduling/scheduler_policy_plugin.md
+              - KV Cache 亲和性调度: user_guide/features/inference_scheduling/kvcache_affinity.md
+              - Render 分词能力部署: user_guide/features/inference_scheduling/render.md
+              - Agent Hint 会话亲和与调度: user_guide/features/inference_scheduling/agent_hint.md
+              - KV 池化能力部署:
+                  - 概述: user_guide/features/inference_scheduling/kv_cache_store/README.md
+                  - MemCache 后端: user_guide/features/inference_scheduling/kv_cache_store/memcache.md
+                  - KV 池化迁移能力: user_guide/features/inference_scheduling/kv_cache_store/kv_migration.md
+                  - Mooncake 后端: user_guide/features/inference_scheduling/kv_cache_store/mooncake.md
+                  - UCM 部署: user_guide/features/inference_scheduling/kv_cache_store/ucm.md
+                  - Yuanrong 后端: user_guide/features/inference_scheduling/kv_cache_store/yuanrong.md
+              - max_tokens 自适应: user_guide/features/inference_scheduling/max_tokens_adaptation.md
+          - 扩缩容与部署:
+              - 自动弹性扩缩容: user_guide/features/scaling_deployment/auto_scaling.md
+              - 手动扩缩容: user_guide/features/scaling_deployment/manual_scaling.md
+              - 容器快照: user_guide/features/scaling_deployment/container_snapshot.md
+              - D2D 权重加载: user_guide/features/scaling_deployment/startup_acceleration.md
+          - 故障与恢复:
+              - 请求重调度: user_guide/features/fault_tolerance/request_rescheduler.md
+              - 实例重调度与故障实例重启: user_guide/features/fault_tolerance/instance_rescheduling.md
+              - ScaleP2D 故障恢复: user_guide/features/fault_tolerance/scale_p2d.md
+              - DP 域缩容: user_guide/features/fault_tolerance/dp_scale_down.md
+              - 主备倒换特性: user_guide/features/fault_tolerance/standby.md
+              - 虚推健康探测: user_guide/features/fault_tolerance/sim_inference.md
+              - 服务限流: user_guide/features/fault_tolerance/rate_limiting.md
+          - 维测与安全:
+              - 精度检测特性: user_guide/features/maintenance_testing_security/precision_detection.md
+              - Tracing 能力部署: user_guide/features/maintenance_testing_security/tracing.md
+              - 数据混淆推理: user_guide/features/maintenance_testing_security/data_obfuscation.md
       - 服务维护:
           - 镜像制作: user_guide/maintenance/build_motor_image_from_vllm_ascend.md
+          - 基于麒麟系统的镜像制作: user_guide/maintenance/build_motor_image_on_kylin.md
           - 常用维护技巧: user_guide/maintenance/maintenance_tips.md
+          - 日志与诊断文件目录: user_guide/maintenance/log_directory.md
+          - 使用 LiteLLM 代理对接 Motor: user_guide/maintenance/litellm_proxy_usage.md
           - 故障案例排查: user_guide/maintenance/solutions_to_common_problems.md
+      - 组件指南:
+          - Metrics 运维指南: user_guide/components/metrics.md
       - API 参考:
           - 接口说明: user_guide/api/README.md
           - 服务接口: user_guide/api/service_interfaces.md
           - 管理接口: user_guide/api/management_interfaces.md
           - 指标接口: user_guide/api/metrics_interfaces.md
+          - 性能采集接口: user_guide/api/profiling_interface.md
           - 服务运行状态观测接口: user_guide/api/observability_interface.md
+      - 错误码参考:
+          - 使用说明: user_guide/error_code/usage_instruction.md
+          - MindIE Motor错误码参考: user_guide/error_code/error_code_reference.md
   - 设计文档:
       - 概述: design/README.md
+      - Agent Hint 会话亲和与调度: design/agent_hint.md
       - PD 分离: design/pd_disaggregation.md
+      - 原地 PD 角色切换: design/pd_role_switch.md
       - 可靠性:
           - 能力总览: design/fault_tolerance/overview.md
           - ScaleP2D 故障恢复: design/fault_tolerance/scale_p2d.md
           - FaultManager 设计: design/fault_tolerance/fault_manager.md
+          - HBM UCE 原地快恢: design/fault_tolerance/hbm_uce_recover.md
+          - Token 重推快恢: design/fault_tolerance/token_reinference.md
+          - 引擎快恢执行策略: design/fault_tolerance/fast_recovery_strategy.md
           - 主备倒换: design/fault_tolerance/standby.md
           - 精度检测: design/fault_tolerance/precision_detection.md
       - KV Conductor: design/kv_conductor.md
+      - 候选选点插件: design/scheduler_policy_plugin.md
+      - Anthropic Count Tokens 实现与验收: design/anthropic_count_tokens.md
+      - Coordinator 调度热路径 Rust 重构: design/coordinator_scheduler_rust.md
       - 扩缩容: design/scaling.md
       - CRD 部署设计: design/crd_deployment.md
       - Metrics 可观测性: design/metrics.md

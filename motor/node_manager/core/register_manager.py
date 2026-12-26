@@ -15,8 +15,9 @@ import time
 import shutil
 
 from motor.common.resources.endpoint import Endpoint
-from motor.common.resources.http_msg_spec import Ranktable, RegisterMsg, StartCmdMsg, ReregisterMsg
+from motor.common.resources.http_msg_spec import RegisterMsg, StartCmdMsg, ReregisterMsg
 from motor.common.utils.env import Env
+from motor.common.utils.net import normalize_ip_address
 from motor.common.logger import get_logger
 from motor.common.utils.singleton import ThreadSafeSingleton
 from motor.common.utils.snapshot_utils import (
@@ -29,9 +30,17 @@ from motor.common.utils.snapshot_utils import (
     MOTOR_SNAPSHOT_WEIGHT_DIR,
     MOTOR_SNAPSHOT_CONFIGMAP_DIR,
 )
-from motor.config.node_manager import HardwareType, NodeManagerConfig
+from motor.config.node_manager import NodeManagerConfig
 from motor.node_manager.api_client.controller_api_client import ControllerApiClient
 from motor.node_manager.core.api_ready_event import wait_until_api_ready
+from motor.node_manager.core.services.native_engine.ascend_device_ids import (
+    A5_DOCKER_PHYSICAL_IDS_ENV,
+    list_pod_device_ids,
+    list_visible_device_ids,
+    parse_device_id_list,
+    select_a5_docker_physical_device_ids,
+    slice_physical_device_ids,
+)
 
 logger = get_logger(__name__)
 
@@ -45,9 +54,8 @@ class RegisterManager(ThreadSafeSingleton):
         if config is None:
             config = NodeManagerConfig.from_json()
         self._config = config
+        self._enable_kv_migration = config.fault_tolerance_config.enable_kv_migration
         self.config_lock = threading.RLock()
-        self.ranktable: Ranktable = None
-        self.instance_ranktable: Ranktable = None
         self.instance_id: int = 0
         self.d2d_peer_ips: list[str] | None = None
         self.node_rank: int = 0
@@ -55,6 +63,7 @@ class RegisterManager(ThreadSafeSingleton):
         # Controller does not re-send StartCmdMsg on relaunch).
         self.master_dp_ip: str = ""
         self.role: str = ""
+        self.extra_env: dict[str, str] = {}
         self.is_working = False
 
         # for snapshot restore, should be recorded during a snapshot-enabled cold start
@@ -71,6 +80,20 @@ class RegisterManager(ThreadSafeSingleton):
         with self.config_lock:
             self._config = config
         logger.info("RegisterManager configuration updated.")
+
+    def apply_role_switch_config(self, config: NodeManagerConfig, target_role: str) -> None:
+        """Reset per-instance launch state and bind reloaded role configuration."""
+        with self.config_lock:
+            self._config = config
+            self._enable_kv_migration = config.fault_tolerance_config.enable_kv_migration
+            self.instance_id = 0
+            self.endpoints = []
+            self.d2d_peer_ips = None
+            self.node_rank = 0
+            self.master_dp_ip = ""
+            self.role = target_role
+            self.extra_env = {}
+        logger.info("RegisterManager configuration reset for role switch to %s", target_role)
 
     def get_snapshot_metadata_path(self) -> str:
         # if snapshot_metadata_path is set, return it, otherwise using configmap mounted snapshot_metadata.json and return default MOTOR_SNAPSHOT_METADATA_PATH
@@ -136,6 +159,14 @@ class RegisterManager(ThreadSafeSingleton):
             return
 
         restored_job_name = load_snapshot_metadata(snapshot_metadata_path, "job_name")
+        if ControllerApiClient.uses_probe_discovery():
+            # Static peers come from this deployment's configuration, never from a checkpoint.
+            with self.config_lock:
+                self._config.basic_config.job_name = restored_job_name
+                self._config.api_config.pod_ip = get_pod_ip()
+            ControllerApiClient.reset_heartbeat_client()
+            return
+
         restored_namespace = None
         try:
             restored_namespace = load_snapshot_metadata(snapshot_metadata_path, "namespace")
@@ -145,6 +176,25 @@ class RegisterManager(ThreadSafeSingleton):
             )
             if controller_host.endswith(".svc.cluster.local"):
                 raise
+
+        restored_controller_ip = None
+        try:
+            restored_controller_ip = load_snapshot_metadata(snapshot_metadata_path, "controller_ip")
+        except Exception:
+            controller_host = (
+                ControllerApiClient.controller_config.api_config.controller_api_dns or Env.controller_service or ""
+            )
+            try:
+                normalize_ip_address(controller_host)
+            except ValueError:
+                restored_controller_ip = None
+            else:
+                raise
+        else:
+            try:
+                restored_controller_ip = normalize_ip_address(restored_controller_ip)
+            except ValueError as e:
+                raise ValueError("Snapshot metadata field 'controller_ip' must be a valid IPv4 or IPv6 address") from e
 
         with self.config_lock:
             # Refresh job_name
@@ -165,6 +215,11 @@ class RegisterManager(ThreadSafeSingleton):
                         "[snapshot] Refreshed controller_api_dns after restore: %s",
                         ControllerApiClient.controller_config.api_config.controller_api_dns,
                     )
+
+            if restored_controller_ip is not None:
+                ControllerApiClient.controller_config.api_config.controller_api_dns = restored_controller_ip
+                ControllerApiClient.reset_heartbeat_client()
+                logger.info("[snapshot] Refreshed controller_api_dns after restore: %s", restored_controller_ip)
 
     def engine_resume_prepare(self, start_msg: StartCmdMsg) -> None:
         """Append data_parallel_master_ip to snapshot metadata for engine resume after restore from host side snapshot"""
@@ -220,6 +275,7 @@ class RegisterManager(ThreadSafeSingleton):
         self.node_rank = start_cmd.node_rank
         self.master_dp_ip = start_cmd.master_dp_ip
         self.role = start_cmd.role
+        self.extra_env = {str(k): str(v) for k, v in dict(getattr(start_cmd, "extra_env", None) or {}).items()}
 
         if (
             self._config.snapshot_config.enable_snapshot
@@ -228,7 +284,6 @@ class RegisterManager(ThreadSafeSingleton):
         ):
             self.is_snapshot_master = True
 
-        self._write_ranktable_to_file(start_cmd.ranktable)
         return True
 
     def get_restart_params(self) -> dict | None:
@@ -247,6 +302,7 @@ class RegisterManager(ThreadSafeSingleton):
             "master_dp_ip": self.master_dp_ip,
             "d2d_peer_ips": self.d2d_peer_ips,
             "node_rank": self.node_rank,
+            "extra_env": dict(self.extra_env),
         }
 
     def stop(self) -> None:
@@ -255,31 +311,6 @@ class RegisterManager(ThreadSafeSingleton):
                 self._register_thread.join(timeout=2.0)
         except Exception as e:
             logger.error("Failed to stop engine manager: %s", e)
-
-    def _write_ranktable_to_file(self, ins_ranktable: Ranktable | None):
-        """Write the instance's ranktable to a local JSON file."""
-        if ins_ranktable is None:
-            logger.info("Ranktable is None, skip writing to file")
-            return
-
-        output_path = Env.ranktable_path
-        if output_path is None:
-            logger.warning("RANKTABLE_PATH env is not set, skip writing ranktable to file")
-            return
-
-        try:
-            # If ranktable is Ranktable type, use model_dump; otherwise, use as list[DeviceInfo]
-            if isinstance(ins_ranktable, Ranktable):
-                rk_dump = ins_ranktable.model_dump(exclude_none=True)
-            else:
-                rk_dump = ins_ranktable
-
-            with open(output_path, "w", encoding="utf-8") as f:
-                json.dump(rk_dump, f, ensure_ascii=False, indent=2)
-
-            logger.info("Ranktable written to %s", output_path)
-        except Exception as e:
-            logger.error("Failed to write ranktable to file: %s", e)
 
     def _check_cmd_para(self, start_cmd: StartCmdMsg) -> bool:
         # Read config values under lock protection
@@ -329,39 +360,73 @@ class RegisterManager(ThreadSafeSingleton):
             return False
         return True
 
-    def _get_ranktable(self) -> Ranktable | None:
-        """Get ranktable from HCCL file"""
-        with self.config_lock:
-            hardware_type = str(self._config.basic_config.hardware_type)
-        if HardwareType.is_a5(hardware_type):
-            logger.info("A5 platform does not require ranktable, skip loading from HCCL file")
-            return None
+    def _get_physical_device_ids(self, device_num: int) -> list[str]:
+        """Device ids this pod reports to the Controller.
+
+        Multi-container ids follow the native engine launch order. A single
+        container reports host-visible ids sliced by ``device_offset``; the
+        engine keeps logical indices plus that offset. Registration stays
+        non-blocking when multi-container ids cannot be determined.
+        """
+        if device_num <= 0:
+            return []
+
         try:
-            with open(Env.hccl_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if self._config.single_container_config.single_container_flag:
-                device_offset = self._config.single_container_config.device_offset
-                device_num = self._config.single_container_config.device_num
-                server_list_key = 'server_list'
-                device_key = 'device'
-                if (
-                    server_list_key in data
-                    and len(data[server_list_key]) > 0
-                    and device_key in data[server_list_key][0]
-                ):
-                    data[server_list_key][0][device_key] = data[server_list_key][0][device_key][
-                        device_offset : device_offset + device_num
-                    ]
-            return Ranktable(**data)
+            with self.config_lock:
+                single = self._config.single_container_config
+                basic = self._config.basic_config
+
+            mounted_ids = parse_device_id_list(os.environ.get(A5_DOCKER_PHYSICAL_IDS_ENV))
+            if mounted_ids:
+                return select_a5_docker_physical_device_ids(
+                    os.environ,
+                    mounted_ids,
+                    device_num,
+                    single.device_offset if single.single_container_flag else 0,
+                    devices_per_endpoint=basic.parallel_config.local_world_size
+                    if basic.enable_multi_endpoints
+                    else device_num,
+                )
+
+            if single.single_container_flag:
+                device_offset = single.device_offset or 0
+                visible_ids = list_visible_device_ids()
+                physical_ids = slice_physical_device_ids(visible_ids, device_offset, device_num)
+                if physical_ids:
+                    return physical_ids
+                physical_ids = [str(device_offset + index) for index in range(device_num)]
+                logger.warning(
+                    "Single container visible devices %s cannot cover offset %d size %d; reporting logical ids %s",
+                    visible_ids,
+                    device_offset,
+                    device_num,
+                    physical_ids,
+                )
+                return physical_ids
+
+            pod_ids = list_pod_device_ids(device_num=device_num)
+            if not pod_ids:
+                return []
+            if (
+                len(pod_ids) != device_num
+                or len(set(pod_ids)) != device_num
+                or any(not part.isdigit() for part in pod_ids)
+            ):
+                logger.warning(
+                    "Pod device ids %s do not match configured device_num=%d; "
+                    "registration will omit physical device ids",
+                    pod_ids,
+                    device_num,
+                )
+                return []
+            return pod_ids
         except Exception as e:
-            logger.error("Failed to load ranktable from %s: %s", Env.hccl_path, e)
-            return None
+            logger.error("Failed to resolve physical device ids: %s", e)
+            return []
 
     def _gen_register_msg(self) -> RegisterMsg | None:
         if not self._check_config_paras():
             return None
-
-        self.ranktable = self._get_ranktable()
 
         # Read config values under lock protection
         with self.config_lock:
@@ -369,30 +434,39 @@ class RegisterManager(ThreadSafeSingleton):
             model_name = self._config.basic_config.model_name
             engine_type = self._config.basic_config.engine_type
             dispatch_capabilities = self._config.basic_config.dispatch_capabilities
+            ft_capability = self._config.basic_config.ft_capability
             role = self._config.basic_config.role
             pod_ip = self._config.api_config.pod_ip
             business_port = self._config.endpoint_config.service_ports
             bootstrap_port = self._config.endpoint_config.bootstrap_port
+            kv_events_port = self._config.kv_events_port
+            kv_replay_port = self._config.kv_replay_port
             node_manager_port = self._config.api_config.node_manager_port
             parallel_config = self._config.basic_config.parallel_config
             enable_multi_endpoints = self._config.basic_config.enable_multi_endpoints
             device_num = self._config.basic_config.device_num
             nnodes = self._config.basic_config.nnodes
 
+        physical_device_ids = self._get_physical_device_ids(device_num)
+
         register_msg = RegisterMsg(
             job_name=job_name,
             model_name=model_name,
             engine_type=engine_type,
             dispatch_capabilities=dispatch_capabilities,
+            ft_capability=ft_capability,
             role=role,
             pod_ip=pod_ip,
+            pod_uid=os.environ.get("POD_UID") if self._enable_kv_migration else None,
             business_port=business_port,
             bootstrap_port=bootstrap_port,
+            kv_events_port=kv_events_port,
+            kv_replay_port=kv_replay_port,
             nm_port=str(node_manager_port),
             parallel_config=parallel_config,
             enable_multi_endpoints=enable_multi_endpoints,
             device_num=device_num,
-            ranktable=self.ranktable,
+            physical_device_ids=physical_device_ids,
             nnodes=nnodes,
             is_master=self.is_snapshot_master,
         )
@@ -415,6 +489,7 @@ class RegisterManager(ThreadSafeSingleton):
             model_name = self._config.basic_config.model_name
             engine_type = self._config.basic_config.engine_type
             dispatch_capabilities = self._config.basic_config.dispatch_capabilities
+            ft_capability = self._config.basic_config.ft_capability
             role = self._config.basic_config.role
             pod_ip = self._config.api_config.pod_ip
             node_manager_port = self._config.api_config.node_manager_port
@@ -428,8 +503,10 @@ class RegisterManager(ThreadSafeSingleton):
             model_name=model_name,
             engine_type=engine_type,
             dispatch_capabilities=dispatch_capabilities,
+            ft_capability=ft_capability,
             role=role,
             pod_ip=pod_ip,
+            pod_uid=os.environ.get("POD_UID") if self._enable_kv_migration else None,
             nm_port=str(node_manager_port),
             parallel_config=parallel_config,
             enable_multi_endpoints=enable_multi_endpoints,

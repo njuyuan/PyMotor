@@ -28,6 +28,30 @@ def test_instance_active() -> None:
     assert instance.get_endpoints_num() == len(endpoints)
 
 
+def test_get_endpoint_ids() -> None:
+    pod_ip1, pod_ip2 = "127.0.0.1", "127.0.0.2"
+    instance = Instance(
+        job_name="test_endpoint_ids", model_name="test_model", id=1, role="prefill", parallel_config=ParallelConfig()
+    )
+    instance.add_endpoints(
+        pod_ip1,
+        {
+            0: Endpoint(id=0, ip=pod_ip1, business_port="1001"),
+            1: Endpoint(id=1, ip=pod_ip1, business_port="1002"),
+        },
+    )
+    instance.add_endpoints(pod_ip2, {2: Endpoint(id=2, ip=pod_ip2, business_port="1003")})
+
+    assert instance.get_endpoint_ids() == {0, 1, 2}
+    assert instance.get_endpoint_ids(exclude_pod_ip=pod_ip1) == {2}
+
+
+def test_get_endpoint_ids_without_endpoints() -> None:
+    instance = Instance(job_name="test_no_endpoints", model_name="test_model", id=1, role="prefill")
+
+    assert instance.get_endpoint_ids() == set()
+
+
 def test_add_endpoints() -> None:
     parallel_config = ParallelConfig(dp_size=4, tp_size=2)
     pod_ip1 = "127.0.0.1"
@@ -92,7 +116,8 @@ def test_readonly_instance_delegation() -> None:
     assert readonly_instance.get_endpoints_num() == 0
 
 
-def test_readonly_instance_modification_blocking() -> None:
+@pytest.mark.parametrize("method", ["update_instance_status", "set_recovery_paused", "finish_recovery_pause"])
+def test_readonly_instance_modification_blocking(method) -> None:
     """Test ReadOnlyInstance blocks modification methods"""
     # Create an instance
     instance = Instance(job_name="test_blocking", model_name="test_model", id=1, role="prefill")
@@ -101,11 +126,8 @@ def test_readonly_instance_modification_blocking() -> None:
     readonly_instance = ReadOnlyInstance(instance)
 
     # Test that modification methods are blocked
-    try:
-        readonly_instance.update_instance_status("inactive")
-        assert False, "Should have raised AttributeError"
-    except AttributeError as e:
-        assert "does not allow modification method 'update_instance_status'" in str(e)
+    with pytest.raises(AttributeError, match="does not allow modification"):
+        getattr(readonly_instance, method)
 
 
 def test_readonly_instance_to_instance() -> None:
@@ -449,3 +471,89 @@ def test_is_any_endpoint_paused_empty_endpoints() -> None:
         job_name="test_empty", model_name="test_model", id=1, role="prefill", parallel_config=parallel_config
     )
     assert instance.is_any_endpoint_paused() is False
+
+
+def test_update_heartbeat_matches_endpoint_id_not_dict_key() -> None:
+    """Heartbeat status is keyed by Endpoint.id even if the pod map uses local indices."""
+    instance = Instance(
+        job_name="test_hb_id",
+        model_name="test_model",
+        id=1,
+        role="decode",
+        parallel_config=ParallelConfig(dp_size=8, tp_size=2),
+        enable_multi_endpoints=True,
+    )
+    pod_ip = "10.244.66.149"
+    instance.add_endpoints(
+        pod_ip,
+        {
+            0: Endpoint(id=4, ip=pod_ip, business_port="10000"),
+            1: Endpoint(id=5, ip=pod_ip, business_port="10002"),
+            2: Endpoint(id=6, ip=pod_ip, business_port="10004"),
+            3: Endpoint(id=7, ip=pod_ip, business_port="10006"),
+        },
+    )
+
+    status = {
+        4: EndpointStatus.NORMAL,
+        5: EndpointStatus.NORMAL,
+        6: EndpointStatus.NORMAL,
+        7: EndpointStatus.NORMAL,
+    }
+    assert instance.update_heartbeat(pod_ip, timestamp=1.0, status=status) is True
+    for endpoint in instance.get_endpoints(pod_ip).values():
+        assert endpoint.status == EndpointStatus.NORMAL
+        assert endpoint.hb_timestamp == 1.0
+
+
+def test_update_heartbeat_rejects_wrong_ids() -> None:
+    instance = Instance(
+        job_name="test_hb_mismatch",
+        model_name="test_model",
+        id=1,
+        role="decode",
+        parallel_config=ParallelConfig(dp_size=4, tp_size=2),
+        enable_multi_endpoints=True,
+    )
+    pod_ip = "10.0.0.1"
+    instance.add_endpoints(
+        pod_ip,
+        {
+            4: Endpoint(id=4, ip=pod_ip, business_port="10000"),
+            5: Endpoint(id=5, ip=pod_ip, business_port="10002"),
+        },
+    )
+    assert (
+        instance.update_heartbeat(pod_ip, timestamp=1.0, status={0: EndpointStatus.NORMAL, 1: EndpointStatus.NORMAL})
+        is False
+    )
+
+
+def test_update_heartbeat_ignored_ids_use_endpoint_id() -> None:
+    instance = Instance(
+        job_name="test_hb_ignore",
+        model_name="test_model",
+        id=1,
+        role="decode",
+        parallel_config=ParallelConfig(dp_size=4, tp_size=2),
+        enable_multi_endpoints=True,
+    )
+    pod_ip = "10.0.0.1"
+    instance.add_endpoints(
+        pod_ip,
+        {
+            0: Endpoint(id=4, ip=pod_ip, business_port="10000"),
+            1: Endpoint(id=5, ip=pod_ip, business_port="10002"),
+        },
+    )
+    assert (
+        instance.update_heartbeat(
+            pod_ip,
+            timestamp=1.0,
+            status={4: EndpointStatus.NORMAL},
+            ignored_endpoint_ids={5},
+        )
+        is True
+    )
+    assert instance.get_endpoints(pod_ip)[0].status == EndpointStatus.NORMAL
+    assert instance.get_endpoints(pod_ip)[1].status != EndpointStatus.NORMAL

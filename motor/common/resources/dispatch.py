@@ -11,19 +11,21 @@
 from enum import Enum
 from typing import Any
 
+from motor.common.resources.kv_connector import get_transport_connector
+
 
 class DispatchPlan(str, Enum):
     """Coordinator dispatch execution plan for P/D separated inference."""
 
     CONCURRENT_ENGINE_SYNC = "concurrent_engine_sync"
     PREFILL_HANDOFF_DECODE = "prefill_handoff_decode"
+    DECODE_COLOCATION = "decode_colocation"
 
 
 DISPATCH_PROFILE_KEY = "dispatch_profile"
 KV_TRANSFER_CONFIG_KEY = "kv_transfer_config"
 KV_CONNECTOR_KEY = "kv_connector"
 KV_CONNECTOR_EXTRA_CONFIG_KEY = "kv_connector_extra_config"
-KV_CONNECTORS_KEY = "connectors"
 
 
 class DispatchProfile(str, Enum):
@@ -49,7 +51,7 @@ def classify_vllm_dispatch_profile(
     engine_config: Any,
     explicit_profile: str | None = None,
 ) -> DispatchProfile:
-    """Classify vLLM P/D coordination semantics from explicit config or whitelist."""
+    """Classify vLLM P/D coordination semantics from an explicit profile or connector configuration."""
     profile = _parse_explicit_profile(explicit_profile or _config_get(engine_config, DISPATCH_PROFILE_KEY))
     if profile is not None:
         return profile
@@ -66,13 +68,38 @@ def dispatch_capabilities_for_profile(profile: DispatchProfile) -> list[str]:
     return []
 
 
+def supports_vllm_decode_colocation(engine_config: Any) -> bool:
+    """Return whether a recognized connector can safely ignore absent transfer metadata.
+
+    An explicit dispatch profile alone is insufficient: it describes P/D coordination,
+    not whether a Decode engine can execute a bare request locally.
+    """
+    kv_transfer_config = _config_get(engine_config, KV_TRANSFER_CONFIG_KEY, {})
+    return _classify_vllm_kv_transfer_config(kv_transfer_config) != DispatchProfile.UNKNOWN
+
+
+def is_decode_colocation_instance(instance: Any) -> bool:
+    """Return whether an instance may execute a bare Decode co-location request."""
+    return str(
+        getattr(instance, "engine_type", "")
+    ).strip().lower() == "vllm" and DispatchPlan.DECODE_COLOCATION.value in (
+        getattr(instance, "dispatch_capabilities", None) or []
+    )
+
+
 def _classify_vllm_kv_transfer_config(kv_transfer_config: Any) -> DispatchProfile:
     if not isinstance(kv_transfer_config, dict):
         return DispatchProfile.UNKNOWN
 
     connector = _normalized(kv_transfer_config.get(KV_CONNECTOR_KEY))
-    if connector == "multiconnector":
+    if connector in ("multiconnector", "ascendmulticonnector"):
         return _classify_vllm_multi_connector(kv_transfer_config)
+
+    if connector == "mooncakeconnectorv2":
+        extra_config = kv_transfer_config.get(KV_CONNECTOR_EXTRA_CONFIG_KEY)
+        if isinstance(extra_config, dict) and _normalized(extra_config.get("use_layerwise")) == "true":
+            return DispatchProfile.TRIGGER
+        return DispatchProfile.HANDOFF
 
     if connector in _VLLM_HANDOFF_CONNECTORS:
         return DispatchProfile.HANDOFF
@@ -82,17 +109,11 @@ def _classify_vllm_kv_transfer_config(kv_transfer_config: Any) -> DispatchProfil
 
 
 def _classify_vllm_multi_connector(kv_transfer_config: dict[str, Any]) -> DispatchProfile:
-    extra_config = kv_transfer_config.get(KV_CONNECTOR_EXTRA_CONFIG_KEY, {})
-    if not isinstance(extra_config, dict):
+    try:
+        transport = get_transport_connector(kv_transfer_config)
+    except ValueError:
         return DispatchProfile.UNKNOWN
-    connectors = extra_config.get(KV_CONNECTORS_KEY, [])
-    if not isinstance(connectors, list) or len(connectors) < 2:
-        return DispatchProfile.UNKNOWN
-
-    transport_connector = connectors[0]
-    if not isinstance(transport_connector, dict):
-        return DispatchProfile.UNKNOWN
-    return _classify_vllm_kv_transfer_config(transport_connector)
+    return _classify_vllm_kv_transfer_config(transport)
 
 
 def _parse_explicit_profile(value: Any) -> DispatchProfile | None:

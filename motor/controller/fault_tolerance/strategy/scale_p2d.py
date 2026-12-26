@@ -8,19 +8,25 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+import os
 import time
 from enum import Enum
 from dataclasses import dataclass, field
 
 from motor.common.logger import get_logger
 from motor.common.alarm.scale_p2d_event import ScaleP2DEvent, ScaleP2DReason
+from motor.controller.fault_tolerance.engine_recovery.contracts import RecoveryAdvice
 from motor.controller.fault_tolerance.strategy.base import StrategyBase
 from motor.controller.core.instance_manager import InstanceManager
-from motor.common.resources import Instance, PDRole, InsStatus
+from motor.common.resources import AgentCapability, Instance, PDRole, InsStatus
 from motor.controller.fault_tolerance.fault_types import FaultLevel
+from motor.controller.fault_tolerance.instance_circuit_breaker import InstanceCircuitBreaker
 from motor.controller.api_client.node_manager_api_client import NodeManagerApiClient
 
 logger = get_logger(__name__)
+
+_FAULT_SCHEDULING_ENV = "FAULT_SCHEDULING"
+_EXTERNAL_FORCE_POD_FAILED = "external-force-pod-failed"
 
 
 class RecoveryState(str, Enum):
@@ -45,6 +51,7 @@ class RecoveryContext:
     num_node_per_instance_D: int = 1
     num_required_node: int = 1
     selected_p_instances: list[Instance] = field(default_factory=list)
+    fault_node_generations: dict[str, str] = field(default_factory=dict)
     current_state: RecoveryState = RecoveryState.INIT
     last_error: str | None = None
     start_time: float = field(default_factory=time.time)
@@ -63,6 +70,8 @@ class ScaleP2DStrategy(StrategyBase):
     3. Select Prefill instances to stop (selection algorithm is pluggable).
     4. Stop selected Prefill instances via NodeManager and release their nodes.
     """
+
+    recovery_target = RecoveryAdvice.SCALE_P2D
 
     CHECK_D_INSTANCE_STATUS_INTERVAL = 3  # seconds between D-instance status polls
 
@@ -87,6 +96,7 @@ class ScaleP2DStrategy(StrategyBase):
             instance_id: ID of the Decode instance to recover.
         """
         self.context = None
+        job_lock = None
         try:
             d_instance = InstanceManager().get_instance(instance_id)
             if d_instance is None:
@@ -99,16 +109,31 @@ class ScaleP2DStrategy(StrategyBase):
                 )
                 return
 
+            from motor.controller.fault_tolerance.fault_manager import FaultManager  # pylint: disable=cyclic-import
+
+            fault_manager = FaultManager()
+            candidate_lock = fault_manager.get_scale_p2d_lock(d_instance.job_name)
+            if not candidate_lock.acquire(blocking=False):
+                return
+            job_lock = candidate_lock
+            pending = fault_manager.get_pending_scale_p2d_nodes(d_instance.id, d_instance.job_name)
+            if pending == {}:
+                return
+
             logger.info(
                 "ScaleP2D strategy started. instance_id=%d, job_name=%s",
                 d_instance.id,
                 d_instance.job_name,
             )
             self.context = RecoveryContext(d_instance_id=d_instance.id, d_instance_job_name=d_instance.job_name)
+            self.context.fault_node_generations.update(pending or {})
 
             success = self._execute_recovery_flow()
             if success:
                 self.context.current_state = RecoveryState.SUCCESS
+                fault_manager.mark_scale_p2d_nodes_handled(
+                    self.context.d_instance_job_name, self.context.fault_node_generations
+                )
                 logger.info(
                     "ScaleP2D recovery succeeded. instance_id=%d, job_name=%s, killed_p_count=%d",
                     self.context.d_instance_id,
@@ -118,7 +143,7 @@ class ScaleP2DStrategy(StrategyBase):
             else:
                 if self.context.current_state != RecoveryState.SUCCESS:
                     self.context.current_state = RecoveryState.FAILED
-                logger.error(
+                logger.warning(
                     "ScaleP2D recovery failed. instance_id=%d, job_name=%s, "
                     "state=%s, last_error=%s, "
                     "check: 1. D instance is INACTIVE "
@@ -140,6 +165,8 @@ class ScaleP2DStrategy(StrategyBase):
                 self.context.last_error = str(e)
 
         finally:
+            if job_lock is not None:
+                job_lock.release()
             with self._lock:
                 self._is_finished = True
             if self.context is not None:
@@ -191,6 +218,10 @@ class ScaleP2DStrategy(StrategyBase):
             True if all steps succeed; False otherwise.
         """
         try:
+            # Step 0: external-force-pod-failed tries to exit the faulty Decode
+            # before Prefill preemption. A failed NodeManager send is only logged.
+            self._stop_decode_for_pod_failed()
+
             # Step 1: load Decode instance and resource requirement.
             if not self._get_d_instance():
                 return False
@@ -223,6 +254,53 @@ class ScaleP2DStrategy(StrategyBase):
             self.context.last_error = f"Error in recovery flow: {e}"
             self.context.current_state = RecoveryState.FAILED
             return False
+
+    def _stop_decode_for_pod_failed(self) -> None:
+        """Ask the faulty Decode to exit. A failed send does not stop ScaleP2D.
+
+        external-force-pod-failed does not delete the Pod by itself. The Decode
+        NodeManagers should exit so MindCluster can recycle that instance. grace
+        and external-force skip this step. If the NodeManager stop fails or raises,
+        the error is logged and Prefill preemption still runs.
+        """
+        mode = os.environ.get(_FAULT_SCHEDULING_ENV, "").strip()
+        if self.strategy_context is not None:
+            mode = self.strategy_context.fault_scheduling
+        if mode != _EXTERNAL_FORCE_POD_FAILED:
+            return
+
+        from motor.controller.core.recovery_service import terminate_instance_for_recovery
+
+        logger.info(
+            "Stopping Decode for external-force-pod-failed before ScaleP2D. instance_id=%d, job_name=%s",
+            self.context.d_instance_id,
+            self.context.d_instance_job_name,
+        )
+        try:
+            stopped = terminate_instance_for_recovery(
+                self.context.d_instance_id,
+                reason="external_force_pod_failed_scale_p2d",
+            )
+        except Exception:
+            logger.exception(
+                "Decode stop raised before ScaleP2D. instance_id=%d, job_name=%s, "
+                "check: 1. Decode instance still exists "
+                "2. NodeManager stop API is reachable",
+                self.context.d_instance_id,
+                self.context.d_instance_job_name,
+            )
+            return
+
+        if stopped:
+            return
+
+        logger.error(
+            "Decode stop failed before ScaleP2D. instance_id=%d, job_name=%s, "
+            "check: 1. Decode instance still exists "
+            "2. NodeManager stop API is reachable",
+            self.context.d_instance_id,
+            self.context.d_instance_job_name,
+        )
 
     def _get_d_instance(self) -> bool:
         """Load the faulty Decode instance and compute how many nodes are required."""
@@ -269,11 +347,16 @@ class ScaleP2DStrategy(StrategyBase):
 
     def _get_faulty_node_count(self, d_instance: Instance) -> int:
         """
-        Count Decode nodes that need replacement (L3+ faults).
+        Count unhandled L3+ hardware-fault nodes for this Decode job.
 
-        Delegates to FaultManager.get_node_fault_levels() which returns the
-        highest fault level per node for the given instance.
-        Nodes not tracked by FaultManager are conservatively counted as faulty.
+        Prefer FaultManager.get_pending_scale_p2d_nodes() and record the pending
+        nodes' fault-episode tokens. An empty result means all observed faulty
+        nodes were already handled, so no further Prefill capacity is needed.
+
+        If the hardware snapshot is unavailable (None), retain the legacy
+        fallback: count L3+ levels from FaultManager.get_node_fault_levels().
+        If no per-node data is available or a lookup fails, conservatively
+        count all instance nodes as faulty.
         """
         node_managers = d_instance.get_node_managers()
         if not node_managers:
@@ -284,7 +367,13 @@ class ScaleP2DStrategy(StrategyBase):
             # fault_tolerance/__init__ → fault_manager → strategy/__init__ → scale_p2d
             from motor.controller.fault_tolerance.fault_manager import FaultManager  # pylint: disable=cyclic-import
 
-            node_fault_levels = FaultManager().get_node_fault_levels(d_instance.id)
+            fault_manager = FaultManager()
+            pending = fault_manager.get_pending_scale_p2d_nodes(d_instance.id, d_instance.job_name)
+            if pending is not None:
+                self.context.fault_node_generations.update(pending)
+                return len(pending)
+
+            node_fault_levels = fault_manager.get_node_fault_levels(d_instance.id)
 
             if not node_fault_levels:
                 logger.warning(
@@ -390,8 +479,10 @@ class ScaleP2DStrategy(StrategyBase):
         The instance is looked up by job_name because redundant-node recovery may assign
         a new instance id while preserving the job_name.
 
-        Returns False if the current D instance is INITIAL/ACTIVE (recovered, ScaleP2D
-        not needed), missing, times out while still operational, or the strategy stops.
+        Returns False if the current D instance becomes ACTIVE (recovered, ScaleP2D
+        not needed), is missing, or the strategy stops. INITIAL is a reconfiguration
+        candidate, not proof of recovery: it may contain only part of the expected
+        endpoints, so it keeps waiting and is treated as unavailable on timeout.
         """
         self.context.current_state = RecoveryState.CHECKING
         logger.info(
@@ -428,7 +519,7 @@ class ScaleP2DStrategy(StrategyBase):
                     )
                     return False
 
-                if d_instance.status in (InsStatus.INITIAL, InsStatus.ACTIVE):
+                if d_instance.status == InsStatus.ACTIVE:
                     logger.info(
                         "D instance recovered, ScaleP2D not needed. trigger_instance_id=%d, "
                         "current_instance_id=%d, job_name=%s, status=%s",
@@ -466,7 +557,7 @@ class ScaleP2DStrategy(StrategyBase):
                 )
                 return False
 
-            if d_instance.status not in (InsStatus.INITIAL, InsStatus.ACTIVE):
+            if d_instance.status != InsStatus.ACTIVE:
                 logger.info(
                     "D instance ready for ScaleP2D. trigger_instance_id=%d, current_instance_id=%d, "
                     "job_name=%s, status=%s, waited_s=%.1f",
@@ -520,6 +611,9 @@ class ScaleP2DStrategy(StrategyBase):
 
         try:
             all_p_instances = InstanceManager().get_instances_by_role(PDRole.ROLE_P)
+            # Exclude circuit-broken Prefills from both stop selection and the remaining pool count.
+            if InstanceCircuitBreaker().enable_instance_circuit_breaker:
+                all_p_instances = self._exclude_circuit_broken_prefills(all_p_instances)
             # only INITIAL/ACTIVE instances are still operational and reachable via stop API.
             operational_p_instances = [
                 inst for inst in all_p_instances if inst.status in (InsStatus.INITIAL, InsStatus.ACTIVE)
@@ -534,6 +628,23 @@ class ScaleP2DStrategy(StrategyBase):
                     len(all_p_instances),
                 )
                 return False
+
+            # ScaleP2D stops Prefill instances, so an agent without the stop
+            # callback cannot provide capacity. Filter before selection to keep
+            # unsupported agents out of the kill plan entirely.
+            stoppable_p_instances = [
+                inst for inst in operational_p_instances if inst.supports_capability(AgentCapability.STOP)
+            ]
+            if not stoppable_p_instances:
+                self.context.last_error = "No Prefill instance agent supports the stop callback"
+                logger.error(
+                    "No stoppable Prefill instances available. instance_id=%d, "
+                    "operational_p_count=%d, reason=no_stoppable_p_instances",
+                    self.context.d_instance_id,
+                    len(operational_p_instances),
+                )
+                return False
+            operational_p_instances = stoppable_p_instances
 
             if len(operational_p_instances) < len(all_p_instances):
                 stale_inactive_ids = [
@@ -639,6 +750,18 @@ class ScaleP2DStrategy(StrategyBase):
 
         return sorted_instances[:required_num_instance_P]
 
+    def _exclude_circuit_broken_prefills(self, prefills: list[Instance]) -> list[Instance]:
+        broken_jobs = InstanceCircuitBreaker().get_circuit_broken_jobs()
+        excluded = [(instance.job_name, instance.id) for instance in prefills if instance.job_name in broken_jobs]
+        if not excluded:
+            return prefills
+        logger.info(
+            "Excluded circuit-broken Prefills from ScaleP2D. d_instance_id=%d, prefill_jobs_and_ids=%s",
+            self.context.d_instance_id,
+            excluded,
+        )
+        return [instance for instance in prefills if instance.job_name not in broken_jobs]
+
     def _kill_and_release_p_instances(self) -> bool:
         """Stop selected Prefill instances via NodeManager and release their nodes."""
         self.context.current_state = RecoveryState.KILLING
@@ -650,7 +773,30 @@ class ScaleP2DStrategy(StrategyBase):
         )
 
         killed_count = 0
+        unsupported = [
+            p_instance.id for p_instance in selected if not p_instance.supports_capability(AgentCapability.STOP)
+        ]
+        if unsupported:
+            # Validate the whole kill plan before the first stop: a capability
+            # gap discovered after stopping peers would strand a half-stopped
+            # Prefill topology with no rollback.
+            self.context.last_error = f"P instances {unsupported} agents do not support stop"
+            logger.error(
+                "ScaleP2D cannot stop P instances %s: agents do not support stop",
+                unsupported,
+            )
+            return False
         try:
+            if InstanceCircuitBreaker().enable_instance_circuit_breaker and len(
+                self._exclude_circuit_broken_prefills(selected)
+            ) != len(selected):
+                self.context.last_error = "A selected Prefill tripped the circuit breaker"
+                logger.warning(
+                    "ScaleP2D stop plan rejected. instance_id=%d, reason=%s",
+                    self.context.d_instance_id,
+                    self.context.last_error,
+                )
+                return False
             for p_instance in selected:
                 logger.debug(
                     "Stopping P instance. d_instance_id=%d, p_instance_id=%d, p_job_name=%s",
@@ -658,14 +804,13 @@ class ScaleP2DStrategy(StrategyBase):
                     p_instance.id,
                     p_instance.job_name,
                 )
-
                 for node_mgr in p_instance.get_node_managers():
                     response = NodeManagerApiClient.stop(node_mgr)
                     if not response:
                         self.context.last_error = (
                             f"Failed to stop P instance {p_instance.id} (pod_ip={node_mgr.pod_ip})"
                         )
-                        logger.error(
+                        logger.warning(
                             "Failed to stop P instance node. d_instance_id=%d, "
                             "p_instance_id=%d, p_job_name=%s, pod_ip=%s, "
                             "check: 1. NodeManager process is alive "

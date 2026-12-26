@@ -9,7 +9,11 @@
 # See the Mulan PSL v2 for more details.
 
 # Copyright Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 import configparser
 import logging
 import logging.handlers
@@ -31,11 +35,26 @@ BACKOFF_WINDOW_SECONDS = 60
 BACKOFF_BASE_SECONDS = 2
 BACKOFF_MAX_SECONDS = 120
 
+# kubectl logs -f that lives this long with 0 new lines is a quiet disconnect
+# (typical apiserver ~4h timeout), not a crash-loop / immediate pull failure.
+QUIET_FOLLOW_SECONDS = 10
+
+
+class PullOutcome(Enum):
+    """Result of one ``kubectl logs -f`` session."""
+
+    WROTE = "wrote"
+    QUIET = "quiet"
+    FAILED = "failed"
+
+
 # Configuration parameters, Configured in the 'log_config.ini' file
 # The log file size is configured in bytes.
 # For ease of reading, you are advised to set the log file size to no more than 100 MB
 # and the number of backup log files to no more than 1000.
 g_name_space = ""
+g_service_name = ""
+_SERVICE_LABEL = "motor.mindie.io/service"
 g_target_log = "./log/"
 g_max_log_size = 10000000
 g_backup_count = 10
@@ -56,6 +75,28 @@ def log_i(msg: str) -> None:
 
 def log_w(msg: str) -> None:
     logger_monitor.warning(msg)
+
+
+def pod_list_command(kubectl: str, namespace: str, service_name: str = "") -> list[str]:
+    """kubectl argv for the pods whose logs this monitor should follow."""
+    command = [kubectl, "get", "pods", "-n", namespace]
+    if service_name:
+        command.extend(["-l", f"{_SERVICE_LABEL}={service_name}"])
+    command.extend(["-o", "wide"])
+    return command
+
+
+def monitor_process_title(namespace: str, service_name: str = "") -> str:
+    """Process title delete.sh matches. A service suffix does not match another service."""
+    if service_name:
+        return f"log_monitor:{namespace}:{service_name}"
+    return f"log_monitor:{namespace}"
+
+
+def stop_file_name(namespace: str, service_name: str = "") -> str:
+    if service_name:
+        return f"stop_log_{namespace}_{service_name}"
+    return f"stop_log_{namespace}"
 
 
 def log_e(msg: str) -> None:
@@ -110,7 +151,7 @@ class LogMonitor:
         now = time.monotonic()
         prev = self._pod_backoff.get(pod_name)
         if prev is None:
-            count, _first_ts = 0, now
+            count, first_ts = 0, now
         else:
             count, first_ts = prev
             if now - first_ts > BACKOFF_WINDOW_SECONDS:
@@ -123,6 +164,16 @@ class LogMonitor:
         if count > 0:
             log_w(f"{pod_name}: restart backoff count={count}, sleeping {delay}s before re-collecting logs.")
         return delay
+
+    @staticmethod
+    def _remove_failed_empty_log(file_path: str, existed_before_pull: bool) -> None:
+        """Remove only an empty file created by the failed pull attempt."""
+        if existed_before_pull:
+            return
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
 
     def setup_rotating_logger(self, pod_name: str, log_file: str) -> logging.Logger | None:
         """
@@ -211,7 +262,7 @@ class LogMonitor:
         try:
             with (
                 subprocess.Popen(
-                    [self.cmd_kubectl, 'get', 'pods', '-n', g_name_space, '-o', 'wide'],
+                    pod_list_command(self.cmd_kubectl, g_name_space, g_service_name),
                     stdout=subprocess.PIPE,
                 ) as kubectl_cmd,
                 subprocess.Popen(
@@ -233,25 +284,38 @@ class LogMonitor:
         ts = (when or datetime.now(timezone.utc)) - timedelta(seconds=lookback_seconds)
         return ts.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    @staticmethod
+    def _pull_outcome(wrote: bool, elapsed: float) -> PullOutcome:
+        """Classify a stream session: any line, long quiet follow, or immediate fail."""
+        if wrote:
+            return PullOutcome.WROTE
+        if elapsed >= QUIET_FOLLOW_SECONDS:
+            return PullOutcome.QUIET
+        return PullOutcome.FAILED
+
     def shell_pull_log(
         self,
         pod_name: str,
         file_path: str,
         interval: float = 0.2,
         since_time: str | None = None,
-    ) -> bool:
+    ) -> PullOutcome:
         """
         Execute the kubectl command to obtain the log.
 
         :param since_time: If set, pass ``--since-time`` so reconnects only fetch
             new lines (avoids re-dumping the full container history).
+        :return: ``WROTE`` if any line was saved; ``QUIET`` if the follow lived
+            at least ``QUIET_FOLLOW_SECONDS`` with no new lines; ``FAILED`` if
+            the process exited immediately without output.
         """
-        b_write_flag = False
+        wrote = False
         abs_path = os.path.abspath(os.path.normpath(file_path))
+        started = time.monotonic()
 
         logger = self.setup_rotating_logger(pod_name, abs_path)
         if logger is None:
-            return b_write_flag
+            return PullOutcome.FAILED
 
         process = None
         try:
@@ -262,6 +326,7 @@ class LogMonitor:
                 '-n',
                 g_name_space,
                 pod_name,
+                '--all-containers=true',
             ]
             if since_time:
                 kubectl_args.extend(['--since-time', since_time])
@@ -294,7 +359,7 @@ class LogMonitor:
                         break
                     time.sleep(interval)
                     continue
-                b_write_flag = True
+                wrote = True
                 # Remove newlines and ANSI escape codes, then write to log.
                 log_line = self._strip_ansi(line.rstrip('\n'))
                 logger.info(log_line)
@@ -308,7 +373,7 @@ class LogMonitor:
                 handler.close()
                 logger.removeHandler(handler)
             log_i(f"{pod_name}: log stream session ended.")
-        return b_write_flag
+        return self._pull_outcome(wrote, time.monotonic() - started)
 
     def pull_log_and_save(self, pod_name: str, interval: float = 3) -> None:
         """
@@ -354,7 +419,12 @@ class LogMonitor:
                             "(target path already exists)."
                         )
                     index = allocated_log_index
-                if self.shell_pull_log(pod_name, file_path, since_time=since_time):
+                # Quiet follow (0 new lines after a long -f) must not reset
+                # since_time or switch files: that would re-dump full history
+                # into _1/_2/_3. Immediate failures still back off.
+                file_existed_before_pull = os.path.exists(os.path.abspath(os.path.normpath(file_path)))
+                outcome = self.shell_pull_log(pod_name, file_path, since_time=since_time)
+                if outcome is PullOutcome.WROTE:
                     # Reserve next slot for a future collector generation, but keep
                     # appending to the same file for this thread's reconnects.
                     self._pod_log_next_slot[pod_name] = max(
@@ -363,8 +433,6 @@ class LogMonitor:
                     )
                     # Capture before sleep so logs during the pause are still fetched.
                     since_time = self._kubectl_since_time()
-                    # Stream reconnect (not a pod crash-loop) — keep a short pause.
-                    # Backoff is reserved for cases that start a brand-new file.
                     delay = interval
                     log_i(
                         f"{pod_name}: Log stream ended; pausing {delay:.0f}s before "
@@ -372,16 +440,26 @@ class LogMonitor:
                         f"(same file, --since-time={since_time})."
                     )
                     time.sleep(delay)
+                elif outcome is PullOutcome.QUIET:
+                    # Do not advance since_time. If this follow was stale, the
+                    # next reconnect can still catch up from the last cursor.
+                    # Short pause — this is not a crash-loop.
+                    delay = interval
+                    log_i(
+                        f"{pod_name}: Log stream ended with no new lines; pausing {delay:.0f}s "
+                        f"before re-checking pod and reopening logs "
+                        f"(same file, --since-time={since_time})."
+                    )
+                    time.sleep(delay)
                 else:
-                    # No data written — clean up empty file to avoid slot inflation
-                    try:
-                        os.remove(file_path)
-                    except OSError:
-                        pass
-                    file_path = None
-                    allocated_log_index = None
-                    since_time = None
-                    # Failed / crash-loop pulls — exponential backoff before retry.
+                    # Immediate fail: drop only an empty file this attempt created.
+                    # If the file already has history, keep path and since_time
+                    # so a retry does not open a new slot and dump full history.
+                    self._remove_failed_empty_log(file_path, file_existed_before_pull)
+                    if not file_existed_before_pull:
+                        file_path = None
+                        allocated_log_index = None
+                        since_time = None
                     delay = self._backoff_sleep(pod_name)
                     log_w(f"{pod_name}: Failed to pull logs; pausing {delay:.0f}s before retry.")
                     time.sleep(delay)
@@ -457,7 +535,7 @@ class LogMonitor:
             return
 
         # 2、Check whether the stop file for detecting exit exists.
-        stop_file = f"stop_log_{g_name_space}"
+        stop_file = stop_file_name(g_name_space, g_service_name)
         threading.Thread(target=self.monitor_stop, args=(stop_file,), name="thread-monitor", daemon=True).start()
 
         # 3、Start collect log loop with idle timeout.
@@ -491,7 +569,7 @@ def read_config(config_file: str) -> None:
     Read and apply the contents of the configuration file.
     :param config_file: Path to the configuration file
     """
-    global g_name_space, g_target_log, g_max_log_size, g_backup_count
+    global g_name_space, g_service_name, g_target_log, g_max_log_size, g_backup_count
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     cfg_path = os.path.normpath(config_file if os.path.isabs(config_file) else os.path.join(script_dir, config_file))
@@ -523,6 +601,7 @@ def read_config(config_file: str) -> None:
         sys.exit(1)
 
     g_name_space = (config[log_section].get("name_space", g_name_space) or "").strip()
+    g_service_name = (config[log_section].get("service_name", "") or "").strip()
     out_raw = (config[log_section].get("out_path", g_target_log) or "").strip() or g_target_log
     if os.path.isabs(out_raw):
         out_base = os.path.normpath(out_raw)
@@ -541,12 +620,14 @@ def read_config(config_file: str) -> None:
     log_i(f"Read configuration: [{log_section}] succeeded. Pod logs directory (absolute): {g_target_log}")
 
 
-def _set_process_title(namespace: str) -> None:
-    """Set the process title to ``log_monitor:<namespace>`` so ``delete.sh``
-    can locate and kill the collector by namespace.  Falls back to a PID file
-    if the ``setproctitle`` package is not installed.
+def _set_process_title(namespace: str, service_name: str = "") -> None:
+    """Set the process title so ``delete.sh`` can stop this collector.
+
+    ``log_monitor:<namespace>`` is the whole namespace. ``log_monitor:<namespace>:<service>``
+    is one service, and uninstalling that service does not match the other.
+    Falls back to a PID file if ``setproctitle`` is not installed.
     """
-    title = f"log_monitor:{namespace}"
+    title = monitor_process_title(namespace, service_name)
     try:
         import setproctitle  # type: ignore[import-untyped]
 
@@ -554,10 +635,10 @@ def _set_process_title(namespace: str) -> None:
         return
     except ImportError:
         pass
-    # Fallback: write PID file for delete.sh
+    suffix = namespace if not service_name else f"{namespace}_{service_name}"
     pid_file = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
-        f".log_monitor_{namespace}.pid",
+        f".log_monitor_{suffix}.pid",
     )
     with open(pid_file, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
@@ -565,6 +646,11 @@ def _set_process_title(namespace: str) -> None:
 
 if __name__ == "__main__":
     read_config("log_config.ini")
-    _set_process_title(g_name_space)
-    log_i(f"Use the command [touch {os.getcwd()}/stop_log_{g_name_space}] to stop the background process.")
+    _set_process_title(g_name_space, g_service_name)
+    log_i(
+        f"Use the command [touch {os.getcwd()}/{stop_file_name(g_name_space, g_service_name)}] "
+        "to stop the background process."
+    )
+    if g_service_name:
+        log_i(f"Collecting logs for service {g_service_name} in namespace {g_name_space}.")
     LogMonitor().do()

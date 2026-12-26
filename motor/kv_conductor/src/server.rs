@@ -18,13 +18,15 @@
 //! - `POST /events`         — Ingest KV cache events from workers
 //! - `GET /health`          — Health check
 //! - `GET /workers`         — List registered workers (debug)
+//! - `GET /metrics`         — Prometheus metrics endpoint
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     body::Bytes,
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -37,6 +39,7 @@ use tower_http::trace::TraceLayer;
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 use crate::error::KvConductorError;
+use crate::metrics::{MetricEventSource, QueryEndpoint, QueryErrorKind, QueryResultKind};
 use crate::protocols::*;
 use crate::registry::WorkerRegistry;
 
@@ -60,7 +63,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/query_by_hash", post(query_by_hash_handler))
         .route("/events", post(events_handler))
         .route("/health", get(health_handler))
-        .route("/workers", get(workers_handler));
+        .route("/workers", get(workers_handler))
+        .route("/metrics", get(metrics_handler));
 
     // Raise the global body limit — DeepSeek V4 queries carry 400K+ token
     // IDs (~2.4 MB JSON body), beyond axum's 2 MB default.
@@ -94,7 +98,7 @@ async fn register_handler(
             Json(serde_json::json!({"status": "ok"})),
         ),
         Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            error_status(&e),
             Json(serde_json::json!({"error": e.to_string()})),
         ),
     }
@@ -186,21 +190,100 @@ fn ok_query_response(response: QueryResponse, msgpack: bool) -> Response {
     }
 }
 
+fn response_has_match(response: &QueryResponse) -> bool {
+    response
+        .tenants
+        .values()
+        .any(|instances| instances.values().any(|imd| imd.longest_matched > 0))
+}
+
+fn error_status(error: &KvConductorError) -> StatusCode {
+    match error {
+        KvConductorError::InvalidIdentity(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn query_result_response(
+    result: Result<QueryResponse, KvConductorError>,
+    msgpack: bool,
+    registry: &WorkerRegistry,
+    endpoint: QueryEndpoint,
+    started: Instant,
+) -> Response {
+    let metrics = registry.metrics();
+    let (mut response, kind) = match result {
+        Ok(response) => {
+            let kind = if response_has_match(&response) {
+                QueryResultKind::Hit
+            } else {
+                QueryResultKind::Miss
+            };
+            (ok_query_response(response, msgpack), kind)
+        }
+        Err(KvConductorError::NoIndexer {
+            model_name,
+            tenant_id,
+        }) => {
+            metrics.record_query_error(endpoint, QueryErrorKind::NoIndexer);
+            let message = format!("no indexer for model={model_name} tenant={tenant_id}");
+            (
+                query_error_response(StatusCode::NOT_FOUND, &message, msgpack),
+                QueryResultKind::NoIndexer,
+            )
+        }
+        Err(KvConductorError::NoWorkers { tenant_id, .. }) => (
+            empty_tenant_response(&tenant_id, msgpack),
+            QueryResultKind::Empty,
+        ),
+        Err(error) => {
+            let status = error_status(&error);
+            let (reason, kind) = if status == StatusCode::BAD_REQUEST {
+                (QueryErrorKind::BadRequest, QueryResultKind::BadRequest)
+            } else {
+                (QueryErrorKind::Internal, QueryResultKind::Error)
+            };
+            metrics.record_query_error(endpoint, reason);
+            (
+                query_error_response(status, &error.to_string(), msgpack),
+                kind,
+            )
+        }
+    };
+    if registry.identity_config().enabled() && response.status() == StatusCode::OK {
+        response
+            .headers_mut()
+            .insert("x-kv-identity-protocol", HeaderValue::from_static("1"));
+    }
+    metrics.record_query_result(endpoint, kind, started.elapsed().as_secs_f64());
+    response
+}
+
 /// POST /query
 ///
 /// Request body: `{ "model": "...", "block_size": 128, "token_ids": [...], "tenant_id": "default" }`
 ///
 /// Response: `{ "<tenant_id>": { "<instance_id>": { "longest_matched": N,
+/// "cpu_global_hit": N, "disk_global_hit": N,
 /// "DP": { "<rank>": { "matched_tokens": N, "npu_blocks": N,
-/// "cpu_blocks": N, "disk_blocks": N } } } } }`
+/// "cpu_blocks": N, "disk_blocks": N, "npu_end": N, "cpu_end": N,
+/// "disk_end": N, "cpu_global_hit": N, "disk_global_hit": N } } } } }`
 ///
 /// Both JSON (default) and MessagePack (`Content-Type: application/msgpack`)
 /// encodings are accepted; the response is returned in the request's encoding.
 async fn query_handler(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let t0 = Instant::now();
     let msgpack = is_msgpack_content_type(&headers);
+    let metrics = state.registry.metrics();
     let req = match parse_query_body::<QueryRequest>(&headers, &body) {
         Ok(parsed) => parsed,
         Err(message) => {
+            metrics.record_query_error(QueryEndpoint::Query, QueryErrorKind::BadRequest);
+            metrics.record_query_result(
+                QueryEndpoint::Query,
+                QueryResultKind::BadRequest,
+                t0.elapsed().as_secs_f64(),
+            );
             return query_error_response(StatusCode::BAD_REQUEST, &message, msgpack);
         }
     };
@@ -213,25 +296,13 @@ async fn query_handler(State(state): State<AppState>, headers: HeaderMap, body: 
         "query request"
     );
 
-    match state.registry.query(&req).await {
-        Ok(response) => ok_query_response(response, msgpack),
-        Err(KvConductorError::NoIndexer {
-            model_name,
-            tenant_id,
-        }) => query_error_response(
-            StatusCode::NOT_FOUND,
-            &format!("no indexer for model={model_name} tenant={tenant_id}"),
-            msgpack,
-        ),
-        Err(KvConductorError::NoWorkers {
-            model_name: _,
-            tenant_id,
-        }) => {
-            // Return empty response structure matching expected format
-            empty_tenant_response(&tenant_id, msgpack)
-        }
-        Err(e) => query_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), msgpack),
-    }
+    query_result_response(
+        state.registry.query(&req).await,
+        msgpack,
+        &state.registry,
+        QueryEndpoint::Query,
+        t0,
+    )
 }
 
 /// POST /query_by_hash
@@ -244,10 +315,18 @@ async fn query_by_hash_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let t0 = Instant::now();
     let msgpack = is_msgpack_content_type(&headers);
+    let metrics = state.registry.metrics();
     let req = match parse_query_body::<QueryByHashRequest>(&headers, &body) {
         Ok(parsed) => parsed,
         Err(message) => {
+            metrics.record_query_error(QueryEndpoint::QueryByHash, QueryErrorKind::BadRequest);
+            metrics.record_query_result(
+                QueryEndpoint::QueryByHash,
+                QueryResultKind::BadRequest,
+                t0.elapsed().as_secs_f64(),
+            );
             return query_error_response(StatusCode::BAD_REQUEST, &message, msgpack);
         }
     };
@@ -260,25 +339,13 @@ async fn query_by_hash_handler(
         "query_by_hash request"
     );
 
-    match state.registry.query_by_hash(&req).await {
-        Ok(response) => ok_query_response(response, msgpack),
-        Err(KvConductorError::NoIndexer {
-            model_name,
-            tenant_id,
-        }) => query_error_response(
-            StatusCode::NOT_FOUND,
-            &format!("no indexer for model={model_name} tenant={tenant_id}"),
-            msgpack,
-        ),
-        Err(KvConductorError::NoWorkers {
-            model_name: _,
-            tenant_id,
-        }) => {
-            // Return empty response structure matching expected format
-            empty_tenant_response(&tenant_id, msgpack)
-        }
-        Err(e) => query_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string(), msgpack),
-    }
+    query_result_response(
+        state.registry.query_by_hash(&req).await,
+        msgpack,
+        &state.registry,
+        QueryEndpoint::QueryByHash,
+        t0,
+    )
 }
 
 /// POST /events
@@ -288,6 +355,19 @@ async fn events_handler(
     State(state): State<AppState>,
     Json(mut batch): Json<KvEventBatch>,
 ) -> (StatusCode, Json<serde_json::Value>) {
+    if state.registry.identity_config().enabled() {
+        state
+            .registry
+            .metrics()
+            .record_event_batch(MetricEventSource::Http, false);
+        let error = KvConductorError::InvalidIdentity(
+            "HTTP /events does not carry the identity evidence required by v1".into(),
+        );
+        return (
+            error_status(&error),
+            Json(serde_json::json!({"error": error.to_string()})),
+        );
+    }
     tracing::debug!(
         instance_id = %batch.instance_id,
         num_events = batch.events.len(),
@@ -354,6 +434,10 @@ async fn events_handler(
     }
 
     if !errors.is_empty() {
+        state
+            .registry
+            .metrics()
+            .record_event_batch(MetricEventSource::Http, false);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -364,6 +448,10 @@ async fn events_handler(
         );
     }
 
+    state
+        .registry
+        .metrics()
+        .record_event_batch(MetricEventSource::Http, true);
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -387,4 +475,18 @@ async fn workers_handler(State(state): State<AppState>) -> Json<serde_json::Valu
         "workers": workers,
         "indexer": indexer,
     }))
+}
+
+/// GET /metrics
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let body = state.registry.render_metrics().await;
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }

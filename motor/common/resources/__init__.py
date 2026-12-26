@@ -16,13 +16,19 @@ __all__ = [
     # From http_msg_spec
     "RegisterMsg",
     "StartCmdMsg",
-    "Ranktable",
-    "ServerInfo",
     "ReregisterMsg",
+    "AdoptDeviceInfo",
+    "AdoptEndpointSpec",
+    "AdoptInstanceMsg",
+    "AdoptEndpointResult",
+    "AdoptInstanceResponse",
     "HeartbeatMsg",
     "TerminateInstanceMsg",
     "InsEventMsg",
     "EventType",
+    "SwitchRoleMsg",
+    "DrainEnginesMsg",
+    "PDSwitchMsg",
     # From instance
     "Instance",
     "PDRole",
@@ -30,6 +36,9 @@ __all__ = [
     "InsStatus",
     "InsConditionEvent",
     "NodeManagerInfo",
+    "AgentCapability",
+    "NODE_MANAGER_CAPABILITIES",
+    "EXTERNAL_AGENT_CAPABILITIES",
     "ParallelConfig",
     # From endpoint
     "Endpoint",
@@ -42,13 +51,19 @@ __all__ = [
 from .http_msg_spec import (
     RegisterMsg,
     StartCmdMsg,
-    Ranktable,
-    ServerInfo,
     ReregisterMsg,
+    AdoptDeviceInfo,
+    AdoptEndpointSpec,
+    AdoptInstanceMsg,
+    AdoptEndpointResult,
+    AdoptInstanceResponse,
     HeartbeatMsg,
     TerminateInstanceMsg,
     InsEventMsg,
     EventType,
+    SwitchRoleMsg,
+    DrainEnginesMsg,
+    PDSwitchMsg,
 )
 
 # Import from instance
@@ -59,6 +74,9 @@ from .instance import (
     InsStatus,
     InsConditionEvent,
     NodeManagerInfo,
+    AgentCapability,
+    NODE_MANAGER_CAPABILITIES,
+    EXTERNAL_AGENT_CAPABILITIES,
     ParallelConfig,
 )
 

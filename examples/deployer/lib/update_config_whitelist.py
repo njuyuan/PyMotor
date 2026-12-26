@@ -34,15 +34,20 @@ UPDATE_CONFIG_WHITELIST = {
             "observability_enable",
             "metrics_ttl",
         ],
+        "fault_tolerance_config": [
+            "instance_circuit_breaker_window",
+        ],
     },
     "motor_coordinator_config": {
         "logging_config": [
             "log_level",
         ],
+        "count_tokens_config": ["timeout_seconds", "max_inflight"],
         "exception_config": [
             "max_retry",
             "retry_delay",
             "first_token_timeout",
+            "decode_first_token_timeout",
             "infer_timeout",
         ],
         "timeout_config": [
@@ -51,6 +56,7 @@ UPDATE_CONFIG_WHITELIST = {
             "read_timeout",
             "write_timeout",
             "keep_alive_timeout",
+            "engine_client_keepalive_expiry",
         ],
     },
     "motor_nodemanger_config": {

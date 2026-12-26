@@ -23,7 +23,6 @@ spec:
       schedulerName: volcano
       nodeSelector:
         accelerator: huawei-Ascend910
-        accelerator-type: module-910b-8
       terminationGracePeriodSeconds: 30
       automountServiceAccountToken: false
       securityContext:
@@ -45,10 +44,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            - name: ASCEND_ALLOCATED_DEVICES
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['huawei.com/Ascend910']
             - name: CONFIGMAP_PATH
               value: /mnt/configmap
             - name: CONFIG_PATH
-              value: /usr/local/Ascend/pyMotor/conf
+              value: /usr/local/Ascend/Motor/conf
           lifecycle:
                 preStop:
                   exec:
@@ -89,6 +92,18 @@ spec:
             mountPath: /dev/infiniband
           - name: hisi-hdc
             mountPath: /dev/hisi_hdc
+          - name: dcmi
+            mountPath: /usr/local/dcmi
+            readOnly: true
+          - name: npu-smi
+            mountPath: /usr/local/bin/npu-smi
+            readOnly: true
+          - name: ascend-install-info
+            mountPath: /etc/ascend_install.info
+            readOnly: true
+          - name: hccn-tool
+            mountPath: /usr/bin/hccn_tool
+            readOnly: true
       volumes:
       - name: data
         hostPath:
@@ -103,7 +118,7 @@ spec:
       - name: dshm
         emptyDir:
           medium: Memory
-          sizeLimit: 4Gi
+          sizeLimit: 256Gi
       - name: coredump
         hostPath:
           path: /var/coredump
@@ -134,3 +149,18 @@ spec:
       - name: hisi-hdc
         hostPath:
           path: /dev/hisi_hdc
+      - name: dcmi
+        hostPath:
+          path: /usr/local/dcmi
+      - name: npu-smi
+        hostPath:
+          path: /usr/local/bin/npu-smi
+          type: File
+      - name: ascend-install-info
+        hostPath:
+          path: /etc/ascend_install.info
+          type: File
+      - name: hccn-tool
+        hostPath:
+          path: /usr/bin/hccn_tool
+          type: File

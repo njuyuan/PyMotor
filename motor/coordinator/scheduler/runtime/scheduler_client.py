@@ -15,59 +15,105 @@ import time
 import uuid
 from dataclasses import dataclass
 from enum import Enum
+from types import MappingProxyType
 from typing import Any, Awaitable, Callable
 
 import msgspec
 import zmq
 
-from motor.common.resources.instance import Instance, PDRole
-from motor.common.resources.endpoint import Endpoint, Workload
+from motor.common.http.http_client import HTTPClientPool
+from motor.common.logger import get_logger
+from motor.common.resources.endpoint import Endpoint, Workload, WorkloadAction
+from motor.common.resources.instance import Instance, PDRole, InsStatus
+from motor.config.coordinator import (
+    KV_AFFINITY_MODE_UNIFIED,
+    KV_AFFINITY_MODES,
+    KvAffinityConfig,
+    KvcLifecycleConfig,
+    PolicyPluginConfig,
+    normalize_policy_plugins,
+)
 from motor.coordinator.domain import (
     InstanceReadiness,
     UpdateWorkloadParams,
     readiness_from_instances,
 )
-from motor.coordinator.scheduler.runtime.zmq_protocol import (
-    SchedulerRequest,
-    SchedulerResponse,
-    SchedulerRequestType,
-    SchedulerResponseType,
-    INSTANCE_CHANGE_TOPIC,
-    CIRCUIT_BREAKER_TOPIC,
-    CANDIDATE_POLICY_LOAD_BALANCE,
-    CANDIDATE_POLICY_ROUND_ROBIN,
-    CANDIDATE_POLICY_KV_CACHE_AFFINITY,
-    pack_send_frames,
-    unpack_recv_payload,
-    ZMQMessageSerializer,
+from motor.coordinator.domain.cache_declaration import (
+    CacheDeclarationTable,
+    cache_lifecycle_sweep_interval_s,
+    create_cache_declaration_table_from_env,
 )
-from motor.common.logger import get_logger
-from motor.config.coordinator import (
-    KV_AFFINITY_MODE_UNIFIED,
-    KV_AFFINITY_MODES,
-    KvAffinityConfig,
-)
-from motor.coordinator.fault_tolerance.precision.streak_result import (
-    PrecisionStreakResult,
-)
-from motor.coordinator.scheduler.policy.load_balance import LoadBalancePolicy
-from motor.coordinator.scheduler.policy.round_robin import RoundRobinPolicy
-from motor.coordinator.scheduler.policy.kv_cache_affinity import KvCacheAffinityPolicy
-from motor.coordinator.domain.workload_calculator import calculate_demand_workload
 from motor.coordinator.domain.scheduling_pin import (
     resolve_pinned_instance,
     select_endpoint_for_instance,
 )
+from motor.coordinator.domain.workload_calculator import (
+    calculate_committed_workload,
+    calculate_demand_workload,
+)
+from motor.coordinator.fault_tolerance.precision.streak_result import (
+    PrecisionStreakResult,
+)
 from motor.coordinator.models.request import RequestInfo
+from motor.coordinator.scheduler.allocate_arbitration import (
+    ArbitrationContext,
+    select_authoritative_allocate_candidate,
+    select_valid_candidate,
+)
+from motor.coordinator.scheduler.policy.dynamic_bucket import (
+    MultiBucketSelector,
+)
+from motor.coordinator.scheduler.policy.api import CandidateId, CandidateSnapshot, RequestContext, SelectionInput
+from motor.coordinator.scheduler.policy.plugin_runner import PolicyRunner
+from motor.coordinator.scheduler.runtime.agent_hint_lifecycle import (
+    build_manage_request_body,
+)
+from motor.coordinator.scheduler.runtime.builtin_endpoint_policy import get_builtin_endpoint_policy
+from motor.coordinator.scheduler.runtime.dp_stats import DpStatsLogger
+from motor.coordinator.scheduler.runtime.scheduling_obs_metrics import (
+    get_scheduling_obs_metrics,
+    record_selection_kv_context,
+)
+from motor.coordinator.scheduler.runtime.kv_usage import (
+    KvUsageShmReader,
+    get_endpoint_kv_cache_usage,
+    set_kv_usage_reader,
+    update_kv_usage_cache,
+)
+from motor.coordinator.scheduler.runtime.session_affinity import (
+    NEW_PIN_OUTCOMES,
+    PLACEMENT_BALANCED,
+    SessionAffinityTable,
+    create_session_affinity_from_env,
+    resolve_session_pin,
+    select_balanced_instance,
+    session_affinity_placement_mode,
+    session_affinity_route_enabled,
+)
+from motor.coordinator.scheduler.runtime.zmq_protocol import (
+    AGENT_STATUS_TOPIC,
+    CANDIDATE_POLICY_KV_CACHE_AFFINITY,
+    CANDIDATE_POLICY_LOAD_BALANCE,
+    CIRCUIT_BREAKER_TOPIC,
+    INSTANCE_CHANGE_TOPIC,
+    SchedulerRequest,
+    SchedulerRequestType,
+    SchedulerResponse,
+    SchedulerResponseType,
+    ZMQMessageSerializer,
+    pack_send_frames,
+    unpack_recv_payload,
+)
 
 logger = get_logger(__name__)
 
 # Callback signature: receives active endpoint list [(ip, port), ...], returns None
 OnInstanceRefreshedCallback = Callable[[list[tuple[str, str]]], Awaitable[None]]
 
-# Number of affinity-ranked candidates a prefill request proposes to the scheduler. The scheduler
-# re-picks among them by its authoritative workload ledger, spreading bursts across the top few.
-_AFFINITY_CANDIDATE_TOPK = 3
+_MAX_CAS_ALLOCATE_ATTEMPTS = 64
+# Upper bound on declarations released per keeper tick: a burst of simultaneous
+# expiries releases in batches instead of one long event-loop stall.
+_SWEEP_RELEASE_BATCH = 64
 
 
 class SchedulerRequestFailureReason(str, Enum):
@@ -89,8 +135,8 @@ def _collect_active_endpoints_from_cache(
     cache: "_SchedulerInstanceCache",
 ) -> list[tuple[str, str]]:
     """
-    Extract status=normal (ip, business_port) from SchedulerInstanceCache.
-    Keeps endpoints whose status is normal.
+    Extract HTTP client membership from SchedulerInstanceCache.
+    Preserve active/paused members through delayed health updates after retry.
     """
     endpoints: list[tuple[str, str]] = []
     for role in (PDRole.ROLE_E, PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U):
@@ -99,8 +145,12 @@ def _collect_active_endpoints_from_cache(
                 continue
             for pod_eps in (inst.endpoints or {}).values():
                 for ep in (pod_eps or {}).values():
+                    if ep.headless:
+                        continue
                     status_val = ep.status.value if hasattr(ep.status, "value") else str(ep.status)
-                    if status_val == "normal":
+                    # Retain clients for a live member even if its health heartbeat
+                    # lags a successful retry. Scheduling readiness is a separate gate.
+                    if inst.recovery_paused or inst.status == InsStatus.ACTIVE or status_val == "normal":
                         endpoints.append((ep.ip, str(ep.business_port)))
     return endpoints
 
@@ -155,6 +205,14 @@ class _SchedulerInstanceCache:
 
     def get_instances(self, role: PDRole) -> list[Instance]:
         return self._instance_cache.get(role, [])
+
+    def is_recovery_paused(self, instance_id: int) -> bool:
+        """Constant-size role lookup; no topology copy on the scoring hot path."""
+        return any(
+            instance.recovery_paused
+            for role_map in self._instance_map.values()
+            if (instance := role_map.get(instance_id)) is not None
+        )
 
     async def replace_all(self, role: PDRole, instances: list[Instance]) -> None:
         """Update cache for one role only; incremental map update to reduce lock hold time."""
@@ -473,14 +531,16 @@ class _SchedulerTransport:
 # incremental delta ({"event": "add"|"del", "instances": [...]}) or None for version-only messages.
 OnInstanceChangeNotify = Callable[[int | None, dict | None], Awaitable[None]]
 
+# Callback when an out-of-band agent_status event is received from Scheduler PUB
+# (multipart: [topic, msgpack_payload]); args: session_id, state, epoch.
+OnAgentStatusEventNotify = Callable[[str, str, int | None], Awaitable[None]]
+
 # Callback when circuit breaker state change is received from Scheduler PUB
 OnCircuitBreakerChangeNotify = Callable[[int, str], Awaitable[None]]
 # args: instance_id, state ("open"|"closed")
 
 # ZMQ PUB does not queue; SUB must be ready before PUB sends. Short delay after connect.
 _INSTANCE_PUB_SUB_SETTLE_MS = 150
-# Roles that should use kv_cache_affinity scheduling.
-_KVA_SELECT_ROLES = frozenset({PDRole.ROLE_P, PDRole.ROLE_U})
 
 
 class _InstancePushSubscriber:
@@ -496,10 +556,12 @@ class _InstancePushSubscriber:
         sub_address: str,
         on_instance_change: OnInstanceChangeNotify,
         on_circuit_breaker_change: OnCircuitBreakerChangeNotify | None = None,
+        on_agent_status_event: OnAgentStatusEventNotify | None = None,
     ) -> None:
         self._sub_address = sub_address
         self._on_instance_change = on_instance_change
         self._on_circuit_breaker_change = on_circuit_breaker_change
+        self._on_agent_status_event = on_agent_status_event
         self._context: zmq.asyncio.Context | None = None
         self._socket: zmq.asyncio.Socket | None = None
         self._stop_event = asyncio.Event()
@@ -565,6 +627,15 @@ class _InstancePushSubscriber:
                                 int(payload.get("instance_id", 0)),
                                 str(payload.get("state", "")),
                             )
+                    elif topic == AGENT_STATUS_TOPIC and self._on_agent_status_event:
+                        payload = self._parse_msgpack_frame(frames, 1)
+                        if payload and isinstance(payload, dict):
+                            raw_epoch = payload.get("epoch")
+                            await self._on_agent_status_event(
+                                str(payload.get("session_id", "")),
+                                str(payload.get("state", "")),
+                                raw_epoch if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else None,
+                            )
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
@@ -607,14 +678,43 @@ class SchedulerClientConfig:
     instance_pub_address: str = ""  # SUB to Scheduler PUB for instance-change push; empty disables
     timeout: float = 5.0
     reconnect_interval: float = 5.0
+    prefill_scheduler_type: str | None = None
+    decode_scheduler_type: str | None = None
+    # Optional default applied to both roles when the per-role fields are unset (tests).
     scheduler_type: str | None = None
+    policy_plugin: list[PolicyPluginConfig] | list[dict] | None = None
     client_index: int = 0
     client_count: int = 1
     endpoint_instance_score_weight: float = 0.05
+    # Sequence-length bucket layout. Boundaries are inclusive upper bounds in
+    # tokens; medians/counts/scales are aligned one-to-one with the buckets. An
+    # empty scales list broadcasts its default to every bucket, and an empty or
+    # missing boundaries list falls back to a single 32K boundary.
+    dynamic_bucket_length_scales: list[float] | None = None
+    dynamic_bucket_load_scales: list[float] | None = None
+    dynamic_bucket_boundaries: list[int] | None = None
+    dynamic_bucket_medians: list[int] | None = None
+    dynamic_bucket_counts: list[int] | None = None
+    dynamic_bucket_legacy_layout: bool = False
     # kv_cache_affinity tunables (see SchedulerConfig.kv_affinity).
     kv_affinity: KvAffinityConfig | None = None
+    # Soft-priority admission (Agent Hint `priority`, Phase 3): endpoints whose
+    # workload score reaches priority_load_threshold are excluded for NORMAL
+    # requests (priority < priority_admission_level); high-priority requests bypass
+    # the gate. The gate never empties the pool (availability first); 0 disables.
+    priority_load_threshold: int = 0
+    priority_admission_level: int = 3
+    # Soft affinity capacity gate (0 disables; see SchedulerConfig).
+    affinity_load_gate_ratio: float = 0.0
+    dp_stats_window: int = 60
+    # Each inference worker dumps its request counts every dp_stats_window seconds.
+    # Obs/standby (worker_index is None) leave this off.
+    log_dp_stats: bool = False
     tls_config: Any | None = None
     on_instance_refreshed: OnInstanceRefreshedCallback | None = None
+    # KVC-L0 (Agent Hint lifecycle): finalize -> engine evict. None/disabled
+    # keeps the management path inert (default off).
+    kvc_lifecycle: KvcLifecycleConfig | None = None
 
 
 class AsyncSchedulerClient:
@@ -623,7 +723,16 @@ class AsyncSchedulerClient:
     Implements SchedulingFacade (select_and_allocate, update_workload) for BaseRouter injection.
     """
 
+    # Declared at class scope so instances built without ``__init__`` (tests construct
+    # clients with ``__new__`` plus fake attributes) resolve the keeper as disabled
+    # instead of raising AttributeError.
+    _cache_declarations: CacheDeclarationTable | None = None
+    _cache_lifecycle_task: asyncio.Task | None = None
+    _policy_runners = MappingProxyType({})
+
     def __init__(self, config: SchedulerClientConfig):
+        plugin_configs = normalize_policy_plugins(config.policy_plugin if config.policy_plugin is not None else [])
+        self._policy_runners = {role: PolicyRunner(item, role=role) for item in plugin_configs for role in item.role}
         self.scheduler_address = config.scheduler_address
         self.timeout = config.timeout
         self._client_index = max(0, config.client_index)
@@ -636,6 +745,14 @@ class AsyncSchedulerClient:
         self._request_id_prefix = uuid.uuid4().hex
         self._request_seq = 0
         self._endpoint_instance_score_weight = max(0.0, config.endpoint_instance_score_weight)
+        self._dynamic_bucket_selector = MultiBucketSelector(
+            boundaries=config.dynamic_bucket_boundaries or [32 * 1024],
+            medians=config.dynamic_bucket_medians or None,
+            counts=config.dynamic_bucket_counts or None,
+            legacy_layout=config.dynamic_bucket_legacy_layout,
+            length_scales=config.dynamic_bucket_length_scales or None,
+            load_scales=config.dynamic_bucket_load_scales or None,
+        )
         affinity = config.kv_affinity or KvAffinityConfig()
         mode = str(affinity.mode or KV_AFFINITY_MODE_UNIFIED).lower()
         if mode not in KV_AFFINITY_MODES:
@@ -654,17 +771,34 @@ class AsyncSchedulerClient:
         self._kv_affinity_w_npu = max(0.0, float(affinity.w_npu))
         self._kv_affinity_w_cpu = max(0.0, float(affinity.w_cpu))
         self._kv_affinity_w_disk = max(0.0, float(affinity.w_disk))
+        self._kv_affinity_w_cpu_remote = max(0.0, float(affinity.w_cpu_remote))
+        self._kv_affinity_w_disk_remote = max(0.0, float(affinity.w_disk_remote))
+        self._kv_affinity_hit_rate_threshold = min(1.0, max(0.0, float(affinity.hit_rate_threshold)))
+
+        self._dp_stats = DpStatsLogger(window_sec=config.dp_stats_window, worker_index=config.client_index)
+        self._log_dp_stats = bool(config.log_dp_stats)
+        self._dp_stats_task: asyncio.Task | None = None
+        # cache_control lifecycle keeper (design 20261015-03); None keeps it inert.
+        self._cache_lifecycle_task: asyncio.Task | None = None
 
         self._serializer = ZMQMessageSerializer()
         self._transport = _SchedulerTransport(config.scheduler_address, config.timeout, self._serializer)
         self._cache = _SchedulerInstanceCache()
         self._instance_rr_counters: dict[PDRole, int] = {}
         self._endpoint_rr_counters: dict[int, int] = {}
-        self._scheduler_type: str = config.scheduler_type or "round_robin"
+        default_type = config.scheduler_type or "round_robin"
+        self._prefill_scheduler_type: str = config.prefill_scheduler_type or default_type
+        self._decode_scheduler_type: str = config.decode_scheduler_type or default_type
         self._workload_reader = None
         self._last_instance_version: int | None = None
         self._on_instance_refreshed = config.on_instance_refreshed
         self._cb_blocked_instances: set[int] = set()
+        # KV usage 由 Obs 进程的 MetricsCollector 抓取并经 SchedulerServer 发布到共享内存，
+        # 本进程只 attach reader 读缓存，调度路径不做网络 I/O。
+        self._kv_usage_reader: KvUsageShmReader | None = None
+        # 调度指标（cnt/fresh_load/a_tokens）shm 名：SchedulerServer 采集写入，ObsServer 读取
+        # 输出 motor: 指标。仅保存名字，供 ObsServer 的 MetricsCollector attach 读取。
+        self._sched_metrics_shm_name: str | None = None
 
         instance_pub = (config.instance_pub_address or "").strip()
         self._push_subscriber = (
@@ -672,17 +806,51 @@ class AsyncSchedulerClient:
                 instance_pub,
                 self._on_instance_change_notify,
                 self._on_circuit_breaker_change,
+                self._on_agent_status_event,
             )
             if instance_pub
             else None
         )
 
+        # KVC-L0 lifecycle (default off): finalize -> engine evict.
+        self._kvc_lifecycle = config.kvc_lifecycle
+        self._tls_config = config.tls_config
+        # Session affinity (env-gated; None keeps baseline scheduling untouched)
+        self._session_affinity: SessionAffinityTable | None = create_session_affinity_from_env()
+        # Optional hook for the worker's agent-session state machine: PUB fan-out
+        # events drive it so finalize's terminal semantics hold fleet-wide, not
+        # only on the worker that received the POST (review 194528015).
+        self.agent_status_state_listener: Callable[[str, str, int | None], None] | None = None
+        # Monotonic counter feeding the balanced-placement tie-break (per worker process).
+        self._affinity_placement_seq = 0
+
+        # cache_control declarations (env-gated; None keeps the request path inert).
+        # Only an explicit TTL is recorded, so a deployment whose clients never send one
+        # behaves exactly as before (design 20261015-03 §1.4.2 / §7 D1).
+        self._cache_declarations: CacheDeclarationTable | None = create_cache_declaration_table_from_env()
+
+        # Soft-priority admission gate (Agent Hint `priority`); 0 disables the gate.
+        self._priority_load_threshold = max(0, int(config.priority_load_threshold))
+        self._priority_admission_level = max(0, int(config.priority_admission_level))
+        self._affinity_load_gate_ratio = max(0.0, float(config.affinity_load_gate_ratio))
+
     @property
     def connected(self) -> bool:
         return self._transport.connected
 
+    @property
+    def kv_usage_shm_name(self) -> str | None:
+        """KV usage shm name this client's reader is attached to, or None before attach."""
+        return self._kv_usage_reader.shm_name if self._kv_usage_reader is not None else None
+
+    @property
+    def sched_metrics_shm_name(self) -> str | None:
+        """Scheduling-metrics shm name published by SchedulerServer, or None before sync."""
+        return self._sched_metrics_shm_name
+
     async def connect(self) -> bool:
         success = await self._transport.connect()
+        await asyncio.gather(*(runner.start() for runner in self._policy_runners.values()))
         if success:
             await self._init_cache()
         if success and self._push_subscriber:
@@ -696,11 +864,22 @@ class AsyncSchedulerClient:
             else:
                 logger.debug("Instance push SUB disabled; cache will refresh on next request/shm")
         if success:
+            self._start_dp_stats_task()
+            self._start_cache_lifecycle_task()
             logger.info("Async scheduler client connected to %s", self.scheduler_address)
         return success
 
     async def disconnect(self) -> None:
+        await asyncio.gather(*(runner.close() for runner in self._policy_runners.values()), return_exceptions=True)
+        await self._stop_dp_stats_task()
+        await self._stop_cache_lifecycle_task()
         try:
+            if self._kv_usage_reader is not None:
+                try:
+                    self._kv_usage_reader.detach()
+                except Exception as e:
+                    logger.warning("Failed to detach kv usage reader: %s", e)
+                self._kv_usage_reader = None
             if self._push_subscriber:
                 await self._push_subscriber.disconnect()
             if self._workload_reader:
@@ -709,6 +888,272 @@ class AsyncSchedulerClient:
         finally:
             # Always close transport so ZMQ context is terminated even if above steps raise.
             await self._transport.disconnect()
+
+    def _start_dp_stats_task(self) -> None:
+        """Start this worker's per-DP stats loop (requests + SHM tokens)."""
+        if not self._log_dp_stats or self._dp_stats._window_sec <= 0:
+            return
+        if self._dp_stats_task is not None and not self._dp_stats_task.done():
+            return
+        self._dp_stats_task = asyncio.create_task(self._dp_stats_loop())
+
+    async def _stop_dp_stats_task(self) -> None:
+        task = self._dp_stats_task
+        self._dp_stats_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        self._emit_dp_stats()
+
+    def _record_cache_declaration(self, hint_info: object, session_id: str | None, role: str | None = None) -> None:
+        """Record an explicit ``cache_control`` retention (design 20261015-03, step ①).
+
+        Only an explicit TTL enters the lifecycle: ``CacheControl.ttl`` defaults to 300, so
+        a bare ``cache_control`` would otherwise look like "keep it 5 minutes" and change
+        behaviour for traffic that never asked for retention. Never raises — a bad
+        declaration must not fail a request.
+
+        ``role`` is stored with the declaration so the keeper's protection pass can refresh
+        that binding (step ②) through the affinity table's existing read path.
+        """
+        if self._cache_declarations is None or not session_id:
+            return
+        cache_control = getattr(hint_info, "cache_control", None)
+        if cache_control is None or not getattr(cache_control, "ttl_explicit", False):
+            return
+        declaration = self._cache_declarations.declare(
+            session_id,
+            getattr(cache_control, "type", ""),
+            getattr(cache_control, "ttl", 0),
+            msg_offset=getattr(cache_control, "msg_offset", None),
+            role=role,
+        )
+        if declaration is not None:
+            # Publish the promise on the shared pin slot (max-merged): the keeper
+            # compares the slot's promise against its own declaration so a longer
+            # declaration made by another worker defers the release (review 194528478).
+            if hasattr(self._session_affinity, "declare_retention") and role:
+                try:
+                    self._session_affinity.declare_retention(session_id, role, time.time() + declaration.ttl_s)
+                except Exception as e:
+                    logger.warning("declare_retention failed: session_id=%s err=%s", session_id, e)
+            logger.info(
+                "cache_control declared: session_id=%s type=%s ttl_s=%d",
+                session_id,
+                declaration.decl_type,
+                declaration.ttl_s,
+            )
+
+    def _start_cache_lifecycle_task(self) -> None:
+        """Start the cache_control declaration keeper (env-gated; no-op when disabled)."""
+        if self._cache_declarations is None:
+            return
+        if self._cache_lifecycle_task is not None and not self._cache_lifecycle_task.done():
+            return
+        self._cache_lifecycle_task = asyncio.create_task(self._cache_lifecycle_loop())
+
+    async def _stop_cache_lifecycle_task(self) -> None:
+        task = self._cache_lifecycle_task
+        self._cache_lifecycle_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def _cache_lifecycle_loop(self) -> None:
+        """Release affinity pins whose declared retention elapsed (design §2.2, step ①).
+
+        The keeper only ever relaxes bindings the client itself asked to relax; it never
+        touches undeclared sessions. A keeper fault is swallowed so it can never affect
+        the request path.
+        """
+        interval = cache_lifecycle_sweep_interval_s()
+        logger.info("cache_control lifecycle keeper started: sweep_interval_s=%d", interval)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                self._sweep_cache_declarations()
+                self._touch_cache_declarations()
+            except Exception as e:  # CancelledError is BaseException: cancellation propagates
+                logger.warning("cache_control lifecycle pass failed: %s", e)
+
+    def _sweep_cache_declarations(self) -> None:
+        """Release the affinity pins of every elapsed declaration.
+
+        Bounded per tick: each sweep releases at most
+        :data:`_SWEEP_RELEASE_BATCH` declarations so a burst of simultaneous
+        expiries cannot stall the event loop for the whole batch in one go
+        (the rest wait for the next tick). Cross-worker renewals are honored:
+        a pin whose ``renewed_at`` is newer than this worker's declaration was
+        re-recorded by another worker after we recorded ours, and that worker's
+        (longer) declaration governs — we skip the release instead of tearing
+        down a binding that is still declared elsewhere.
+        """
+        declarations = self._cache_declarations
+        if declarations is None:
+            return
+        released = 0
+        for declaration in declarations.sweep():
+            if released >= _SWEEP_RELEASE_BATCH:
+                declarations.requeue(declaration)
+                continue
+            if self._release_expired_declaration(declaration):
+                released += 1
+                logger.info(
+                    "cache_control retention elapsed; released session pin: session_id=%s type=%s ttl_s=%d dropped=%d",
+                    declaration.session_id,
+                    declaration.decl_type,
+                    declaration.ttl_s,
+                    declaration.dropped,
+                )
+            else:
+                # Deferred (renewed by another worker): hand the follow-up over
+                # to that worker's keeper — requeuing here would loop forever.
+                logger.info(
+                    "cache_control retention elapsed but pin renewed later elsewhere; "
+                    "deferring release to the renewing worker: session_id=%s type=%s",
+                    declaration.session_id,
+                    declaration.decl_type,
+                )
+
+    def _release_expired_declaration(self, declaration) -> bool:
+        """Conditionally release one expired declaration; True when released.
+
+        The declaration ledger is worker-local while the affinity table may be
+        shared machine-wide: another worker can declare a longer retention for
+        the same session after this worker recorded its (shorter) one. Each
+        declaration publishes its wall expiry onto the shared pin slot
+        (max-merged), so we defer when the slot holds a promise that outlives
+        our own — the worker that made it owns the release. When the slot
+        holds no longer promise, this worker's expired declaration governs and
+        the release proceeds.
+        """
+        affinity = self._session_affinity
+        if affinity is None:
+            declaration.dropped = 0
+            return True
+        roles = declaration.roles or (None,)
+        own_expiry = declaration.wall_created_s + declaration.ttl_s
+        for role in roles:
+            if not role:
+                continue
+            if hasattr(affinity, "peek_retention_expires"):
+                promise = affinity.peek_retention_expires(declaration.session_id, role)
+                if promise > own_expiry + 1.0:
+                    return False
+            if hasattr(affinity, "peek_renewal"):
+                renewal = affinity.peek_renewal(declaration.session_id, role)
+                if renewal is not None and renewal > own_expiry + 1.0:
+                    # Re-recorded after our promise expired: someone else owns it now.
+                    return False
+        declaration.dropped = affinity.drop_all_roles(declaration.session_id)
+        return True
+
+    def _touch_cache_declarations(self) -> int:
+        """Refresh the affinities of still-active declarations (design §2.2, step ②).
+
+        Protection without touching the eviction algorithm: both affinity tables refresh
+        recency on a ``get`` hit, so reading the declared bindings each pass keeps them off
+        the LRU eviction end. Only sessions that explicitly declared a retention are
+        touched, so undeclared traffic keeps today's behaviour. Returns the hit count for
+        diagnostics.
+
+        Cost: one ``get`` per (declaration, role); the shared table takes its file lock per
+        call, so this is bounded by ``max_declarations`` and runs off the request path.
+        """
+        declarations = self._cache_declarations
+        affinity = self._session_affinity
+        if declarations is None or affinity is None:
+            return 0
+        touched = 0
+        for declaration in declarations.active():
+            for role in declaration.roles:
+                if affinity.get(declaration.session_id, role) is not None:
+                    touched += 1
+        if touched:
+            logger.debug("cache_control protection refreshed %d declared bindings", touched)
+        return touched
+
+    async def _dp_stats_loop(self) -> None:
+        """Sleep ``window_sec``, then log each DP's requests and SHM tokens."""
+        interval = self._dp_stats._window_sec
+        while True:
+            await asyncio.sleep(interval)
+            self._emit_dp_stats()
+
+    def _emit_dp_stats(self) -> None:
+        self._dp_stats.emit_window(self._snapshot_dp_stats())
+
+    def _snapshot_dp_stats(self) -> list[tuple[int, int, float]]:
+        """Read current per-DP ``active_tokens`` from schema-4 SHM."""
+        reader = self._workload_reader
+        native = getattr(reader, "native", None) if reader is not None else None
+        if native is None:
+            return []
+        from motor.coordinator.scheduler.runtime.workload_shm.layout import FLAG_VALID
+
+        try:
+            header = native.read_header()
+            entries = native.load_entries(int(header.get("entry_count", 0)))
+        except Exception as e:
+            logger.debug("dp_stats active_tokens snapshot failed: %s", e)
+            return []
+        snapshots: list[tuple[int, int, float]] = []
+        for entry in entries:
+            if not (int(entry.get("flags", 0)) & FLAG_VALID):
+                continue
+            snapshots.append(
+                (
+                    int(entry["instance_id"]),
+                    int(entry["endpoint_id"]),
+                    float(entry["active_tokens"]),
+                )
+            )
+        return snapshots
+
+    def _instance_active_tokens(self) -> dict[int, float]:
+        """Sum SHM ``active_tokens`` per instance (balanced placement secondary key)."""
+        tokens: dict[int, float] = {}
+        for instance_id, _endpoint_id, active_tokens in self._snapshot_dp_stats():
+            tokens[instance_id] = tokens.get(instance_id, 0.0) + active_tokens
+        return tokens
+
+    async def _select_balanced_affinity_instance(
+        self,
+        role: "PDRole",
+        normalized_engine_type: str,
+        normalized_dispatch_capability: str,
+    ) -> int | None:
+        """Balanced new-pin placement: min (pinned sessions, active tokens, seq).
+
+        Candidates carry the same engine-type/dispatch-capability/breaker
+        filters the pinned path applies afterwards, so a chosen instance can
+        never fail the subsequent pinned resolution. ``None`` (no eligible
+        candidate) falls back to the normal policy path.
+        """
+        pool = await self.get_available_instances(role)
+        filtered = self._filter_instances(
+            list(pool.values()),
+            normalized_engine_type or None,
+            normalized_dispatch_capability or None,
+        )
+        eligible = {c.id for c in filtered if not self.is_instance_blocked(c.id)}
+        chosen = select_balanced_instance(
+            eligible,
+            self._session_affinity.count_pins_by_instance(getattr(role, "value", "")),
+            self._instance_active_tokens(),
+            self._affinity_placement_seq,
+        )
+        if chosen is not None:
+            self._affinity_placement_seq += 1
+        return chosen
 
     async def _send_request_result(self, request: SchedulerRequest) -> SchedulerRequestResult:
         if hasattr(type(self._transport), "send_request_result"):
@@ -722,6 +1167,11 @@ class AsyncSchedulerClient:
         """Cheap monotonic request id (client-local uniqueness is all the transport needs)."""
         self._request_seq += 1
         return f"{self._request_id_prefix}-{self._request_seq}"
+
+    def _scheduler_type_for_role(self, role: PDRole | None = None) -> str:
+        if role == PDRole.ROLE_D:
+            return self._decode_scheduler_type
+        return self._prefill_scheduler_type
 
     async def _select_endpoint_candidates(
         self,
@@ -738,11 +1188,16 @@ class AsyncSchedulerClient:
         role: PDRole | None = None,
         top_k: int = 1,
         required_engine_type: str | None = None,
+        required_dispatch_capability: str | None = None,
     ) -> tuple[list[tuple[Instance, Endpoint, float]], str]:
         """Select endpoint candidates from cache or fresh instances."""
         cache_role = role if role is not None else PDRole.ROLE_U
-        cached_instances = self._filter_instances_by_engine_type(
-            self._cache.get_instances(cache_role), required_engine_type
+        cached_instances = self._filter_selection_instances(
+            self._cache.get_instances(cache_role),
+            req_info,
+            cache_role,
+            required_engine_type,
+            required_dispatch_capability,
         )
         if cached_instances:
             # Cache stores instances sorted by id (see replace_all call sites); use as-is for RR
@@ -754,17 +1209,23 @@ class AsyncSchedulerClient:
                     "Selected %d endpoint candidate(s) from cache (role=%s, policy=%s)",
                     len(candidates),
                     role,
-                    self._scheduler_type,
+                    self._scheduler_type_for_role(cache_role),
                 )
                 return candidates, candidate_policy
         instances = await self.get_available_instances(role)
         if not instances:
-            return [], self._scheduler_type or CANDIDATE_POLICY_ROUND_ROBIN
+            return [], self._scheduler_type_for_role(cache_role)
 
         # get_available_instances already wrote sorted list to cache; build sorted list once for this path
-        instance_list = self._filter_instances_by_engine_type(
-            sorted(instances.values(), key=lambda i: i.id), required_engine_type
+        instance_list = self._filter_selection_instances(
+            sorted(instances.values(), key=lambda i: i.id),
+            req_info,
+            cache_role,
+            required_engine_type,
+            required_dispatch_capability,
         )
+        if not instance_list:
+            return [], self._scheduler_type_for_role(cache_role)
         candidates, candidate_policy = self._select_endpoint_candidates_from_list_with_policy(
             instance_list, cache_role, req_info, top_k=top_k
         )
@@ -773,28 +1234,193 @@ class AsyncSchedulerClient:
                 "Selected %d endpoint candidate(s) from fresh fetch (role=%s, policy=%s)",
                 len(candidates),
                 role,
-                self._scheduler_type,
+                self._scheduler_type_for_role(cache_role),
             )
         return candidates, candidate_policy
 
+    def _filter_selection_instances(
+        self,
+        instances: list[Instance],
+        req_info: RequestInfo,
+        role: PDRole,
+        required_engine_type: str | None,
+        required_dispatch_capability: str | None,
+    ) -> list[Instance]:
+        """Apply the same request admission constraints before either ranking path."""
+        eligible = self._filter_instances(instances, required_engine_type, required_dispatch_capability)
+        return self._apply_priority_load_gate(eligible, req_info, role) if eligible else eligible
+
     @staticmethod
-    def _filter_instances_by_engine_type(instances: list[Instance], required_engine_type: str | None) -> list[Instance]:
+    def _filter_instances(
+        instances: list[Instance],
+        required_engine_type: str | None,
+        required_dispatch_capability: str | None = None,
+    ) -> list[Instance]:
         normalized = str(required_engine_type or "").strip().lower()
-        if not normalized:
-            return instances
         return [
             instance
             for instance in instances
-            if str(getattr(instance, "engine_type", "")).strip().lower() == normalized
+            if (not normalized or str(getattr(instance, "engine_type", "")).strip().lower() == normalized)
+            and (
+                not required_dispatch_capability
+                or required_dispatch_capability in (getattr(instance, "dispatch_capabilities", None) or [])
+            )
         ]
+
+    def _affinity_eligible_instance_ids(
+        self,
+        pool: dict[int, Instance],
+        required_engine_type: str | None,
+        required_dispatch_capability: str | None,
+    ) -> set[int]:
+        """Instance ids an affinity pin may resolve to for this request.
+
+        Applies the same engine/dispatch filter as the pinned path and the
+        balanced placement, plus circuit-breaker exclusion. An existing pin on
+        an instance that no longer passes the filter (e.g. engine type switched)
+        then resolves as ``stale`` and the request falls back to policy, instead
+        of the pinned path returning None / 503 (review 194976698 — the default
+        affinity path previously omitted this filter).
+        """
+        eligible = {
+            candidate.id
+            for candidate in self._filter_instances(
+                list(pool.values()), required_engine_type, required_dispatch_capability
+            )
+            if not self.is_instance_blocked(candidate.id)
+        }
+        return self._apply_affinity_load_gate(eligible)
+
+    def _apply_affinity_load_gate(self, eligible: set[int]) -> set[int]:
+        """Drop pins to instances much busier than the pool's least-loaded one.
+
+        The handoff rejects a hard pin that ignores capacity (§1.1/§4.3): session
+        stickiness raised the hit rate but clustered long sessions and destroyed
+        the TTFT tail. This is the soft-capacity gate — when an instance's SHM
+        active-token load exceeds ``min_load * (1 + ratio)``, its pin becomes
+        stale and the request falls back to the normal load-balance policy.
+        ``ratio <= 0`` (default) disables the gate; an empty load snapshot or a
+        fully-gated pool also falls back to the unfiltered set so a request never
+        fails for lack of a candidate.
+        """
+        ratio = getattr(self, "_affinity_load_gate_ratio", 0.0)
+        if ratio <= 0.0 or len(eligible) <= 1:
+            return eligible
+        loads = self._instance_active_tokens()
+        if not loads:
+            return eligible
+        eligible_loads = {iid: max(0.0, float(loads.get(iid, 0.0))) for iid in eligible}
+        min_load = min(eligible_loads.values())
+        threshold = min_load * (1.0 + ratio)
+        gated = {iid for iid, load in eligible_loads.items() if load <= threshold}
+        if not gated or gated == eligible:
+            return eligible
+        logger.info(
+            "affinity capacity gate: min_load=%.1f ratio=%.2f kept=%s dropped=%s",
+            min_load,
+            ratio,
+            sorted(gated),
+            sorted(set(eligible) - gated),
+        )
+        return gated
+
+    def capacity_pressure(self) -> bool:
+        """Whether KVC offload/evict should act now.
+
+        ``offload_kv_usage_high_water <= 0`` disables the gate (always act).
+        Otherwise act only when some endpoint's cached KV usage reaches the
+        threshold; an empty/missing scrape is treated as "no pressure" so a
+        transient metrics outage cannot fan out blind evictions.
+        """
+        cfg = self._kvc_lifecycle
+        threshold = float(getattr(cfg, "offload_kv_usage_high_water", 0.0) or 0.0) if cfg else 0.0
+        if threshold <= 0.0:
+            return True
+        instances = self._instances_from_cache()
+        for instance in instances.values():
+            for endpoint in instance.get_all_endpoints(include_headless=True):
+                usage = get_endpoint_kv_cache_usage(instance, endpoint)
+                if usage is not None and usage >= threshold:
+                    return True
+        return False
+
+    def _request_priority(self, req_info: RequestInfo) -> int | None:
+        """Hint priority level of the request (Agent Hint `priority`), or None."""
+        hint_info = getattr(req_info, "agent_hint_info", None)
+        priority = getattr(getattr(hint_info, "priority_control", None), "priority", None)
+        return priority if isinstance(priority, int) else None
+
+    def _apply_priority_load_gate(
+        self, instances: list[Instance], req_info: RequestInfo, role: PDRole
+    ) -> list[Instance]:
+        """Exclude overloaded endpoints for normal-priority requests (soft-load gate).
+
+        An instance is overloaded when EVERY endpoint's workload score reaches
+        ``priority_load_threshold``. High-priority requests (hint priority >=
+        ``priority_admission_level``) bypass the gate; so do disabled gates and
+        empty results — the gate must never fail a request (availability first).
+        """
+        if self._priority_load_threshold <= 0 or not instances:
+            return instances
+        # WP-E2 hard priority: strict_priority non-None implies it survived the
+        # entry trust gate (untrusted claims are stripped there) — bypass fully.
+        strict_level = getattr(
+            getattr(getattr(req_info, "agent_hint_info", None), "strict_priority", None), "level", None
+        )
+        if strict_level is not None:
+            return instances
+        priority = self._request_priority(req_info)
+        if priority is not None and priority >= self._priority_admission_level:
+            return instances
+
+        def _overloaded(instance: Instance) -> bool:
+            endpoints = instance.get_all_endpoints()
+            if not endpoints:
+                return False
+            return all(
+                endpoint.workload.calculate_workload_score() >= self._priority_load_threshold for endpoint in endpoints
+            )
+
+        kept = [instance for instance in instances if not _overloaded(instance)]
+        if len(kept) == len(instances):
+            return instances
+        if not kept:
+            # All candidates are over the gate: availability wins over priority.
+            logger.warning(
+                "priority load gate kept all instances overloaded req_id=%s role=%s threshold=%s",
+                getattr(req_info, "req_id", None),
+                getattr(role, "value", role),
+                self._priority_load_threshold,
+            )
+            return instances
+        filtered_out = [instance.id for instance in instances if instance not in kept]
+        logger.info(
+            "priority load gate filtered instances=%s req_id=%s role=%s threshold=%s priority=%s",
+            filtered_out,
+            getattr(req_info, "req_id", None),
+            getattr(role, "value", role),
+            self._priority_load_threshold,
+            priority,
+        )
+        return kept
 
     async def _refresh_cache_from_workload_reader(self, role: PDRole | None = None) -> None:
         """Patch live workload into the local cache and pull a fresh instance list on
         heartbeat-stale or instance-version change.
 
         Runs before select_and_allocate so each role's selection makes load-aware decisions on
-        fresh workload and instance membership.
+        fresh workload and instance membership. KV cache usage is also synced from the
+        scheduler-published shared memory here (read-only, no engine I/O).
         """
+        if self._kv_usage_reader:
+            try:
+                # read_snapshot_ex 区分"发布端清空"与"无新快照"：空快照也会清缓存，
+                # 避免引擎重启/指标消失后旧 usage 永久残留。
+                changed, snapshot = self._kv_usage_reader.read_snapshot_ex()
+                if changed:
+                    update_kv_usage_cache(snapshot, allow_clear=True)
+            except Exception as e:
+                logger.warning("Failed to sync kv usage from shm: %s", e)
         if not self._workload_reader:
             return
         current_version, heartbeat_stale = self._workload_reader.read_and_patch_cache(self._cache, role=role)
@@ -816,13 +1442,77 @@ class AsyncSchedulerClient:
         self._last_instance_version = current_version
         await self._notify_instance_refreshed()
 
+    @property
+    def _scheduler_type(self) -> str:
+        """Deprecated alias of prefill type; tests may still assign this to set both roles."""
+        return self._prefill_scheduler_type
+
+    @_scheduler_type.setter
+    def _scheduler_type(self, value: str) -> None:
+        self._prefill_scheduler_type = value
+        self._decode_scheduler_type = value
+
+    def _arbitration_context(self, role: PDRole | None = None) -> ArbitrationContext:
+        """Worker-local arbitration view: instance cache + circuit-breaker mirror."""
+
+        def _get_available(pool_role: PDRole | None) -> dict[int, Instance]:
+            if pool_role is None:
+                merged: dict[int, Instance] = {}
+                for pdrole in (PDRole.ROLE_E, PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U):
+                    for inst in self._cache.get_instances(pdrole):
+                        merged[inst.id] = inst
+                return merged
+            return {inst.id: inst for inst in self._cache.get_instances(pool_role)}
+
+        return ArbitrationContext(
+            get_available_instances=_get_available,
+            is_instance_circuit_open=self.is_instance_blocked,
+            endpoint_instance_score_weight=self._endpoint_instance_score_weight,
+            is_load_balance_scheduler=self._scheduler_type_for_role(role) == "load_balance",
+            # 权威重选路径与快路径使用同一 KV usage 数据源，保证 D 实例评分口径一致。
+            kv_usage_provider=get_endpoint_kv_cache_usage,
+        )
+
+    def _committed_workload_for(
+        self,
+        role: PDRole,
+        candidate_policy: str,
+        instance: Instance,
+        endpoint: Endpoint,
+        demand: Workload,
+        matched_tokens_map: dict[tuple[int, int], float],
+        isl: float,
+    ) -> Workload:
+        """Same commit formula the former ALLOCATE_ONLY handler used (R4)."""
+        if (
+            candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY
+            and isl > 0
+            and role in (PDRole.ROLE_P, PDRole.ROLE_U)
+        ):
+            return calculate_committed_workload(
+                role,
+                isl,
+                matched_tokens=matched_tokens_map.get((instance.id, endpoint.id), 0.0),
+            )
+        return demand
+
     async def _notify_instance_refreshed(self) -> None:
-        """Fire the instance-refresh callback with the current active endpoints.
+        """Cancel destructive recovery attempts, then notify downstream of HTTP client membership.
 
         Always fires when a callback is registered -- an empty list is meaningful: a full drain
         must still notify downstream (e.g. so the HTTP client pool prunes clients for endpoints that
         went away) instead of leaking them until the next non-empty refresh.
         """
+        paused_endpoints = [
+            (ep.ip, str(ep.business_port))
+            for role in (PDRole.ROLE_E, PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U)
+            for inst in self._cache.get_instances(role)
+            if inst.recovery_paused and inst.cancel_inflight
+            for pod_eps in inst.endpoints.values()
+            for ep in pod_eps.values()
+            if not ep.headless
+        ]
+        await HTTPClientPool().cancel_requests_for_endpoints(paused_endpoints, self._tls_config)
         if not self._on_instance_refreshed:
             return
         active_endpoints = _collect_active_endpoints_from_cache(self._cache)
@@ -831,6 +1521,127 @@ class AsyncSchedulerClient:
         except Exception as e:
             logger.warning("on_instance_refreshed callback failed: %s", e)
 
+    def policy_metrics_text(self) -> str:
+        """Return only this inference worker's plugin samples."""
+        families: dict[str, list[str]] = {}
+        for runner in self._policy_runners.values():
+            family: list[str] = []
+            for line in runner.metrics_text().splitlines():
+                if line.startswith("# TYPE "):
+                    family = families.setdefault(line, [line])
+                else:
+                    family.append(line)
+        lines = [line for family in families.values() for line in family]
+        return "\n".join(lines) + ("\n" if lines else "")
+
+    async def _try_rank_external_policy(
+        self,
+        role: PDRole,
+        req_info: RequestInfo,
+        required_engine_type: str | None,
+        required_dispatch_capability: str | None,
+        excluded: set[tuple[int, int]],
+        attempt: int,
+    ) -> tuple[Instance, Endpoint, float, float] | None:
+        """Snapshot/provider failures must also preserve the built-in request path."""
+        try:
+            return await self._rank_external_policy(
+                role,
+                req_info,
+                required_engine_type,
+                required_dispatch_capability,
+                excluded,
+                attempt,
+            )
+        except Exception as exc:
+            role_str = getattr(role, "value", role) if role is not None else getattr(PDRole.ROLE_U, "value", "union")
+            runner = self._policy_runners.get(role_str)
+            if runner is not None:
+                runner.record_fallback("snapshot_error")
+            logger.warning(
+                "Scheduling plugin candidate preparation failed role=%s req_id=%s error=%s",
+                role_str,
+                req_info.req_id,
+                type(exc).__name__,
+            )
+            return None
+
+    async def _rank_external_policy(
+        self,
+        role: PDRole,
+        req_info: RequestInfo,
+        required_engine_type: str | None,
+        required_dispatch_capability: str | None,
+        excluded: set[tuple[int, int]],
+        attempt: int,
+    ) -> tuple[Instance, Endpoint, float, float] | None:
+        """Build a public snapshot after core filtering and validate the returned identity."""
+        from motor.coordinator.scheduler.runtime.workload_shm.layout import FLAG_BLOCKED
+
+        instances = self._cache.get_instances(role)
+        if not instances:
+            instances = list((await self.get_available_instances(role)).values())
+        instances = self._filter_selection_instances(
+            instances, req_info, role, required_engine_type, required_dispatch_capability
+        )
+        # IPC snapshots omit blocked/stale slots and retry exclusions. The
+        # native policies apply their own endpoint scoring and CAS revalidation.
+        snapshots = []
+        pairs = {}
+        generations = {}
+        for instance in instances:
+            if self.is_instance_blocked(instance.id):
+                continue
+            for endpoint in instance.get_all_endpoints():
+                pair = (instance.id, endpoint.id)
+                meta = self._workload_reader.entry_meta(*pair)
+                if pair in excluded or meta is None or int(meta.get("flags", 0)) & FLAG_BLOCKED:
+                    continue
+                identity = CandidateId(*pair)
+                pairs[identity] = (instance, endpoint)
+                generations[identity] = int(meta["generation"])
+                snapshots.append(
+                    CandidateSnapshot(
+                        id=identity,
+                        active_tokens=float(endpoint.workload.active_tokens),
+                        instance_active_tokens=float(instance.gathered_workload.active_tokens),
+                        node_address=str(endpoint.ip),
+                        engine_type=str(instance.engine_type or ""),
+                        kv_cache_usage=get_endpoint_kv_cache_usage(instance, endpoint),
+                    )
+                )
+        role_value = getattr(role, "value", None) or "union"
+        runner = self._policy_runners[role_value]
+        if not snapshots:
+            runner.record_fallback("no_eligible_candidates")
+            return None
+        data = req_info.req_data
+        token_ids = getattr(req_info, "token_ids", None)
+        selection = SelectionInput(
+            request=RequestContext(
+                request_id=req_info.req_id,
+                role=role_value,
+                model_name=str(data.get("model", "")),
+                prompt_tokens=len(token_ids) if isinstance(token_ids, list) else 0,
+                max_output_tokens=data.get("max_completion_tokens", data.get("max_tokens")),
+                user=data.get("user") if isinstance(data.get("user"), str) else None,
+                session_id=getattr(getattr(req_info, "agent_hint_info", None), "session_id", None),
+            ),
+            candidates=tuple(snapshots),
+            excluded=frozenset(CandidateId(*pair) for pair in excluded),
+            attempt=attempt,
+        )
+        ranked = await runner.rank(selection)
+        if not ranked:
+            return None
+        instance, endpoint = pairs[ranked[0].id]
+        meta = self._workload_reader.entry_meta(instance.id, endpoint.id)
+        if meta is None or int(meta["generation"]) != generations[ranked[0].id]:
+            runner.record_fallback("membership_changed")
+            return None
+        expected = next(item.active_tokens for item in snapshots if item.id == ranked[0].id)
+        return instance, endpoint, ranked[0].score, expected
+
     async def select_and_allocate(
         self,
         role: "PDRole",
@@ -838,26 +1649,176 @@ class AsyncSchedulerClient:
         *,
         target_instance_id: int | None = None,
         required_engine_type: str | None = None,
+        required_dispatch_capability: str | None = None,
+        _use_plugin: bool = True,
     ) -> tuple[Instance, Endpoint, Workload] | None:
-        """Select instance locally + ALLOCATE_ONLY RPC. Allocation workload is decided here (RR=zero, LB=demand)."""
+        """Select locally, then CAS-commit on schema-4 SHM (no ALLOCATE_ONLY ZMQ)."""
+        from motor.coordinator.scheduler.runtime.workload_shm.layout import FLAG_BLOCKED
+        from motor.coordinator.scheduler.runtime.workload_shm.native import (
+            STATUS_BLOCKED,
+            STATUS_CHANGED,
+            STATUS_OK,
+            STATUS_SLOT_INVALID,
+        )
+
         role_str = role.value if role is not None else (getattr(PDRole.ROLE_U, "value", "union"))
-
+        t_select_start = time.perf_counter()
+        obs_collector = get_scheduling_obs_metrics()
+        configured_policy = self._scheduler_type_for_role(role)
         await self._refresh_cache_from_workload_reader(role)
+        if self._workload_reader is None or self._workload_reader.native is None:
+            logger.error(
+                "select_and_allocate refused: native workload shm not attached role=%s req_id=%s",
+                role_str,
+                req_info.req_id,
+            )
+            obs_collector.record_select(role, configured_policy, "error", time.perf_counter() - t_select_start)
+            return None
 
-        # Set in the kv_cache_affinity unified branch below: forward every endpoint's
-        # affinity-discounted prefill cost so the scheduler re-ranks globally by fresh load.
+        builtin_policy = get_builtin_endpoint_policy(self._scheduler_type_for_role(role))
         global_affinity = False
-
         normalized_engine_type = str(required_engine_type or "").strip().lower()
+        proposed_instance: Instance
+        proposed_endpoint: Endpoint
+        normalized_dispatch_capability = str(required_dispatch_capability or "").strip()
 
-        if target_instance_id is not None:
+        # Session affinity (Phase 2): own-session pin → parent-session pin, with
+        # per-role scoping and epoch invalidation. A dropped pin falls back to
+        # the normal policy — affinity must never fail a request.
+        affinity_session_id: str | None = None
+        affinity_parent_session_id: str | None = None
+        affinity_epoch: int | None = None
+        affinity_outcome = "-"
+        constraint = getattr(req_info, "scheduling_constraint", None)
+        strict_endpoint_id = constraint.endpoint_for_role(role) if constraint is not None else None
+        target_endpoint_id: int | None = strict_endpoint_id
+        if self._session_affinity is not None:
+            hint_info = getattr(req_info, "agent_hint_info", None)
+            affinity_session_id = getattr(hint_info, "session_id", None)
+            affinity_parent_session_id = getattr(hint_info, "parent_session_id", None)
+            affinity_epoch = getattr(getattr(hint_info, "session_hint", None), "epoch", None)
+
+        if (
+            target_instance_id is None
+            and self._session_affinity is not None
+            and (affinity_session_id or affinity_parent_session_id)
+            and session_affinity_route_enabled()
+        ):
+            pool = await self.get_available_instances(role)
+            eligible = self._affinity_eligible_instance_ids(
+                pool, normalized_engine_type or None, normalized_dispatch_capability or None
+            )
+            decision = resolve_session_pin(
+                self._session_affinity,
+                affinity_session_id,
+                affinity_parent_session_id,
+                affinity_epoch,
+                getattr(role, "value", ""),
+                eligible,
+            )
+            affinity_outcome = decision.outcome
+            if decision.instance_id is not None:
+                target_instance_id = decision.instance_id
+                target_endpoint_id = decision.endpoint_id
+                logger.info(
+                    "session affinity %s session_id=%s parent_session_id=%s instance_id=%s req_id=%s",
+                    decision.outcome,
+                    affinity_session_id,
+                    affinity_parent_session_id,
+                    decision.instance_id,
+                    req_info.req_id,
+                )
+            elif decision.outcome in NEW_PIN_OUTCOMES and (session_affinity_placement_mode() == PLACEMENT_BALANCED):
+                # Atomic select-and-commit: count-read, selection and pin write
+                # happen under one shared-table critical section, so two workers
+                # in a fresh burst cannot read the same stale counts and double
+                # commit onto one instance (review 194528732).
+                pool_balanced = await self.get_available_instances(role)
+                eligible_balanced = self._affinity_eligible_instance_ids(
+                    pool_balanced, normalized_engine_type or None, normalized_dispatch_capability or None
+                )
+                if hasattr(self._session_affinity, "record_balanced"):
+                    chosen = self._session_affinity.record_balanced(
+                        affinity_session_id,
+                        eligible_balanced,
+                        getattr(role, "value", ""),
+                        affinity_epoch,
+                        self._instance_active_tokens,
+                        self._affinity_placement_seq,
+                    )
+                    self._affinity_placement_seq += 1
+                else:
+                    chosen = await self._select_balanced_affinity_instance(
+                        role, normalized_engine_type, normalized_dispatch_capability
+                    )
+                    if chosen is not None:
+                        self._session_affinity.record(
+                            affinity_session_id,
+                            chosen,
+                            getattr(role, "value", ""),
+                            epoch=affinity_epoch,
+                        )
+                if chosen is not None:
+                    target_instance_id = chosen
+                    logger.info(
+                        "session affinity %s session_id=%s parent_session_id=%s instance_id=%s "
+                        "req_id=%s placement=balanced",
+                        decision.outcome,
+                        affinity_session_id,
+                        affinity_parent_session_id,
+                        chosen,
+                        req_info.req_id,
+                    )
+                else:
+                    logger.info(
+                        "session affinity %s session_id=%s req_id=%s; no balanced candidate; fallback to policy",
+                        decision.outcome,
+                        affinity_session_id,
+                        req_info.req_id,
+                    )
+                    obs_collector.record_degradation(
+                        role, "session_affinity_fallback", time.perf_counter() - t_select_start
+                    )
+            elif decision.outcome in ("stale", "epoch"):
+                logger.info(
+                    "session affinity %s session_id=%s req_id=%s; fallback to policy",
+                    decision.outcome,
+                    affinity_session_id,
+                    req_info.req_id,
+                )
+                obs_collector.record_degradation(
+                    role, "session_affinity_fallback", time.perf_counter() - t_select_start
+                )
+
+        plugin_choice = None
+        plugin_runner = self._policy_runners.get(role_str)
+        if _use_plugin and plugin_runner is not None and target_instance_id is None:
+            t_plugin = time.perf_counter()
+            plugin_choice = await self._try_rank_external_policy(
+                role,
+                req_info,
+                normalized_engine_type or None,
+                normalized_dispatch_capability or None,
+                set(),
+                0,
+            )
+            if plugin_choice is None:
+                obs_collector.record_degradation(role, "plugin_fallback", time.perf_counter() - t_plugin)
+        plugin_active = plugin_choice is not None
+        if plugin_active:
+            proposed_instance, proposed_endpoint, _ = plugin_choice[:3]
+            candidate_policy = "plugin:" + plugin_runner.config.name
+            candidate_endpoints = [{"instance_id": proposed_instance.id, "endpoint_id": proposed_endpoint.id}]
+        elif target_instance_id is not None:
             instances = await self.get_available_instances(role)
-            if normalized_engine_type:
-                instances = {
-                    instance_id: candidate
-                    for instance_id, candidate in instances.items()
-                    if str(getattr(candidate, "engine_type", "")).strip().lower() == normalized_engine_type
-                }
+            instances = {
+                candidate.id: candidate
+                for candidate in self._filter_instances(
+                    list(instances.values()),
+                    normalized_engine_type or None,
+                    normalized_dispatch_capability or None,
+                )
+            }
             instance = resolve_pinned_instance(instances, target_instance_id)
             if instance is None:
                 logger.warning(
@@ -866,13 +1827,40 @@ class AsyncSchedulerClient:
                     role_str,
                     req_info.req_id,
                 )
+                obs_collector.record_select(role, "pinned", "empty", time.perf_counter() - t_select_start)
                 return None
-            endpoint = select_endpoint_for_instance(
-                instance,
-                scheduler_type=self._scheduler_type or "round_robin",
-                endpoint_rr_counters=self._endpoint_rr_counters,
-                is_blocked=self.is_instance_blocked,
-            )
+            endpoint = None
+            # Review 194528817: multi-endpoint (DP) instances cache per endpoint,
+            # so a hit must return to the endpoint that owns the pinned KV —
+            # re-picking by load would silently switch DPs and miss. Fall back to
+            # the load-based pick only when the recorded endpoint is gone.
+            pinned_endpoint_id = target_endpoint_id
+            if pinned_endpoint_id is not None:
+                pinned_candidate = next(
+                    (ep for ep in instance.get_all_endpoints(include_headless=True) if ep.id == pinned_endpoint_id),
+                    None,
+                )
+                if pinned_candidate is not None:
+                    endpoint = pinned_candidate
+                else:
+                    if strict_endpoint_id is not None:
+                        logger.warning(
+                            "Required endpoint_id=%s unavailable on instance=%s", pinned_endpoint_id, instance.id
+                        )
+                        obs_collector.record_select(role, "pinned", "empty", time.perf_counter() - t_select_start)
+                        return None
+                    logger.info(
+                        "pinned endpoint_id=%s no longer available on instance=%s; re-picking by load",
+                        pinned_endpoint_id,
+                        instance.id,
+                    )
+            if endpoint is None:
+                endpoint = select_endpoint_for_instance(
+                    instance,
+                    scheduler_type=self._scheduler_type_for_role(role),
+                    endpoint_rr_counters=self._endpoint_rr_counters,
+                    is_blocked=self.is_instance_blocked,
+                )
             if endpoint is None:
                 logger.warning(
                     "No endpoint on pinned instance_id=%s role=%s req_id=%s",
@@ -880,208 +1868,320 @@ class AsyncSchedulerClient:
                     role_str,
                     req_info.req_id,
                 )
+                obs_collector.record_select(role, "pinned", "empty", time.perf_counter() - t_select_start)
                 return None
-            candidate_policy = self._scheduler_type or CANDIDATE_POLICY_ROUND_ROBIN
+            candidate_policy = self._scheduler_type_for_role(role)
             candidate_endpoints = [{"instance_id": instance.id, "endpoint_id": endpoint.id}]
+            proposed_instance, proposed_endpoint = instance, endpoint
         else:
-            # Unified affinity forwards EVERY endpoint (with prefill_cost) for the scheduler's global
-            # re-rank, so the worker only needs its own top-1 locally. Only load_gated still proposes
-            # a fixed ranked alternate set the scheduler picks among, so it keeps the topK.
-            request_top_k = (
-                _AFFINITY_CANDIDATE_TOPK
-                if (
-                    role in _KVA_SELECT_ROLES
-                    and (self._scheduler_type or "") == "kv_cache_affinity"
-                    and self._kv_affinity_mode != KV_AFFINITY_MODE_UNIFIED
-                )
-                else 1
-            )
-            (
-                candidates,
-                candidate_policy,
-            ) = await self._select_endpoint_candidates_with_policy(
+            candidates, candidate_policy = await self._select_endpoint_candidates_with_policy(
                 req_info,
                 role,
-                top_k=request_top_k,
+                top_k=builtin_policy.candidate_count(self, role),
                 required_engine_type=normalized_engine_type or None,
+                required_dispatch_capability=normalized_dispatch_capability or None,
             )
             if not candidates:
+                obs_collector.record_select(role, candidate_policy, "empty", time.perf_counter() - t_select_start)
                 return None
-            instance, endpoint, _ = candidates[0]
-            # kv_cache_affinity unified mode: forward EVERY scored endpoint with its
-            # affinity-discounted prefill cost so the scheduler re-ranks all of them by its own
-            # fresh load ledger (prefill_load_scale*prefill_cost + load_weight*fresh_load) -- a
-            # global selection, no fixed top-k. Other policies/modes forward the worker's ranked
-            # alternates (best-first) for the scheduler's existing re-pick.
-            affinity_debug = getattr(req_info, "kv_affinity_debug", None)
-            global_affinity = (
-                candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY
-                and isinstance(affinity_debug, dict)
-                and any(rec[2] is not None for rec in affinity_debug.values())
+            proposed_instance, proposed_endpoint, _ = candidates[0]
+            candidate_endpoints, global_affinity = get_builtin_endpoint_policy(candidate_policy).prepare_candidates(
+                self,
+                candidates,
+                role,
+                req_info,
+                normalized_engine_type or None,
+                normalized_dispatch_capability or None,
             )
-            if global_affinity:
-                allowed_instance_ids = {
-                    candidate.id
-                    for candidate in self._filter_instances_by_engine_type(
-                        self._cache.get_instances(role),
-                        normalized_engine_type or None,
-                    )
-                }
-                candidate_endpoints = [
-                    {
-                        "instance_id": ins_id,
-                        "endpoint_id": ep_id,
-                        "matched_tokens": rec[0],
-                        "prefill_cost": rec[2],
-                    }
-                    for (ins_id, ep_id), rec in affinity_debug.items()
-                    if rec[2] is not None and ins_id in allowed_instance_ids
-                ]
-            elif candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY and isinstance(affinity_debug, dict):
-                # load_gated (and other affinity modes without prefill_cost): still forward
-                # matched_tokens so the scheduler can commit ISL-matched for the final endpoint.
-                candidate_endpoints = []
-                for cand_instance, cand_endpoint, _score in candidates:
-                    item = {
-                        "instance_id": cand_instance.id,
-                        "endpoint_id": cand_endpoint.id,
-                    }
-                    rec = affinity_debug.get((cand_instance.id, cand_endpoint.id))
-                    if rec is not None:
-                        item["matched_tokens"] = rec[0]
-                    candidate_endpoints.append(item)
-            else:
-                candidate_endpoints = [
-                    {"instance_id": cand_instance.id, "endpoint_id": cand_endpoint.id}
-                    for cand_instance, cand_endpoint, _score in candidates
-                ]
 
-        # Fallback demand for non-affinity policies. Affinity commit is recomputed on the scheduler
-        # from isl + selected matched_tokens; this value is only used when isl/matched are absent.
-        workload = (
-            Workload()
-            if (self._scheduler_type or "round_robin") == "round_robin"
-            else calculate_demand_workload(role, req_info)
+        obs_collector.record_select(
+            role,
+            "pinned" if (target_instance_id is not None and not plugin_active) else candidate_policy,
+            "ok",
+            time.perf_counter() - t_select_start,
         )
+        t_alloc_start = time.perf_counter()
 
-        request_id = self._next_request_id()
-        workload_sequence = self._workload_reader.last_sequence if self._workload_reader is not None else None
-        role_workload_sequence = (
-            self._workload_reader.last_sequence_for_role(role) if self._workload_reader is not None else None
+        demand = (
+            calculate_demand_workload(role, req_info)
+            if plugin_active
+            else builtin_policy.calculate_demand(role, req_info)
         )
         token_ids = getattr(req_info, "token_ids", None)
         isl = float(len(token_ids)) if isinstance(token_ids, list) and token_ids else 0.0
-        req_data = {
-            "instance_id": instance.id,
-            "endpoint_id": endpoint.id,
-            "candidates": candidate_endpoints,
-            "role": role_str,
-            "req_id": req_info.req_id,
-            "workload_sequence": workload_sequence,
-            "role_workload_sequence": role_workload_sequence,
-            "instance_version": self._last_instance_version,
-            # Non-affinity demand as a raw float (RR sends 0.0). Affinity overrides via isl/matched.
-            "workload_active_tokens": workload.active_tokens,
-            "candidate_policy": candidate_policy,
-            "required_engine_type": normalized_engine_type or None,
+        candidate_pairs = [(int(item["instance_id"]), int(item["endpoint_id"])) for item in candidate_endpoints]
+        affinity_triples = [
+            (int(item["instance_id"]), int(item["endpoint_id"]), float(item["prefill_cost"]))
+            for item in candidate_endpoints
+            if item.get("prefill_cost") is not None
+        ]
+        matched_tokens_map = {
+            (int(item["instance_id"]), int(item["endpoint_id"])): float(item["matched_tokens"])
+            for item in candidate_endpoints
+            if item.get("matched_tokens") is not None
         }
-        if isl > 0:
-            req_data["isl"] = isl
-        if global_affinity:
-            # Scalars the scheduler needs to recompute the unified score against its fresh load:
-            # combined = prefill_load_scale * prefill_cost + load_weight * fresh_load.
-            req_data["prefill_load_scale"] = self._kv_affinity_prefill_load_scale
-            req_data["load_weight"] = self._kv_affinity_load_weight
-        request = SchedulerRequest(
-            request_type=SchedulerRequestType.ALLOCATE_ONLY,
-            request_id=request_id,
-            data=req_data,
-        )
-        response = await self._transport.send_request(request)
-        if not response or response.response_type != SchedulerResponseType.SUCCESS:
-            if response:
-                logger.error(
-                    "ALLOCATE_ONLY failed: role=%s req_id=%s error=%s",
-                    role_str,
-                    req_info.req_id,
-                    response.error,
+        proposed = (proposed_instance.id, proposed_endpoint.id)
+        excluded: set[tuple[int, int]] = set()
+        # Affinity-miss falls back to load_balance with top_k=1. Fast-path would then CAS the
+        # worker's stale proposal using a live SHM expected, so concurrent cold prefills pile
+        # onto the same endpoint. Re-pick the current global min and CAS against the load that
+        # decision saw; a concurrent add then CHANGED-retries onto the next emptiest pair.
+        # Pinned allocate must keep the pinned pair, so it stays on the validate-only path.
+        use_authoritative = candidate_policy == CANDIDATE_POLICY_LOAD_BALANCE and target_instance_id is None
+        native = self._workload_reader.native
+        if native is None:
+            obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
+            return None
+
+        for _attempt in range(_MAX_CAS_ALLOCATE_ATTEMPTS):
+            # First attempt reuses the candidate-selection refresh above; later retries re-read.
+            if _attempt > 0:
+                obs_collector.record_allocate(role, "retry")
+                await self._refresh_cache_from_workload_reader(role)
+            if plugin_active and _attempt > 0:
+                plugin_choice = None
+                if _attempt < 3:
+                    plugin_choice = await self._try_rank_external_policy(
+                        role,
+                        req_info,
+                        normalized_engine_type or None,
+                        normalized_dispatch_capability or None,
+                        excluded,
+                        _attempt,
+                    )
+                if plugin_choice is None:
+                    if _attempt >= 3:
+                        plugin_runner.record_fallback("cas_retry_limit")
+                    obs_collector.record_degradation(role, "plugin_fallback", time.perf_counter() - t_alloc_start)
+                    logger.debug(
+                        "Scheduling plugin reselect failed name=%s role=%s; using built-in strategy req_id=%s",
+                        plugin_runner.config.name,
+                        role_str,
+                        req_info.req_id,
+                    )
+                    return await self.select_and_allocate(
+                        role,
+                        req_info,
+                        target_instance_id=target_instance_id,
+                        required_engine_type=required_engine_type,
+                        required_dispatch_capability=required_dispatch_capability,
+                        _use_plugin=False,
+                    )
+            if plugin_active:
+                selected = plugin_choice[:3]
+                # Revalidate after the async plugin call. CAS below checks SHM generation/flags/load.
+                valid = select_valid_candidate(
+                    self._arbitration_context(role),
+                    (selected[0].id, selected[1].id),
+                    role,
+                    normalized_engine_type or None,
+                    normalized_dispatch_capability or None,
                 )
-            return None
-        data = response.data or {}
-        instance_data = data.get("instance")
-        endpoint_data = data.get("endpoint")
-        if not instance_data:
-            return None
-        out_instance = _instance_from_dict(instance_data)
-        if not out_instance:
-            return None
-        if endpoint_data:
-            out_endpoint = _endpoint_from_dict(endpoint_data)
-            if out_endpoint:
-                # Final, authoritative allocation log (the endpoint the scheduler actually
-                # committed, after its fresh-ledger re-pick). This is the one to trust for load
-                # distribution -- NOT the per-candidate kv_cache_affinity selection log, which is
-                # only the worker's proposal and is emitted at DEBUG. matched/load are the chosen
-                # endpoint's KV-affinity prefix hit and load at selection time (kv_cache_affinity
-                # only; None otherwise); score/fast_path come from the scheduler's authoritative
-                # response; repicked=True means the scheduler moved the request off the worker's
-                # top-1 to spread load.
+                if valid is None:
+                    excluded.add((selected[0].id, selected[1].id))
+                    continue
+                selected = (valid[0], valid[1], selected[2])
+            ctx = self._arbitration_context(role)
+            open_pairs = [pair for pair in candidate_pairs if pair not in excluded] or (
+                [proposed] if proposed not in excluded else []
+            )
+            if plugin_active:
+                pass
+            elif use_authoritative:
+                selected = select_authoritative_allocate_candidate(
+                    ctx,
+                    proposed,
+                    open_pairs,
+                    role,
+                    candidate_policy,
+                    affinity_triples if global_affinity else None,
+                    self._kv_affinity_prefill_load_scale if global_affinity else None,
+                    self._kv_affinity_load_weight if global_affinity else None,
+                    normalized_engine_type or None,
+                    excluded=excluded,
+                    required_dispatch_capability=normalized_dispatch_capability or None,
+                    req_id=req_info.req_id,
+                )
+            else:
+                selected = select_valid_candidate(
+                    ctx,
+                    proposed,
+                    role,
+                    normalized_engine_type or None,
+                    normalized_dispatch_capability or None,
+                )
+                if selected is None:
+                    selected = select_authoritative_allocate_candidate(
+                        ctx,
+                        proposed,
+                        open_pairs,
+                        role,
+                        candidate_policy,
+                        affinity_triples if global_affinity else None,
+                        self._kv_affinity_prefill_load_scale if global_affinity else None,
+                        self._kv_affinity_load_weight if global_affinity else None,
+                        normalized_engine_type or None,
+                        excluded=excluded,
+                        required_dispatch_capability=normalized_dispatch_capability or None,
+                        req_id=req_info.req_id,
+                    )
+                    use_authoritative = True
+            if selected is None:
+                obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
+                return None
+            out_instance, out_endpoint, selected_score = selected
+            pair = (out_instance.id, out_endpoint.id)
+            if strict_endpoint_id is not None and pair != (target_instance_id, strict_endpoint_id):
+                logger.warning(
+                    "Required probe endpoint unavailable: instance=%s endpoint=%s",
+                    target_instance_id,
+                    strict_endpoint_id,
+                )
+                obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
+                return None
+            if pair in excluded:
+                use_authoritative = True
+                continue
+            committed = self._committed_workload_for(
+                role,
+                candidate_policy,
+                out_instance,
+                out_endpoint,
+                demand,
+                matched_tokens_map,
+                isl,
+            )
+            decision_expected = float(out_endpoint.workload.active_tokens if out_endpoint.workload is not None else 0.0)
+            if plugin_active:
+                decision_expected = plugin_choice[3]
+            meta = self._workload_reader.entry_meta(out_instance.id, out_endpoint.id)
+            if meta is None or int(meta.get("flags", 0)) & FLAG_BLOCKED:
+                excluded.add(pair)
+                use_authoritative = True
+                continue
+            status, actual = native.cas_add(
+                out_instance.id,
+                out_endpoint.id,
+                int(meta["generation"]),
+                decision_expected,
+                float(committed.active_tokens),
+                slot=meta.get("slot"),
+            )
+            if status == STATUS_OK:
+                self._cache.patch_workload_from_shm(out_instance.id, out_endpoint.id, role, actual)
+                meta["active_tokens"] = actual
+                self._dp_stats.record(
+                    instance_id=out_instance.id,
+                    dp_rank=out_endpoint.id,
+                )
                 affinity_debug = getattr(req_info, "kv_affinity_debug", None)
                 matched_load = (
                     affinity_debug.get((out_instance.id, out_endpoint.id))
                     if (candidate_policy == CANDIDATE_POLICY_KV_CACHE_AFFINITY and isinstance(affinity_debug, dict))
                     else None
                 )
+                tier_hit = matched_load[3] if matched_load and len(matched_load) > 3 else None
+                # KV-affinity hit rate: matched prefix tokens / prompt token ids (kv_cache_affinity
+                # only; None for other policies or when token ids are unavailable).
                 matched = matched_load[0] if matched_load else None
-                sel_load = matched_load[1] if matched_load else None
-                repicked = (out_instance.id, out_endpoint.id) != (
-                    instance.id,
-                    endpoint.id,
+                token_ids = getattr(req_info, "token_ids", None)
+                hit_rate = (
+                    matched / len(token_ids)
+                    if (matched is not None and isinstance(token_ids, list) and token_ids)
+                    else None
                 )
-                committed_data = data.get("committed_workload")
-                if isinstance(committed_data, dict):
-                    try:
-                        committed_workload = Workload.model_validate(committed_data)
-                    except Exception:
-                        committed_workload = workload
-                else:
-                    committed_workload = workload
+                hint_info = getattr(req_info, "agent_hint_info", None)
+                hint_priority = getattr(hint_info, "priority_control", None)
+                prio = getattr(hint_priority, "priority", None)
+                prio_reason = getattr(hint_priority, "reason", None)
                 logger.info(
-                    "scheduled role=%s req_id=%s instance=%s endpoint=%s policy=%s matched=%s "
-                    "load=%s committed=%s score=%s fast_path=%s repicked=%s proposed=%s-%s",
+                    "scheduled role=%s req_id=%s input_tokens=%s instance=%s endpoint=%s policy=%s matched=%s "
+                    "npu(hbm)=%s cpu(dram)=%s disk=%s load=%s committed=%s score=%s fast_path=%s repicked=%s "
+                    "proposed=%s-%s hit_rate=%s prio=%s aff=%s reason=%s sp=%s plugin_attempt=%s",
                     role_str,
                     req_info.req_id,
+                    int(isl),
                     out_instance.id,
                     out_endpoint.id,
                     candidate_policy,
                     matched,
-                    sel_load,
-                    committed_workload.active_tokens,
-                    data.get("selected_score"),
-                    data.get("fast_path"),
-                    repicked,
-                    instance.id,
-                    endpoint.id,
+                    tier_hit[0] if tier_hit else None,
+                    tier_hit[1] if tier_hit else None,
+                    tier_hit[2] if tier_hit else None,
+                    matched_load[1] if matched_load else None,
+                    committed.active_tokens,
+                    selected_score,
+                    plugin_active or not use_authoritative,
+                    pair != proposed,
+                    proposed_instance.id,
+                    proposed_endpoint.id,
+                    hit_rate,
+                    prio,
+                    affinity_outcome,
+                    prio_reason,
+                    getattr(getattr(hint_info, "strict_priority", None), "level", None),
+                    _attempt + 1 if plugin_active else None,
                 )
-                return (out_instance, out_endpoint, committed_workload)
+                if self._session_affinity is not None and affinity_session_id:
+                    self._session_affinity.record(
+                        affinity_session_id,
+                        out_instance.id,
+                        getattr(role, "value", ""),
+                        epoch=affinity_epoch,
+                        endpoint_id=out_endpoint.id,
+                    )
+                    # Retention is recorded on the same request that establishes the
+                    # binding — after the pin exists, so the promise can be written
+                    # onto the shared slot (design §2.1; review 194528478).
+                    self._record_cache_declaration(hint_info, affinity_session_id, getattr(role, "value", ""))
+                obs_collector.record_allocate(role, "ok", time.perf_counter() - t_alloc_start)
+                if role in (PDRole.ROLE_P, PDRole.ROLE_U):
+                    record_selection_kv_context(
+                        req_info,
+                        selected_instance_id=out_instance.id,
+                        selected_endpoint_id=out_endpoint.id,
+                        candidate_policy=candidate_policy,
+                    )
+                return (out_instance, out_endpoint, committed)
+            if status == STATUS_CHANGED:
+                use_authoritative = True
+                continue
+            if status in (STATUS_BLOCKED, STATUS_SLOT_INVALID):
+                excluded.add(pair)
+                use_authoritative = True
+                continue
+            logger.error(
+                "select_and_allocate unexpected cas status=%s role=%s req_id=%s",
+                status,
+                role_str,
+                req_info.req_id,
+            )
+            obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
+            return None
+        logger.warning(
+            "select_and_allocate exhausted CAS retries role=%s req_id=%s",
+            role_str,
+            req_info.req_id,
+        )
+        obs_collector.record_allocate(role, "failed", time.perf_counter() - t_alloc_start)
         return None
 
-    async def confirm_sample(
+    async def claim_sample(
         self,
-        key: tuple[int | None, int],
+        d_instance_id: int,
         now: float,
         interval_seconds: float,
     ) -> bool:
         if not self._transport.connected:
-            logger.warning("confirm_sample: scheduler transport not connected")
+            logger.warning("claim_sample: scheduler transport not connected")
             return False
         request_id = self._next_request_id()
         request = SchedulerRequest(
             request_type=SchedulerRequestType.CONFIRM_SAMPLE,
             request_id=request_id,
             data={
-                "p_instance_id": key[0],
-                "d_instance_id": key[1],
+                "p_instance_id": None,
+                "d_instance_id": d_instance_id,
                 "now": now,
                 "interval_seconds": interval_seconds,
             },
@@ -1090,9 +2190,9 @@ class AsyncSchedulerClient:
         if response and response.response_type == SchedulerResponseType.SUCCESS:
             return bool((response.data or {}).get("confirmed", False))
         if response:
-            logger.warning("confirm_sample failed pd_group=%s error=%s", key, response.error)
+            logger.warning("claim_sample failed d_instance_id=%s error=%s", d_instance_id, response.error)
         else:
-            logger.warning("confirm_sample: no response (timeout) pd_group=%s", key)
+            logger.warning("claim_sample: no response (timeout) d_instance_id=%s", d_instance_id)
         return False
 
     async def record_precision_result(
@@ -1218,61 +2318,74 @@ class AsyncSchedulerClient:
         return False
 
     async def update_workload(self, params: UpdateWorkloadParams) -> bool:
+        """Release path: CAS-sub floor 0 on schema-4 SHM (no UPDATE_WORKLOAD ZMQ)."""
+        from motor.coordinator.scheduler.runtime.workload_shm.native import STATUS_OK
+
         role_str = params.role.value if hasattr(params.role, "value") else str(params.role)
-        request_id = self._next_request_id()
-        request = SchedulerRequest(
-            request_type=SchedulerRequestType.UPDATE_WORKLOAD,
-            request_id=request_id,
-            data={
-                "instance_id": params.instance_id,
-                "endpoint_id": params.endpoint_id,
-                "role": role_str,
-                "req_id": params.req_id,
-                "workload_action": params.workload_action.value,
-                "workload_change": params.workload_change,
-                "operation_id": params.operation_id,
-            },
+        if self._workload_reader is None or self._workload_reader.native is None:
+            logger.error(
+                "update_workload refused: native workload shm not attached instance_id=%s endpoint_id=%s req_id=%s",
+                params.instance_id,
+                params.endpoint_id,
+                params.req_id,
+            )
+            return False
+        if params.workload_action != WorkloadAction.RELEASE_TOKENS:
+            logger.error(
+                "update_workload refused: action=%s is not RELEASE_TOKENS instance_id=%s endpoint_id=%s req_id=%s",
+                getattr(params.workload_action, "value", params.workload_action),
+                params.instance_id,
+                params.endpoint_id,
+                params.req_id,
+            )
+            return False
+        meta = self._workload_reader.entry_meta(params.instance_id, params.endpoint_id)
+        if meta is None:
+            logger.warning(
+                "update_workload slot missing instance_id=%s endpoint_id=%s req_id=%s",
+                params.instance_id,
+                params.endpoint_id,
+                params.req_id,
+            )
+            return False
+        delta = abs(float(params.workload_change.active_tokens))
+        status, actual = self._workload_reader.native.cas_sub_floor0(
+            params.instance_id,
+            params.endpoint_id,
+            int(meta["generation"]),
+            delta,
+            slot=meta.get("slot"),
         )
-
-        result = await self._send_request_result(request)
-        response = result.response
-
-        if response and response.response_type == SchedulerResponseType.SUCCESS:
-            success = (response.data or {}).get("success", False)
-            if not success:
-                logger.warning(
-                    "Update workload returned success=False from scheduler: "
-                    "instance_id=%s endpoint_id=%s role=%s req_id=%s action=%s",
-                    params.instance_id,
-                    params.endpoint_id,
-                    role_str,
-                    params.req_id,
-                    params.workload_action.value,
-                )
-            return success
-
-        if response:
-            logger.error(
-                "Failed to update workload: instance_id=%s endpoint_id=%s role=%s req_id=%s error=%s",
+        if status != STATUS_OK:
+            logger.warning(
+                "cas_sub_floor0 failed status=%s instance_id=%s endpoint_id=%s role=%s req_id=%s",
+                status,
                 params.instance_id,
                 params.endpoint_id,
                 role_str,
                 params.req_id,
-                response.error,
             )
-        else:
-            logger.error(
-                "Update workload got no response reason=%s error=%s: "
-                "instance_id=%s endpoint_id=%s role=%s req_id=%s action=%s",
-                (result.failure_reason or SchedulerRequestFailureReason.NO_RESPONSE).value,
-                result.error,
+            return False
+        try:
+            role = params.role if isinstance(params.role, PDRole) else PDRole(params.role)
+        except ValueError:
+            role = PDRole.ROLE_U
+        meta["active_tokens"] = actual
+        # CAS already committed above; a cache-patch failure must not turn this into a retry
+        # (a second cas_sub_floor0 would subtract the same delta twice).
+        try:
+            self._cache.patch_workload_from_shm(params.instance_id, params.endpoint_id, role, actual)
+        except Exception as e:
+            logger.warning(
+                "update_workload cache patch failed after CAS success instance_id=%s endpoint_id=%s "
+                "role=%s req_id=%s: %s",
                 params.instance_id,
                 params.endpoint_id,
                 role_str,
                 params.req_id,
-                params.workload_action.value,
+                e,
             )
-        return False
+        return True
 
     async def get_available_instances(self, role: PDRole | None = None) -> dict[int, Instance]:
         request_id = self._next_request_id()
@@ -1306,14 +2419,39 @@ class AsyncSchedulerClient:
                     self._workload_reader = WorkloadSharedMemoryReader(shm_name)
                     try:
                         self._workload_reader.attach()
-                    except FileNotFoundError:
-                        logger.debug(
-                            "Workload shm %s not ready, will retry on next get_available_instances",
+                    except Exception as e:
+                        logger.error(
+                            "Workload shm %s attach failed: %s",
                             shm_name,
+                            e,
                         )
                         self._workload_reader = None
                     else:
                         self._last_instance_version = None
+
+            kv_usage_shm_name = data.get("kv_usage_shm_name")
+            if kv_usage_shm_name:
+                need_attach = not self._kv_usage_reader or self._kv_usage_reader.shm_name != kv_usage_shm_name
+                if need_attach:
+                    if self._kv_usage_reader:
+                        self._kv_usage_reader.detach()
+                    self._kv_usage_reader = KvUsageShmReader(kv_usage_shm_name)
+                    try:
+                        self._kv_usage_reader.attach()
+                    except FileNotFoundError:
+                        logger.debug(
+                            "KV usage shm %s not ready, will retry on next get_available_instances",
+                            kv_usage_shm_name,
+                        )
+                        self._kv_usage_reader = None
+                    else:
+                        # 注册模块级 reader：调度热路径的 get_endpoint_kv_cache_usage
+                        # 按需从共享内存拉新快照（MetricsCollector 每轮采集后推送）。
+                        set_kv_usage_reader(self._kv_usage_reader)
+
+            sched_metrics_shm_name = data.get("sched_metrics_shm_name")
+            if sched_metrics_shm_name:
+                self._sched_metrics_shm_name = sched_metrics_shm_name
 
             # Store sorted by instance.id so round-robin order is stable without sorting on each select.
             # Empty successful responses must also clear stale cache entries.
@@ -1347,8 +2485,20 @@ class AsyncSchedulerClient:
             return instances
 
         if response:
-            logger.error(f"Failed to get available instances: {response.error}")
+            logger.error("Failed to get available instances: %s", response.error)
         return {}
+
+    async def get_instance_status(self) -> dict[str, Any] | None:
+        """Fetch the authoritative all-pool instance status from the Mgmt process."""
+        request = SchedulerRequest(
+            request_type=SchedulerRequestType.GET_INSTANCE_STATUS,
+            request_id=self._next_request_id(),
+            data={},
+        )
+        response = await self._transport.send_request(request)
+        if response and response.response_type == SchedulerResponseType.SUCCESS:
+            return response.data
+        return None
 
     def _roles_from_cache(self) -> set[PDRole]:
         return {
@@ -1373,7 +2523,7 @@ class AsyncSchedulerClient:
         return roles
 
     async def get_unblocked_instances(self, role: PDRole) -> list[int]:
-        """Return instance IDs of the given role that are NOT blocked by circuit breaker."""
+        """Return candidates eligible for new work, excluding breakers and recovery pauses."""
         cached = self._cache.get_instances(role)
         if not cached:
             try:
@@ -1381,7 +2531,7 @@ class AsyncSchedulerClient:
             except Exception as e:
                 logger.debug("get_unblocked_instances: warm-up fetch failed: %s", e)
             cached = self._cache.get_instances(role)
-        return [inst.id for inst in cached if inst.id not in self._cb_blocked_instances]
+        return [inst.id for inst in cached if not self.is_instance_blocked(inst.id)]
 
     def _instances_from_cache(self, role: PDRole | None = None) -> dict[int, Instance]:
         if role is not None:
@@ -1432,28 +2582,6 @@ class AsyncSchedulerClient:
     ) -> tuple[dict[int, Instance], dict[int, Instance]]:
         """Interface compat; returns empty (Mgmt process uses local InstanceManager)."""
         return {}, {}
-
-    async def refresh_instances(self, event_type, instances: list[Instance]) -> bool:
-        request_id = self._next_request_id()
-        request = SchedulerRequest(
-            request_type=SchedulerRequestType.REFRESH_INSTANCES,
-            request_id=request_id,
-            data={
-                "event_type": event_type.value if hasattr(event_type, "value") else str(event_type),
-                "instances": [_instance_to_dict(inst) for inst in instances],
-            },
-        )
-
-        response = await self._transport.send_request(request)
-
-        if response and response.response_type == SchedulerResponseType.SUCCESS:
-            logger.info("Successfully refreshed instances: %s", (response.data or {}).get("message", ""))
-            return True
-        if response:
-            logger.error("Failed to refresh instances: %s", response.error)
-        else:
-            logger.error("Failed to refresh instances: Scheduler did not respond")
-        return False
 
     async def _on_instance_change_notify(self, version: int | None, delta: dict | None = None) -> None:
         """Called when SUB receives instance-change from Scheduler; dedup by version, then apply the
@@ -1527,15 +2655,58 @@ class AsyncSchedulerClient:
                 instance_id,
             )
 
+    async def _on_agent_status_event(self, session_id: str, state: str, epoch: int | None = None) -> None:
+        """Apply an out-of-band agent_status fan-out from Scheduler PUB (Phase 4).
+
+        The fan-out drives two things: the worker's local session state machine
+        (via ``agent_status_state_listener``, so finalize's terminal semantics —
+        idempotent finalize, no re-entry into running — hold on every worker,
+        not only the one that received the POST), and the affinity/declaration
+        release for ``finalize``. Other states are informational (T-A2/A5
+        engine KV actions are gated on the engine capability conclusion and are
+        not wired here). Never fails scheduling: a lost PUB event only leaves
+        the pin for the normal stale/epoch/LRU fallback to clean up.
+        """
+        if not session_id or not state:
+            return
+        listener = getattr(self, "agent_status_state_listener", None)
+        if listener is not None:
+            try:
+                listener(session_id, state, epoch=epoch)
+            except Exception as e:
+                logger.warning(
+                    "agent status state listener failed: session_id=%s state=%s err=%s", session_id, state, e
+                )
+        if state != "finalize":
+            logger.debug(
+                "agent status event (observability only): session_id=%s state=%s",
+                session_id,
+                state,
+            )
+            return
+        # finalize releases the retention immediately, so the keeper must not act on it
+        # again later (design 20261015-03 §2.3).
+        if self._cache_declarations is not None:
+            self._cache_declarations.drop(session_id)
+        if self._session_affinity is None:
+            return
+        dropped = self._session_affinity.drop_all_roles(session_id)
+        if dropped:
+            logger.info(
+                "agent status finalize released session pins: session_id=%s dropped=%d",
+                session_id,
+                dropped,
+            )
+
     def is_instance_blocked(self, instance_id: int) -> bool:
-        """Check whether a specific instance is currently blocked by circuit breaker.
+        """Check whether circuit breaking or recovery pause blocks new work.
 
         Lock-free read of the local cache: may return a slightly stale value if
         ``_on_circuit_breaker_change`` is modifying the set concurrently.  This is
         acceptable because the cache is best-effort — the authoritative CB state
         lives on SchedulerServer, which performs the final gate.
         """
-        return instance_id in self._cb_blocked_instances
+        return instance_id in self._cb_blocked_instances or self._cache.is_recovery_paused(instance_id)
 
     async def report_cb_event(self, instance_id: int, event: str) -> None:
         """Send a circuit-breaker event ("failure" | "success") to SchedulerServer."""
@@ -1586,6 +2757,221 @@ class AsyncSchedulerClient:
         task = asyncio.create_task(self._transport.send_request(request))
         task.add_done_callback(_on_cb_send_done)
 
+    def drop_session_pins(self, session_id: str) -> int:
+        """Release every role pin for session_id in THIS worker's table (Phase 4).
+
+        Local half of the finalize cleanup; the fleet-wide half goes through
+        SchedulerServer PUB (``report_agent_status``). Returns the number of
+        entries removed (0 when affinity is disabled or the session has no
+        pin here) so the caller can log the release.
+        """
+        if self._cache_declarations is not None:
+            self._cache_declarations.drop(session_id)
+        if self._session_affinity is None:
+            return 0
+        return self._session_affinity.drop_all_roles(session_id)
+
+    async def report_agent_status(self, session_id: str, state: str, epoch: int | None = None) -> None:
+        """Relay an out-of-band agent_status event to SchedulerServer (Phase 4).
+
+        Fire-and-forget like ``report_cb_event``: the finalize fan-out releases
+        session pins fleet-wide (WP-A T-A4); delivery is best-effort (a lost
+        event only leaves the pin for the normal stale/epoch/LRU fallback —
+        affinity never fails a request).
+        """
+        if not self._transport.connected:
+            logger.warning(
+                "agent status relay dropped (transport disconnected): session_id=%s state=%s",
+                session_id,
+                state,
+            )
+            return
+        request = SchedulerRequest(
+            request_type=SchedulerRequestType.AGENT_STATUS_NOTIFY,
+            request_id=str(uuid.uuid4()),
+            data={
+                "session_id": session_id,
+                "state": state,
+                # Carry the epoch through the PUB fan-out: the receiving worker's
+                # state machine would otherwise treat finalize as epoch 0 and drop
+                # it as stale once its local record advanced (review 200149634).
+                **({"epoch": epoch} if epoch is not None else {}),
+            },
+        )
+
+        def _on_agent_status_send_done(fut):
+            if fut.cancelled():
+                return
+            try:
+                fut.result()
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "agent status notify send failed: session_id=%s state=%s error=%s",
+                    session_id,
+                    state,
+                    err,
+                )
+
+        task = asyncio.create_task(self._transport.send_request(request))
+        task.add_done_callback(_on_agent_status_send_done)
+
+    def _session_pins_for_manage(self, session_id: str) -> list[object]:
+        """Return the distinct instance pins for a session across all role pools."""
+        affinity = self._session_affinity
+        if affinity is None:
+            return []
+        pins: list[object] = []
+        seen: set[int] = set()
+        for role in (PDRole.ROLE_U, PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_E):
+            pin = affinity.get(session_id, role.value)
+            if pin is None or pin.instance_id in seen:
+                continue
+            seen.add(pin.instance_id)
+            pins.append(pin)
+        return pins
+
+    @staticmethod
+    def _endpoint_for_pin(instance: Instance, endpoint_id: int | None) -> Endpoint | None:
+        """Resolve the pinned endpoint (by id) or fall back to one healthy endpoint."""
+        if endpoint_id is not None:
+            for endpoint in instance.get_all_endpoints(include_headless=True):
+                if endpoint.id == endpoint_id:
+                    return endpoint
+            # The pin's endpoint may have been re-registered/replaced (DP). Falling
+            # back to a healthy endpoint beats leaving the session unmanaged forever.
+            logger.warning(
+                "pinned endpoint_id=%s not found on instance_id=%s; falling back to a healthy endpoint",
+                endpoint_id,
+                instance.id,
+            )
+            return select_endpoint_for_instance(instance)
+        return select_endpoint_for_instance(instance)
+
+    async def send_session_manage_request(
+        self,
+        session_id: str,
+        edit_type: str,
+        *,
+        target: str = "session",
+        block_start: int | None = None,
+        block_end: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Send one engine ``context_management`` edit to every instance holding the session.
+
+        KVC-L0 entry point used by the lifecycle controller (finalize -> evict).
+        Best-effort: no pin / no endpoint / HTTP failure only logs a WARNING and
+        returns what succeeded; it never retries and never raises.
+        """
+        cfg = self._kvc_lifecycle
+        if cfg is None or not getattr(cfg, "enabled", False):
+            return []
+        pins = self._session_pins_for_manage(session_id)
+        if not pins:
+            logger.warning(
+                "kvc %s skipped: no session pin (affinity disabled or expired): session_id=%s",
+                edit_type,
+                session_id,
+            )
+            return []
+        instances = self._instances_from_cache()
+        results: list[dict[str, Any]] = []
+        for pin in pins:
+            instance = instances.get(pin.instance_id)
+            if instance is None:
+                logger.warning(
+                    "kvc %s skipped: pinned instance not in cache: session_id=%s instance_id=%s",
+                    edit_type,
+                    session_id,
+                    pin.instance_id,
+                )
+                continue
+            endpoint = self._endpoint_for_pin(instance, pin.endpoint_id)
+            if endpoint is None:
+                logger.warning(
+                    "kvc %s skipped: no endpoint for pinned instance: session_id=%s instance_id=%s",
+                    edit_type,
+                    session_id,
+                    pin.instance_id,
+                )
+                continue
+            try:
+                body = build_manage_request_body(
+                    session_id,
+                    edit_type,
+                    model=instance.model_name,
+                    target=target,
+                    block_start=block_start,
+                    block_end=block_end,
+                )
+            except ValueError as e:
+                logger.warning("kvc %s skipped: invalid request: session_id=%s error=%s", edit_type, session_id, e)
+                # Keep the results already collected (and try the remaining pins);
+                # an invalid body for one instance must not discard partial success.
+                continue
+            logger.info(
+                "kvc manage dispatch: session_id=%s edit=%s instance_id=%s endpoint_id=%s target=%s:%s",
+                session_id,
+                edit_type,
+                pin.instance_id,
+                pin.endpoint_id,
+                endpoint.ip,
+                endpoint.business_port,
+            )
+            result = await self._post_manage_request(endpoint, body, timeout=cfg.manage_timeout_s)
+            if result is not None:
+                results.append(result)
+        return results
+
+    async def _post_manage_request(
+        self,
+        endpoint: Endpoint,
+        body: dict[str, Any],
+        *,
+        timeout: float,
+    ) -> dict[str, Any] | None:
+        """POST one manage request and return the engine's ``edit_results`` entry (or None)."""
+        try:
+            client = await HTTPClientPool().get_client(
+                endpoint.ip,
+                endpoint.business_port,
+                tls_config=self._tls_config,
+            )
+            response = await asyncio.wait_for(client.post("/v1/chat/completions", json=body), timeout=timeout)
+            response.raise_for_status()
+            payload = response.json()
+        except Exception as e:  # noqa: BLE001 — KVC must never break scheduling/status paths
+            logger.warning(
+                "kvc manage request failed: session_id=%s endpoint=%s:%s error=%s",
+                body.get("agent_hint", {}).get("session_id"),
+                endpoint.ip,
+                endpoint.business_port,
+                e,
+            )
+            return None
+        edit_results = None
+        if isinstance(payload, dict):
+            hint_response = payload.get("agent_hint_response")
+            if isinstance(hint_response, dict):
+                edit_results = hint_response.get("edit_results")
+        if not isinstance(edit_results, list) or not edit_results:
+            logger.warning(
+                "kvc manage request returned no edit_results: session_id=%s endpoint=%s:%s",
+                body.get("agent_hint", {}).get("session_id"),
+                endpoint.ip,
+                endpoint.business_port,
+            )
+            return None
+        result = edit_results[0]
+        if isinstance(result, dict) and not result.get("op_status"):
+            logger.warning(
+                "kvc manage request op_status=false: session_id=%s endpoint=%s:%s fail_reason=%s",
+                body.get("agent_hint", {}).get("session_id"),
+                endpoint.ip,
+                endpoint.business_port,
+                result.get("fail_reason"),
+            )
+        return result if isinstance(result, dict) else None
+
     def _select_endpoint_candidates_from_list_with_policy(
         self,
         instances: list[Instance],
@@ -1593,74 +2979,19 @@ class AsyncSchedulerClient:
         req_info: RequestInfo,
         top_k: int = 1,
     ) -> tuple[list[tuple[Instance, Endpoint, float]], str]:
+        policy_name = self._scheduler_type_for_role(role)
         if not instances:
-            return [], self._scheduler_type or CANDIDATE_POLICY_ROUND_ROBIN
-        st = self._scheduler_type or "round_robin"
-        if st == "load_balance":
-            candidates = self._select_endpoint_candidates_by_load_balance(instances, role, top_k)
-            if candidates:
-                return candidates, CANDIDATE_POLICY_LOAD_BALANCE
-            logger.warning("load_balance failed, falling back to round-robin")
-        elif st == "kv_cache_affinity":
-            # Affinity ranking applies to KVA-eligible roles only; others fall through to
-            # the load_balance -> round_robin chain below.
-            if role in _KVA_SELECT_ROLES:
-                # Propose the top-k affinity-ranked candidates. The scheduler re-picks among them
-                # by its authoritative (fresh) workload ledger, so a burst spreads across the top
-                # candidates without a client-local in-flight overlay.
-                ranked = KvCacheAffinityPolicy.select_endpoint_candidates_from_list(
-                    instances,
-                    req_info,
-                    mode=self._kv_affinity_mode,
-                    overlap_credit=self._kv_affinity_overlap_credit,
-                    prefill_load_scale=self._kv_affinity_prefill_load_scale,
-                    load_weight=self._kv_affinity_load_weight,
-                    load_gate_topn=self._kv_affinity_load_gate_topn,
-                    w_npu=self._kv_affinity_w_npu,
-                    w_cpu=self._kv_affinity_w_cpu,
-                    w_disk=self._kv_affinity_w_disk,
-                    top_k=max(1, top_k),
-                )
-                if ranked:
-                    return ranked, CANDIDATE_POLICY_KV_CACHE_AFFINITY
-                logger.warning("kv_cache_affinity unavailable (no conductor match), falling back to load_balance")
-            candidates = self._select_endpoint_candidates_by_load_balance(instances, role, top_k)
-            if candidates:
-                return candidates, CANDIDATE_POLICY_LOAD_BALANCE
-            logger.warning("load_balance unavailable, falling back to round-robin")
-        # Round-robin path: default policy or load_balance fallback
-        if role not in self._instance_rr_counters:
-            self._instance_rr_counters[role] = 0
-        n = len(instances)
-        start_offset = (n * self._client_index) // self._client_count if n else 0
-        counter = self._instance_rr_counters[role]
-        effective_counter = counter + start_offset
-        selected_instance, next_counter = RoundRobinPolicy.select_instance_from_list(instances, effective_counter)
-        self._instance_rr_counters[role] = next_counter - start_offset
-        if not selected_instance:
-            return [], CANDIDATE_POLICY_ROUND_ROBIN
-        selected = self._select_endpoint_for_instance(selected_instance)
-        if not selected:
-            return [], CANDIDATE_POLICY_ROUND_ROBIN
-        instance, endpoint = selected
-        return [(instance, endpoint, 0.0)], CANDIDATE_POLICY_ROUND_ROBIN
+            return [], policy_name
+        return get_builtin_endpoint_policy(policy_name).rank(self, instances, role, req_info, top_k)
 
-    def _select_endpoint_for_instance(self, instance: Instance) -> tuple[Instance, Endpoint] | None:
+    def _select_endpoint_for_instance(
+        self, instance: Instance, role: PDRole | None = None
+    ) -> tuple[Instance, Endpoint] | None:
         if not instance:
             return None
-        all_endpoints = instance.get_all_endpoints()
-        if not all_endpoints:
-            return None
-        st = self._scheduler_type or "round_robin"
-        if st in ("load_balance", "kv_cache_affinity"):
-            ep = LoadBalancePolicy.select_endpoint_from_instance(instance)
-            if ep:
-                return (instance, ep)
-            return (instance, all_endpoints[0])
-        ep = RoundRobinPolicy.select_endpoint_from_instance(
-            instance, self._endpoint_rr_counters, is_blocked=self.is_instance_blocked
-        )
-        return (instance, ep) if ep else None
+        policy = get_builtin_endpoint_policy(self._scheduler_type_for_role(role))
+        endpoint = policy.select_endpoint(self, instance)
+        return (instance, endpoint) if endpoint else None
 
     async def _init_cache(self) -> None:
         """Load initial instance cache via GET_AVAILABLE_INSTANCES."""
@@ -1668,21 +2999,3 @@ class AsyncSchedulerClient:
             await self.get_available_instances(None)
         except Exception as e:
             logger.warning("Failed to initialize instance cache: %s", e, exc_info=True)
-
-    def _select_endpoint_candidates_by_load_balance(
-        self,
-        instances: list[Instance],
-        role: PDRole,
-        top_k: int = 1,
-    ) -> list[tuple[Instance, Endpoint, float]]:
-        n = len(instances)
-        start_index = (n * self._client_index) // self._client_count if n else 0
-        candidates = LoadBalancePolicy.select_endpoint_candidates_from_list(
-            instances,
-            role,
-            top_k=max(1, top_k),
-            instance_score_weight=self._endpoint_instance_score_weight,
-            start_index=start_index,
-            is_blocked=self.is_instance_blocked,
-        )
-        return [(candidate.instance, candidate.endpoint, candidate.score) for candidate in candidates]

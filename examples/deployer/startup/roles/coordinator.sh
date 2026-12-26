@@ -15,7 +15,6 @@ if [ "$ROLE" != "coordinator" ]; then
 fi
 
 set_coordinator_env
-setup_motor_log_path
 
 NODEPORT_WARN_FILE="${CONFIGMAP_PATH}/nodeport_conflict_coordinator.txt"
 if [ -f "$NODEPORT_WARN_FILE" ] && [ -s "$NODEPORT_WARN_FILE" ]; then
@@ -25,9 +24,6 @@ if [ -f "$NODEPORT_WARN_FILE" ] && [ -s "$NODEPORT_WARN_FILE" ]; then
 fi
 
  set_cann_env
- setup_jemalloc
 
-# not necessary if no ccae
-python3 -m ccae_reporter.run Coordinator &
-
-python3 -m motor.coordinator.main
+setup_log_paths --role coordinator || exit 1
+"${motor_launch[@]}" python3 -m motor.coordinator.main

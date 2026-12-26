@@ -75,8 +75,17 @@ def parse_stream_chunk_json(chunk: bytes, logger: Any | None = None) -> dict | N
     if not chunk_str:
         return None
 
-    if chunk_str.startswith("data: "):
-        chunk_str = chunk_str[len("data: ") :]
+    # Chat/Completions commonly emits a single ``data:`` line per frame.
+    # Responses emits named SSE events instead::
+    #
+    #     event: response.output_text.delta
+    #     data: {...}
+    #
+    # The router receives the complete frame, so locate its data line instead
+    # of requiring the frame itself to start with ``data:``.
+    data_line = next((line for line in chunk_str.splitlines() if line.startswith("data:")), None)
+    if data_line is not None:
+        chunk_str = data_line[len("data:") :].lstrip(" ")
 
     try:
         return json.loads(chunk_str)
@@ -90,19 +99,22 @@ def strip_openai_token_id_fields_for_client(
     obj: dict,
     *,
     client_return_token_ids: bool = False,
+    preserve_chat_token_id_keys: bool = False,
 ) -> None:
-    """Remove ``return_token_ids``-related fields before JSON is sent to the client (mutates ``obj``).
-
-    When ``client_return_token_ids`` is ``True`` the token-id fields are kept
-    (the client explicitly asked for them); only ``stop_reason`` normalisation
-    is still applied unconditionally.
-    """
+    """Hide unrequested token IDs and normalize the engine stop reason in place."""
+    preserve_keys = preserve_chat_token_id_keys and obj.get("object") in ("chat.completion", "chat.completion.chunk")
     if not client_return_token_ids:
-        obj.pop(OpenAIField.PROMPT_TOKEN_IDS, None)
+        if preserve_keys and OpenAIField.PROMPT_TOKEN_IDS in obj:
+            obj[OpenAIField.PROMPT_TOKEN_IDS] = None
+        else:
+            obj.pop(OpenAIField.PROMPT_TOKEN_IDS, None)
     for ch in obj.get(OpenAIField.CHOICES) or []:
         if isinstance(ch, dict):
             if not client_return_token_ids:
-                ch.pop(OpenAIField.TOKEN_IDS, None)
+                if preserve_keys and OpenAIField.TOKEN_IDS in ch:
+                    ch[OpenAIField.TOKEN_IDS] = None
+                else:
+                    ch.pop(OpenAIField.TOKEN_IDS, None)
                 ch.pop(OpenAIField.PROMPT_TOKEN_IDS, None)
             if ch.get("stop_reason") == "recomputed":
                 ch["stop_reason"] = "stop"
@@ -110,8 +122,21 @@ def strip_openai_token_id_fields_for_client(
 
 def encode_stream_chunk_bytes(original_chunk: bytes, chunk_json: dict) -> bytes:
     """Re-serialize one SSE ``data:`` line or a raw JSON line after in-place edits to ``chunk_json``."""
-    raw = original_chunk.decode("utf-8", errors="replace").strip()
+    original_text = original_chunk.decode("utf-8", errors="replace")
+    raw = original_text.strip()
     payload = _compact_json_bytes(chunk_json)
+    if any(line.startswith("data:") for line in raw.splitlines()):
+        # Preserve named ``event:`` lines and original line endings while
+        # replacing only the JSON-bearing data line.
+        encoded_lines: list[bytes] = []
+        for line in original_text.splitlines(keepends=True):
+            line_body = line.rstrip("\r\n")
+            line_ending = line[len(line_body) :]
+            if line_body.startswith("data:"):
+                encoded_lines.append(b"data: " + payload + line_ending.encode())
+            else:
+                encoded_lines.append(line.encode())
+        return b"".join(encoded_lines)
     if raw.startswith("data: "):
         line_b = b"data: " + payload
     else:
@@ -168,6 +193,7 @@ def strip_stream_chunk_bytes_for_client(
     chunk: bytes,
     *,
     client_return_token_ids: bool = False,
+    preserve_chat_token_id_keys: bool = False,
 ) -> bytes:
     """Strip token id fields from one stream chunk (SSE or raw JSON line)."""
     chunk_json = parse_stream_chunk_json(chunk, logger=None)
@@ -179,7 +205,11 @@ def strip_stream_chunk_bytes_for_client(
         if "[DONE]" in text:
             return chunk
         return b""
-    strip_openai_token_id_fields_for_client(chunk_json, client_return_token_ids=client_return_token_ids)
+    strip_openai_token_id_fields_for_client(
+        chunk_json,
+        client_return_token_ids=client_return_token_ids,
+        preserve_chat_token_id_keys=preserve_chat_token_id_keys,
+    )
     return encode_stream_chunk_bytes(chunk, chunk_json)
 
 
@@ -187,6 +217,11 @@ def strip_nonstream_response_body_for_client(
     body: dict,
     *,
     client_return_token_ids: bool = False,
+    preserve_chat_token_id_keys: bool = False,
 ) -> None:
     """Strip token id fields from a non-streaming OpenAI-style JSON body (mutates ``body``)."""
-    strip_openai_token_id_fields_for_client(body, client_return_token_ids=client_return_token_ids)
+    strip_openai_token_id_fields_for_client(
+        body,
+        client_return_token_ids=client_return_token_ids,
+        preserve_chat_token_id_keys=preserve_chat_token_id_keys,
+    )

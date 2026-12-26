@@ -12,7 +12,9 @@ repos:
     rev: v4.6.0
     hooks:
       - id: trailing-whitespace
+        exclude: ^examples/deployer/patch/.*\.patch$
       - id: end-of-file-fixer
+        exclude: ^examples/deployer/patch/.*\.patch$
       - id: check-yaml
         args: ["--allow-multiple-documents"]
         exclude: mkdocs\.yml$  # !!python/name: tags incompatible with safe_load
@@ -38,9 +40,10 @@ repos:
     rev: v2.4.1
     hooks:
       - id: codespell
+        exclude: ^examples/deployer/patch/.*\.patch$
         args: [
             "-L",
-            "CANN,cann,NNAL,nnal,ASCEND,ascend,EnQue,CopyIn,ArchType,AND,ND,tbe,copyin,alog",
+            "NotIn,CANN,cann,NNAL,nnal,ASCEND,ascend,EnQue,CopyIn,ArchType,AND,ND,tbe,copyin,alog,devic",
             "--skip",
             "*.toml,*.py,*.cpp,*.hpp,*.c,*.h",
           ]
@@ -73,6 +76,8 @@ repos:
     hooks:
       - id: typos
         args: ["--force-exclude", "--config", "pre-commit/typos.toml"]
+        # Patch context may contain truncated identifiers and upstream spelling.
+        exclude: ^examples/deployer/patch/.*\.patch$
 
   # C++ core checks
   - repo: https://gitcode.com/pre-commit-clang/mirrors-clang-format
@@ -102,6 +107,22 @@ repos:
         language: system
         types: [rust]
         files: ^motor/kv_conductor/
+        pass_filenames: false
+
+      - id: cargo-fmt-workload-shm
+        name: cargo fmt (workload-shm)
+        entry: cargo fmt --manifest-path motor/coordinator/workload_shm_rs/Cargo.toml --all
+        language: system
+        types: [rust]
+        files: ^motor/coordinator/workload_shm_rs/
+        pass_filenames: false
+
+      - id: cargo-clippy-workload-shm
+        name: cargo clippy (workload-shm)
+        entry: cargo clippy --manifest-path motor/coordinator/workload_shm_rs/Cargo.toml --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        files: ^motor/coordinator/workload_shm_rs/
         pass_filenames: false
 
   # ======== Local custom hooks ========

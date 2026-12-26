@@ -42,12 +42,14 @@ LOOKUP_RPC_PORT = "lookup_rpc_port"
 CONNECTORS = "connectors"
 KV_CONNECTOR_MODULE_PATH = "kv_connector_module_path"
 UCM_CONNECTOR = "UCMConnector"
+PREEMPT_OFFLOAD_CONNECTOR = "PreemptOffloadConnector"
 KV_BOTH = "kv_both"
 
 # parallel config keys
 DP_SIZE = "dp_size"
 TP_SIZE = "tp_size"
 PP_SIZE = "pp_size"
+PCP_SIZE = "pcp_size"
 
 # engine config
 ENGINE_ID = "engine_id"

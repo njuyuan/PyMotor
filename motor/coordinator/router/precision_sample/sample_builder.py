@@ -1,7 +1,6 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-#
-# MindIE is licensed under Mulan PSL v2.
-# You may use this software according to the terms and conditions of the Mulan PSL v2.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
 # You may obtain a copy of Mulan PSL v2 at:
 #         http://license.coscl.org.cn/MulanPSL2
 # THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
@@ -47,7 +46,7 @@ def build_decode_sample(
         request_structure: Content-free request structure summary for tracing.
 
     Returns:
-        A DecodeSample ready for submit_sample().
+        A DecodeSample ready for enqueue_sample().
     """
     extra: dict[str, Any] = {}
     extra["model"] = model

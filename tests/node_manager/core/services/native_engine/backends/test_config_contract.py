@@ -115,7 +115,7 @@ def test_vllm_union_cli_golden_preserves_order_types_and_precedence():
         "--tensor-parallel-size",
         "8",
         "--disable-access-log-for-endpoints",
-        "/health,/metrics,/snapshot/health",
+        "/health,/metrics,/snapshot/health,/fault_tolerance/status,/v1/fault_tolerance/status",
         "--model",
         "/models/glm-test",
         "--served-model-name",
@@ -165,8 +165,8 @@ def test_vllm_pd_cli_golden_injects_handoff_metadata(role, kv_role):
         "kv_role": kv_role,
         "engine_id": "0",
         "kv_connector_extra_config": {
-            "prefill": {"dp_size": 2, "tp_size": 2, "pp_size": 1},
-            "decode": {"dp_size": 2, "tp_size": 2, "pp_size": 1},
+            "prefill": {"dp_size": 2, "tp_size": 2, "pp_size": 1, "pcp_size": 1},
+            "decode": {"dp_size": 2, "tp_size": 2, "pp_size": 1, "pcp_size": 1},
         },
     }
 
@@ -174,7 +174,7 @@ def test_vllm_pd_cli_golden_injects_handoff_metadata(role, kv_role):
         "--kv-transfer-config",
         json.dumps(expected_kv),
         "--disable-access-log-for-endpoints",
-        "/health,/metrics,/snapshot/health",
+        "/health,/metrics,/snapshot/health,/fault_tolerance/status,/v1/fault_tolerance/status",
         "--model",
         "/models/glm-test",
         "--served-model-name",
@@ -265,8 +265,8 @@ def test_vllm_multi_connector_and_d2d_cli_contract():
                     "kv_connector": "NixlConnector",
                     "kv_role": "kv_producer",
                     "kv_connector_extra_config": {
-                        "prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 1},
-                        "decode": {"dp_size": 1, "tp_size": 2, "pp_size": 1},
+                        "prefill": {"dp_size": 1, "tp_size": 2, "pp_size": 1, "pcp_size": 1},
+                        "decode": {"dp_size": 1, "tp_size": 2, "pp_size": 1, "pcp_size": 1},
                     },
                 },
                 {
@@ -295,6 +295,36 @@ def test_vllm_multi_connector_and_d2d_cli_contract():
         "MODEL": "glm-test",
     }
     assert cli_args[cli_args.index("--load-format") + 1] == "netloader"
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("legacy_indices", [(0,), (1,), (0, 1)], ids=["transport", "store", "both"])
+def test_vllm_multi_connector_emits_engine_id_only_on_parent(role: str, legacy_indices: tuple[int, ...]) -> None:
+    children = [
+        {"kv_connector": "MooncakeConnectorV1"},
+        {"kv_connector": "AscendStoreConnector", "kv_connector_extra_config": {}},
+    ]
+    for index in legacy_indices:
+        children[index]["engine_id"] = "7" if index == 0 else "old-store"
+    endpoint = _endpoint_config(
+        engine_type="vllm",
+        role=role,
+        engine_config={
+            "kv_transfer_config": {
+                "kv_connector": "MultiConnector",
+                "engine_id": "old-parent",
+                "kv_connector_extra_config": {"connectors": children},
+            }
+        },
+    )
+    endpoint.instance_id = 7
+    config = VLLMConfig(endpoint_config=endpoint)
+    config.initialize()
+    args = config.get_cli_args()
+    rendered = json.loads(args[args.index("--kv-transfer-config") + 1])
+
+    assert rendered["engine_id"] == "7"
+    assert all("engine_id" not in child for child in rendered["kv_connector_extra_config"]["connectors"])
 
 
 def test_vllm_builder_output_is_stable_across_repeated_initialization():
@@ -432,21 +462,6 @@ def test_factory_rejects_unknown_engine_type_before_importing_builder():
             {
                 "kv_connector": "MultiConnector",
                 "kv_connector_extra_config": {"connectors": [{"kv_connector": "NixlConnector"}]},
-            },
-            "Failed to process kv_transfer_config",
-        ),
-        (
-            {
-                "kv_connector": "MultiConnector",
-                "kv_connector_extra_config": {
-                    "connectors": [
-                        {"kv_connector": "NixlConnector"},
-                        {
-                            "kv_connector": "UnsupportedStoreConnector",
-                            "kv_connector_extra_config": {},
-                        },
-                    ]
-                },
             },
             "Failed to process kv_transfer_config",
         ),

@@ -9,9 +9,11 @@
 # See the Mulan PSL v2 for more details.
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
+from typing import Any
 
 from motor.common.resources.instance import PDRole
 from motor.config.endpoint import DeployConfig
@@ -37,10 +39,17 @@ class LaunchContext:
     environment: Mapping[str, str]
     headless: bool = False
     snapshot_metadata: str | None = None
+    engine_config_overrides: Mapping[str, Any] = field(default_factory=dict)
+    is_relaunch: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "d2d_peer_ips", tuple(self.d2d_peer_ips))
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
+        object.__setattr__(
+            self,
+            "engine_config_overrides",
+            MappingProxyType(deepcopy(dict(self.engine_config_overrides))),
+        )
 
 
 @dataclass(frozen=True)
@@ -60,12 +69,12 @@ class CommandSpec:
 class ProbeSpec:
     """Native readiness probe associated with one engine process."""
 
-    path: str
     timeout_seconds: float
     startup_timeout_seconds: float
     max_attempts: int = 1
     tls_config: TLSConfig | None = None
     process_only: bool = False
+    snapshot: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.max_attempts, int) or isinstance(self.max_attempts, bool) or self.max_attempts < 1:

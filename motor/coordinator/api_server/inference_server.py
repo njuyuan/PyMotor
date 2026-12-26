@@ -21,34 +21,104 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any
 
+import msgspec
+from anyio import fail_after
+from anyio.lowlevel import checkpoint_if_cancelled
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import Response
+from pydantic import TypeAdapter, ValidationError
 
-from motor.common.resources.instance import PDRole
-from motor.common.logger import get_logger
+from motor.common.http.http_client import HTTPClientPool
 from motor.common.http.key_encryption import verify_api_key_against_valid_keys
+from motor.common.logger import get_logger
+from motor.common.resources.instance import PDRole
 from motor.config.coordinator import CoordinatorConfig, RateLimitConfig
+from motor.coordinator.api_server.app_builder import AppBuilder
 from motor.coordinator.api_server.base_server import BaseCoordinatorServer
+from motor.coordinator.api_server.count_tokens import (
+    COUNT_TOKENS_PATH,
+    CountTokensProxy,
+)
+from motor.coordinator.domain.agent_hint import (
+    AgentStatusHint,
+    agent_hint_implies_manage_request,
+)
+from motor.coordinator.domain.agent_session_status import (
+    AgentSessionStateMachine,
+)
+from motor.coordinator.domain.request_manager import RequestManager
+from motor.coordinator.domain.routing_availability import evaluate_routing_availability
 from motor.coordinator.middleware.fastapi_middleware import (
-    SimpleRateLimitMiddleware,
     RateLimitConfigHolder,
+    SimpleRateLimitMiddleware,
 )
 from motor.coordinator.middleware.rate_limiter import SimpleRateLimiter
-from motor.coordinator.scheduler.runtime import SchedulerConnectionManager
-from motor.coordinator.api_server.app_builder import AppBuilder
-from motor.common.http.http_client import HTTPClientPool
 from motor.coordinator.models.constants import OpenAIField
 from motor.coordinator.models.request import RequestType
-from motor.coordinator.domain.request_manager import RequestManager
+from motor.coordinator.render.image_obfuscation_service import (
+    ImageObfuscationService,
+    resolve_image_obfuscation_config,
+)
+from motor.coordinator.render.obfuscation_library import is_obfuscation_enabled
+from motor.coordinator.render.token_obfuscation_service import (
+    TokenObfuscationService,
+    resolve_token_obfuscation_config,
+)
+from motor.coordinator.render.tokenization_service import TokenizationService
+from motor.coordinator.render.vllm_render_client import VLLMRenderClient
 from motor.coordinator.router.dispatch import handle_metaserver_request, handle_request
+from motor.coordinator.scheduler.policy.kv_cache_affinity import TokenizerManager
+from motor.coordinator.scheduler.runtime import SchedulerConnectionManager
+from motor.coordinator.scheduler.runtime.agent_hint_lifecycle import (
+    AgentHintLifecycleManager,
+)
+from motor.coordinator.scheduler.runtime.agent_hint_metrics import KvcMetricsShmWriter
+from motor.coordinator.metrics.request_lifecycle_metrics import (
+    DEFAULT_REQ_LIFECYCLE_SHM_NAME,
+    RequestLifecycleMiddleware,
+    get_request_lifecycle_metrics,
+)
+from motor.coordinator.scheduler.runtime.scheduling_obs_metrics import (
+    DEFAULT_SCHED_OBS_SHM_NAME,
+    get_scheduling_obs_metrics,
+)
 from motor.coordinator.tracer.tracing import TracerManager
-from motor.coordinator.domain.agent_hint import agent_hint_implies_manage_request
 
 logger = get_logger(__name__)
+
+_OPENAI_INT_ADAPTER = TypeAdapter(int)
+_OPENAI_BOOL_ADAPTER = TypeAdapter(bool)
 
 
 def get_request_manager(request: Request) -> RequestManager:
     """FastAPI dependency: inject RequestManager from app.state."""
     return request.app.state.request_manager
+
+
+def _decode_inference_body(body: bytes) -> dict[str, Any]:
+    """Reject malformed UTF-8, invalid JSON values and non-object requests before field validation."""
+    try:
+        return msgspec.json.decode(body, type=dict)
+    except (msgspec.DecodeError, UnicodeDecodeError, RecursionError) as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid JSON request") from exc
+
+
+def _validate_positive_int_field(body_json: dict[str, Any], field_name: str) -> None:
+    """Validate an optional positive integer field.
+
+    If the field is present but not a positive integer, remove it from the
+    request body and log a warning with the body content before removal.
+    """
+    value = body_json.get(field_name)
+    if value is None:
+        return
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        logger.warning(
+            "Invalid %s=%r in request body, removing it.",
+            field_name,
+            value,
+        )
+        body_json.pop(field_name, None)
 
 
 def _validate_anthropic_request(body_json: dict[str, Any], *, require_max_tokens: bool = True) -> None:
@@ -78,8 +148,17 @@ def _validate_anthropic_request(body_json: dict[str, Any], *, require_max_tokens
             )
 
 
+def _is_assistant_tool_call_message(message: dict[str, Any]) -> bool:
+    """Return whether an assistant message has a non-empty OpenAI tool_calls list."""
+    tool_calls = message.get(OpenAIField.TOOLS_CALLS)
+    return message.get(OpenAIField.ROLE) == "assistant" and isinstance(tool_calls, list) and bool(tool_calls)
+
+
 def _validate_message_array(messages: list[Any], field_name: str) -> None:
-    """Validate a message array (messages or input). Raises HTTPException on invalid."""
+    """Validate and normalize messages in place, adding content=None for eligible assistant tool calls.
+
+    Raises HTTPException when a message is invalid.
+    """
     if len(messages) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -91,18 +170,70 @@ def _validate_message_array(messages: list[Any], field_name: str) -> None:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Invalid message format at index {i}: must be an object",
             )
-        if OpenAIField.ROLE not in message or OpenAIField.CONTENT not in message:
+        if OpenAIField.ROLE not in message:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(f"Invalid message at index {i}: missing {OpenAIField.ROLE} or {OpenAIField.CONTENT}"),
+                detail=f"Invalid message at index {i}: missing {OpenAIField.ROLE}",
             )
-        if message[OpenAIField.ROLE] not in ["system", "user", "assistant", "tool"]:
+        role = message[OpenAIField.ROLE]
+        if role not in ["system", "developer", "user", "assistant", "tool"]:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
                     f"Invalid {OpenAIField.ROLE} "
-                    f"'{message[OpenAIField.ROLE]}' at index {i}: must be system, "
-                    "user, or assistant"
+                    f"'{role}' at index {i}: must be system, "
+                    "developer, user, assistant, or tool"
+                ),
+            )
+        if OpenAIField.CONTENT not in message:
+            if _is_assistant_tool_call_message(message):
+                message[OpenAIField.CONTENT] = None
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid message at index {i}: missing {OpenAIField.CONTENT}",
+                )
+
+
+def _validate_responses_input_items(input_items: list[Any]) -> None:
+    """Validate Responses message items while deferring other typed items to the engine."""
+    if not input_items:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid input field: must be a non-empty array",
+        )
+    for i, item in enumerate(input_items):
+        if not isinstance(item, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid input item at index {i}: must be an object",
+            )
+
+        item_type = item.get("type")
+        if item_type is None and OpenAIField.ROLE not in item and OpenAIField.CONTENT not in item:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid input item at index {i}: missing type or message fields",
+            )
+        if item_type is not None and (not isinstance(item_type, str) or not item_type):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid input item type at index {i}: must be a non-empty string",
+            )
+        if item_type not in (None, "message"):
+            continue
+
+        if OpenAIField.ROLE not in item or OpenAIField.CONTENT not in item:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(f"Invalid Responses message at index {i}: missing {OpenAIField.ROLE} or {OpenAIField.CONTENT}"),
+            )
+        if item[OpenAIField.ROLE] not in ["system", "developer", "user", "assistant"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Invalid {OpenAIField.ROLE} '{item[OpenAIField.ROLE]}' at index {i}: "
+                    "must be system, developer, user, or assistant"
                 ),
             )
 
@@ -114,12 +245,58 @@ def _validate_openai_request(body_json: dict[str, Any], request_type: RequestTyp
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Missing required field: {OpenAIField.MODEL}",
         )
-    if request_type != RequestType.OPENAI:
-        return
-    if OpenAIField.PROMPT not in body_json and OpenAIField.MESSAGES not in body_json and "input" not in body_json:
+    _validate_positive_int_field(body_json, OpenAIField.MAX_TOKENS)
+    _validate_positive_int_field(body_json, OpenAIField.MAX_COMPLETION_TOKENS)
+    for field_name, adapter in (
+        (OpenAIField.STREAM, _OPENAI_BOOL_ADAPTER),
+        (OpenAIField.MIN_TOKENS, _OPENAI_INT_ADAPTER),
+    ):
+        if field_name not in body_json or (field_name == OpenAIField.STREAM and body_json[field_name] is None):
+            continue
+        try:
+            adapter.validate_python(body_json[field_name])
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid {field_name} field.",
+            ) from exc
+
+    min_tokens = (
+        0
+        if OpenAIField.MIN_TOKENS not in body_json
+        else _OPENAI_INT_ADAPTER.validate_python(body_json[OpenAIField.MIN_TOKENS])
+    )
+
+    # Deliberately inspect the raw stream value, matching the engine protocol's
+    # mode="before" validator. String "false" is truthy here and later coerced
+    # to False, so Prefill and Decode consistently accept it.
+    if body_json.get(OpenAIField.STREAM_OPTIONS) and not body_json.get(OpenAIField.STREAM):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Missing required field: {OpenAIField.PROMPT} or {OpenAIField.MESSAGES} or input",
+            detail="Stream options can only be defined when `stream=True`.",
+        )
+    max_field = (
+        OpenAIField.MAX_COMPLETION_TOKENS
+        if OpenAIField.MESSAGES in body_json and OpenAIField.MAX_COMPLETION_TOKENS in body_json
+        else OpenAIField.MAX_TOKENS
+    )
+    max_tokens = body_json.get(max_field)
+    if min_tokens < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{OpenAIField.MIN_TOKENS} must be greater than or equal to 0.",
+        )
+    if max_tokens is not None and min_tokens > max_tokens:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{OpenAIField.MIN_TOKENS} must be less than or equal to {max_field}.",
+        )
+    if request_type != RequestType.OPENAI:
+        return
+    if OpenAIField.PROMPT not in body_json and OpenAIField.MESSAGES not in body_json:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Missing required field: {OpenAIField.PROMPT} or {OpenAIField.MESSAGES}",
         )
     if OpenAIField.MESSAGES in body_json:
         if not isinstance(body_json[OpenAIField.MESSAGES], list):
@@ -132,8 +309,35 @@ def _validate_openai_request(body_json: dict[str, Any], request_type: RequestTyp
             pass
         else:
             _validate_message_array(body_json[OpenAIField.MESSAGES], OpenAIField.MESSAGES)
-    if "input" in body_json and isinstance(body_json["input"], list):
-        _validate_message_array(body_json["input"], "input")
+
+
+def _validate_responses_request(body_json: dict[str, Any]) -> None:
+    """Validate the required fields of a Responses create request."""
+    model = body_json.get(OpenAIField.MODEL)
+    if not isinstance(model, str) or not model:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Missing or invalid required field: {OpenAIField.MODEL}",
+        )
+    if "input" not in body_json:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing required field: input",
+        )
+    input_value = body_json["input"]
+    if isinstance(input_value, str):
+        if not input_value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid input field: must not be empty",
+            )
+        return
+    if not isinstance(input_value, list):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid input field: must be a string or array",
+        )
+    _validate_responses_input_items(input_value)
 
 
 class InferenceServer(BaseCoordinatorServer):
@@ -149,7 +353,9 @@ class InferenceServer(BaseCoordinatorServer):
         request_manager: RequestManager,
     ):
         super().__init__(config)
+        self.normalize_http_errors = self.coordinator_config.inference_workers_config.normalize_http_errors
         self._request_manager = request_manager
+        self._count_tokens_proxy = CountTokensProxy()
         self._api_key_config = self.coordinator_config.api_key_config
         self._infer_ssl_config = self.coordinator_config.infer_tls_config
         self._log_configuration()
@@ -160,6 +366,54 @@ class InferenceServer(BaseCoordinatorServer):
             on_instance_refreshed=self._make_on_instance_refreshed(),
         )
         self._rate_limit_config: RateLimitConfigHolder | None = None
+        self._agent_status_listener_wired = False
+        status_cfg = self.coordinator_config.agent_status_config
+        self._agent_status_machine = (
+            AgentSessionStateMachine(
+                session_ttl_s=status_cfg.session_ttl_s,
+                max_sessions=status_cfg.max_sessions,
+            )
+            if status_cfg.enabled
+            else None
+        )
+        kvc_cfg = self.coordinator_config.kvc_lifecycle_config
+        # Central mode: Obs owns the state machine + KVC timers; this worker only
+        # forwards events. A per-worker timer cannot be cancelled by a running
+        # event that SO_REUSEPORT delivered to another worker (handoff §11).
+        self._central_agent_status = bool(status_cfg.enabled and status_cfg.central_lifecycle)
+        api_cfg = self.coordinator_config.api_config
+        central_host = str(api_cfg.coordinator_api_host)
+        if central_host in ("0.0.0.0", "::", ""):
+            central_host = "127.0.0.1"
+        self._central_agent_status_endpoint = (
+            central_host,
+            str(api_cfg.coordinator_obs_port),
+        )
+        self._kvc_lifecycle = (
+            AgentHintLifecycleManager(
+                enabled=True,
+                max_sessions=status_cfg.max_sessions,
+                idle_offload_s=kvc_cfg.idle_offload_s,
+                idle_evict_s=kvc_cfg.idle_evict_s,
+                queue_size=kvc_cfg.queue_size,
+                prefetch_enabled=kvc_cfg.prefetch_enabled,
+            )
+            if status_cfg.enabled and kvc_cfg.enabled and not self._central_agent_status
+            else None
+        )
+        self._kvc_metrics_writer = None
+        worker_index = int(getattr(self.coordinator_config, "worker_index", None) or 0)
+        if self._kvc_lifecycle is not None and kvc_cfg.metrics_shm_name:
+            try:
+                shm_name = f"{kvc_cfg.metrics_shm_name}_{worker_index}"
+                self._kvc_metrics_writer = KvcMetricsShmWriter(shm_name)
+                self._kvc_lifecycle.set_stats_listener(self._kvc_metrics_writer.update)
+            except Exception as e:  # noqa: BLE001 — metrics export must not block startup
+                logger.warning("kvc metrics shm unavailable; counters stay local: %s", e)
+                self._kvc_metrics_writer = None
+        get_request_lifecycle_metrics().attach_shm_writer(f"{DEFAULT_REQ_LIFECYCLE_SHM_NAME}_{worker_index}")
+        self._inference_app.add_middleware(RequestLifecycleMiddleware)
+        get_scheduling_obs_metrics().attach_shm_writer(f"{DEFAULT_SCHED_OBS_SHM_NAME}_{worker_index}")
         self._register_routes()
 
     @property
@@ -167,9 +421,20 @@ class InferenceServer(BaseCoordinatorServer):
         """Inference FastAPI app, run by process_worker with uvicorn."""
         return self._inference_app
 
+    def get_error_body_max_bytes(self) -> int:
+        return self.coordinator_config.exception_config.upstream_error_body_max_bytes
+
     def create_metaserver_app(self) -> FastAPI:
         """Dedicated per-worker app for Decode layerwise callbacks. No API key / TLS."""
         app = FastAPI(title="Inference Worker Metaserver")
+
+        @app.get("/metrics")
+        async def policy_metrics():
+            client = self._get_scheduler_client()
+            return Response(
+                client.policy_metrics_text() if client else "",
+                media_type="text/plain; version=0.0.4",
+            )
 
         @app.post("/v1/metaserver")
         async def metaserver(request: Request):
@@ -185,18 +450,27 @@ class InferenceServer(BaseCoordinatorServer):
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
         logger.info("Inference server is starting...")
+        from motor.coordinator.api_client.controller_api_client import (
+            ControllerApiClient,
+        )
+
         app.state.request_manager = self._request_manager
         # Precision check: inject logprobs + token-id sampling only when precision_check_enabled
-        from motor.coordinator.fault_tolerance.precision.sample_controller import (
-            SampleController,
-        )
         from motor.coordinator.fault_tolerance.precision import (
             build_precision_reporter,
+        )
+        from motor.coordinator.fault_tolerance.precision.sample_controller import (
+            SampleController,
         )
 
         sampling_cfg = self.coordinator_config.precision_detection_config
         TracerManager(self.coordinator_config)
         await self._scheduler_connection.connect()
+        # Wire the agent_status PUB listener at startup (not lazily on the first
+        # POST): every worker must observe the fleet-wide event stream from the
+        # beginning, otherwise its local state machine starts empty and a
+        # finalize can be applied out of order.
+        self._wire_agent_status_listener()
         if sampling_cfg.precision_check_enabled:
             scheduler_client = self._scheduler_connection.get_client()
             if scheduler_client is None:
@@ -222,7 +496,7 @@ class InferenceServer(BaseCoordinatorServer):
                 logger.info(
                     "Precision check (token sampling): interval=%.1fs logprobs_count=%d "
                     "threshold=%d probe_attempts=%d probe_timeout=%.1fs "
-                    "exit_gate=scheduler_zmq streak=scheduler_zmq probe=internal_router",
+                    "entry_admission=scheduler_zmq streak=scheduler_zmq probe=internal_router",
                     sampling_cfg.interval_seconds,
                     sampling_cfg.logprobs_count,
                     sampling_cfg.precision_issue_threshold,
@@ -232,7 +506,49 @@ class InferenceServer(BaseCoordinatorServer):
                 app.state.sampling_manager = sampling_manager
         else:
             app.state.sampling_manager = None
+        render_client = None
+        app.state.tokenization_service = None
+        app.state.token_obfuscation_service = None
+        app.state.image_obfuscation_service = None
         try:
+            ControllerApiClient.start_discovery()
+            obfuscation_config = self.coordinator_config.token_obfuscation_config
+            render_config = self.coordinator_config.render_config
+            if render_config.enable:
+                if obfuscation_config.enable:
+                    token_config, vocab_source = resolve_token_obfuscation_config(
+                        obfuscation_config,
+                        self.coordinator_config.engine_model_paths,
+                    )
+                    app.state.token_obfuscation_service = TokenObfuscationService(token_config)
+                    logger.info(
+                        "Token data obfuscation is enabled vocab_size_source=%s",
+                        vocab_source,
+                    )
+                image_obfuscation_service = None
+                if obfuscation_config.enable and obfuscation_config.image_config.enable:
+                    image_config, geometry_source = resolve_image_obfuscation_config(
+                        obfuscation_config.image_config,
+                        self.coordinator_config.engine_model_paths,
+                    )
+                    image_obfuscation_service = ImageObfuscationService(
+                        image_config,
+                        obfuscation_config.seed_content,
+                    )
+                    logger.info(
+                        "Vision data obfuscation is enabled for Render image items geometry_source=%s",
+                        geometry_source,
+                    )
+                app.state.image_obfuscation_service = image_obfuscation_service
+                render_client = VLLMRenderClient(render_config)
+                app.state.tokenization_service = TokenizationService(
+                    render_config,
+                    render_client=render_client,
+                    local_tokenizer=TokenizerManager(self.coordinator_config),
+                    context_budget_mode=self.coordinator_config.context_budget_mode,
+                    obfuscation_service=app.state.token_obfuscation_service,
+                    image_obfuscation_service=image_obfuscation_service,
+                )
             yield
         except asyncio.CancelledError:
             logger.info("Inference server startup was cancelled")
@@ -241,10 +557,30 @@ class InferenceServer(BaseCoordinatorServer):
             raise
         finally:
             logger.info("Inference server is shutting down...")
+            sampling_manager = getattr(app.state, "sampling_manager", None)
+            if sampling_manager is not None:
+                await sampling_manager.shutdown()
+            if render_client is not None:
+                await render_client.aclose()
             try:
                 TracerManager().shutdown()
             except Exception as e:
                 logger.warning("TracerManager shutdown during lifespan: %s", e)
+            manager = getattr(self, "_kvc_lifecycle", None)
+            if manager is not None:
+                try:
+                    await manager.aclose()
+                except Exception as e:
+                    logger.warning("KVC lifecycle shutdown failed: %s", e)
+            writer = getattr(self, "_kvc_metrics_writer", None)
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception as e:
+                    logger.warning("KVC metrics shm close failed: %s", e)
+                self._kvc_metrics_writer = None
+            get_request_lifecycle_metrics().detach_shm_writer()
+            get_scheduling_obs_metrics().detach_shm_writer()
             await self._scheduler_connection.disconnect()
 
     def verify_api_key(self, request: Request) -> None:
@@ -280,17 +616,34 @@ class InferenceServer(BaseCoordinatorServer):
         if rate_limit_config.provider == "olc":
             try:
                 path = rate_limit_config.olc_config_path
-                os.environ['OLC_CONFIG_PATH'] = path
-                from olc.adapters.fastapi import OlcFastAPIAdapter, OlcAdapterConfig
+                os.environ["OLC_CONFIG_PATH"] = path
+                from olc.adapters.fastapi import OlcAdapterConfig, OlcFastAPIAdapter
 
                 adapter_config = OlcAdapterConfig(tag_extractor=self._extract_tags_from_request)
                 self._inference_app.add_middleware(OlcFastAPIAdapter, adapter_config)
                 logger.info("Olc limit setup succeeded, config path: %s", path)
             except Exception as e:
-                logger.error("Using simple rate limit, Failed to create olc limit middleware: %s", e, exc_info=True)
+                logger.error(
+                    "Using simple rate limit, Failed to create olc limit middleware: %s",
+                    e,
+                    exc_info=True,
+                )
                 self.build_simple_rate_limit(rate_limit_config)
         else:
             self.build_simple_rate_limit(rate_limit_config)
+        self._ensure_request_lifecycle_middleware_outermost()
+
+    def _ensure_request_lifecycle_middleware_outermost(self) -> None:
+        """Keep RequestLifecycleMiddleware outermost so rate-limited requests are accounted."""
+        middlewares = getattr(self._inference_app, "user_middleware", None)
+        if not isinstance(middlewares, list):
+            return
+        for idx, mw in enumerate(middlewares):
+            if getattr(mw, "cls", None) is RequestLifecycleMiddleware:
+                if idx > 0:
+                    middlewares.insert(0, middlewares.pop(idx))
+                self._inference_app.middleware_stack = None
+                return
 
     def build_simple_rate_limit(self, rate_limit_config: RateLimitConfig | None = None) -> None:
         try:
@@ -299,11 +652,15 @@ class InferenceServer(BaseCoordinatorServer):
                 error_message=rate_limit_config.error_message,
                 error_status_code=rate_limit_config.error_status_code,
                 max_request_body_size=rate_limit_config.max_request_body_size,
+                strict_priority_enabled=self.coordinator_config.strict_priority_config.enabled,
+                strict_priority_tokens=list(self.coordinator_config.strict_priority_config.tokens),
             )
 
             rate_limiter = SimpleRateLimiter(
                 max_requests=rate_limit_config.max_requests,
                 window_size=rate_limit_config.window_size,
+                priority_reserve_ratio=rate_limit_config.priority_reserve_ratio,
+                priority_admission_level=self.coordinator_config.scheduler_config.priority_admission_level,
             )
 
             self._inference_app.add_middleware(
@@ -337,6 +694,7 @@ class InferenceServer(BaseCoordinatorServer):
     def _make_on_instance_refreshed(self):
         """Create on_instance_refreshed callback: cleanup and warmup HTTP pool on instance change."""
         tls_config = self.coordinator_config.infer_tls_config
+        keepalive_expiry = self.coordinator_config.timeout_config.engine_client_keepalive_expiry
         pool = HTTPClientPool()
 
         async def _callback(active_endpoints: list[tuple[str, str]]) -> None:
@@ -352,6 +710,7 @@ class InferenceServer(BaseCoordinatorServer):
                 results = await pool.warmup_clients(
                     endpoints=active_endpoints,
                     tls_config=tls_config,
+                    keepalive_expiry=keepalive_expiry,
                 )
                 new_count = sum(1 for v in results.values() if v)
                 if new_count > 0:
@@ -362,9 +721,301 @@ class InferenceServer(BaseCoordinatorServer):
 
         return _callback
 
+    def _register_agent_status_routes(self) -> None:
+        """Register the out-of-band agent_status routes (Phase 4, start-time).
+
+        Wire contract (DSH emit seam, agent-hints plugin ``statusAuto``):
+        ``POST <origin>/agent-status`` with ``{"session": {"session_id"},
+        "agent_status": {...}}``; DSH sends no auth header and treats any
+        non-2xx as retry-then-drop, so: no API-key check by default (and
+        ``/agent-status`` is in the api-key + rate-limit default skip sets;
+        ``agent_status_config.require_infer_auth`` inherits both gates for
+        hardened deployments), structural errors answer 400 (client-visible),
+        field-level malformations answer 200 with ``applied=false`` + WARN
+        (never fails the sender).
+
+        The scheduler client's PUB fan-out listener is wired to the local
+        state machine here: POST finalize + PUB finalize must land on every
+        worker, or a session could re-enter ``running`` on a worker that never
+        saw the POST (review 194528015).
+        """
+        logger.info("agent_status out-of-band channel enabled (Phase 4)")
+
+        @self._inference_app.post("/agent-status")
+        @self.timeout_handler()
+        async def agent_status_report(request: Request):
+            return await self._handle_agent_status_report(request)
+
+        @self._inference_app.get("/agent-status")
+        @self.timeout_handler()
+        async def agent_status_query(request: Request):
+            return await self._handle_agent_status_query(request)
+
+    def _wire_agent_status_listener(self) -> None:
+        """Attach the local state machine to the scheduler PUB fan-out (best-effort)."""
+        if self._agent_status_machine is None or getattr(self, "_agent_status_listener_wired", False):
+            return
+        try:
+            client = self._get_scheduler_client()
+        except RuntimeError:
+            return
+        machine = self._agent_status_machine
+
+        def _apply_state_event(session_id: str, state: str, epoch: int | None = None) -> None:
+            machine.apply(
+                session_id,
+                state=state,
+                epoch=epoch,
+            )
+
+        client.agent_status_state_listener = _apply_state_event
+        self._agent_status_listener_wired = True
+
+    async def _forward_central_agent_status(self, request: Request, method: str) -> dict[str, Any]:
+        """Relay one status event to the single Obs-owned lifecycle owner.
+
+        The inference port is SO_REUSEPORT across workers, so handling the event
+        locally would reintroduce split state. A transport failure is a 503 so
+        the sender's retry/drop contract sees an explicit outage.
+        """
+        host, port = self._central_agent_status_endpoint
+        try:
+            client = await HTTPClientPool().get_client(
+                host,
+                port,
+                tls_config=self.coordinator_config.mgmt_tls_config,
+            )
+            if method == "POST":
+                raw = await request.body()
+                response = await client.post(
+                    "/internal/agent-status",
+                    content=raw,
+                    headers={"Content-Type": "application/json"},
+                    timeout=10.0,
+                )
+            else:
+                response = await client.get(
+                    "/internal/agent-status",
+                    params=dict(request.query_params),
+                    timeout=10.0,
+                )
+            if response.status_code >= 400:
+                raise HTTPException(status_code=response.status_code, detail=response.text[:512])
+            return response.json()
+        except HTTPException:
+            raise
+        except Exception as e:  # noqa: BLE001 — surface an explicit owner outage
+            logger.warning("central agent status forward failed: %s", e)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="central agent status owner unavailable",
+            ) from e
+
+    async def _handle_agent_status_report(self, request: Request) -> dict[str, Any]:
+        """Apply one out-of-band status event; never 5xx (spec Phase 4 §2.2)."""
+        if self._agent_status_machine is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="agent status channel is not enabled",
+            )
+        # Lazy wiring: the scheduler client connects asynchronously at startup;
+        # once wired, PUB fan-out drives the local state machine too (review 194528015).
+        self._wire_agent_status_listener()
+        if getattr(self, "_central_agent_status", False):
+            return await self._forward_central_agent_status(request, "POST")
+        try:
+            raw = await request.body()
+            if not raw:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Request body cannot be empty",
+                )
+            body = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            # A non-UTF-8 body raises UnicodeDecodeError before json.loads ever
+            # runs; it is a client-visible structural error (400), not a 500
+            # (PR #1196 review).
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid JSON format: {str(e)}",
+            ) from e
+        if not isinstance(body, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Request body must be a JSON object",
+            )
+        session = body.get("session")
+        status_data = body.get("agent_status")
+        if not isinstance(session, dict) or not isinstance(status_data, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Both 'session' and 'agent_status' must be JSON objects",
+            )
+        session_id = session.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="session.session_id is required",
+            )
+        raw_epoch = session.get("epoch")
+        if raw_epoch is None:
+            # Keep "not supplied" distinct from 0 so the state machine does not
+            # treat an epoch-less old-client event as stale (review 200151323).
+            epoch: int | None = None
+        else:
+            try:
+                epoch = max(0, int(raw_epoch))
+            except (TypeError, ValueError):
+                epoch = 0
+        try:
+            agent_status = AgentStatusHint.model_validate(status_data)
+        except ValidationError as e:
+            logger.warning(
+                "agent_status event rejected (field-level invalid, WARN not 4xx): session_id=%s error=%s",
+                session_id,
+                e,
+            )
+            return {
+                "status": "ok",
+                "applied": False,
+                "reason": "invalid_agent_status",
+            }
+        state = agent_status.state
+        transition = self._agent_status_machine.apply(
+            session_id,
+            state,
+            reason=agent_status.reason,
+            tools=[tool.model_dump(exclude_none=True) for tool in agent_status.tools],
+            state_since_ms=agent_status.state_since_ms,
+            epoch=epoch,
+        )
+        logger.info(
+            "agent_status event session_id=%s state=%s canonical=%s epoch=%s applied=%s reason=%s previous=%s",
+            session_id,
+            state,
+            transition.state,
+            epoch,
+            transition.applied,
+            transition.reason,
+            transition.previous_state,
+        )
+        if transition.applied and getattr(self, "_kvc_lifecycle", None) is not None:
+            await self._apply_kvc_lifecycle(
+                session_id,
+                transition.state,
+                epoch if epoch is not None else 0,
+                previous_state=transition.previous_state,
+            )
+        if transition.applied and transition.state == "finalize":
+            await self._release_session_pins(session_id, epoch)
+        return {
+            "status": "ok",
+            "applied": transition.applied,
+            "reason": transition.reason,
+            "state": transition.state,
+            "previous_state": transition.previous_state,
+        }
+
+    async def _handle_agent_status_query(self, request: Request) -> dict[str, Any]:
+        """Serve the current lifecycle record for one session (observability)."""
+        if self._agent_status_machine is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="agent status channel is not enabled",
+            )
+        if getattr(self, "_central_agent_status", False):
+            return await self._forward_central_agent_status(request, "GET")
+        session_id = request.query_params.get("session_id")
+        if not session_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="session_id query parameter is required",
+            )
+        record = self._agent_status_machine.get(session_id)
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No agent status record for session_id={session_id}",
+            )
+        return record.to_dict()
+
+    async def _apply_kvc_lifecycle(
+        self,
+        session_id: str,
+        state: str,
+        epoch: int = 0,
+        *,
+        previous_state: str | None = None,
+    ) -> None:
+        """Drive the KVC lifecycle controller for one applied status event.
+
+        The sender is resolved lazily: the scheduler client connects after the
+        inference server starts, and KVC must degrade (WARN) rather than fail
+        the status report when it is unavailable.
+        """
+        manager = self._kvc_lifecycle
+        if manager is None:
+            return
+        try:
+            client = self._get_scheduler_client()
+        except RuntimeError:
+            logger.warning(
+                "kvc lifecycle skipped: scheduler client unavailable: session_id=%s state=%s",
+                session_id,
+                state,
+            )
+            return
+        manager.set_sender(client.send_session_manage_request)
+        manager.set_pressure_provider(client.capacity_pressure)
+        await manager.on_status(
+            session_id,
+            state,
+            epoch=epoch,
+            previous_state=previous_state,
+        )
+
+    async def _release_session_pins(self, session_id: str, epoch: int | None = None) -> None:
+        """Release every role pin for session_id (local + fleet-wide PUB).
+
+        Local drop first (the endpoint worker owns its own affinity table),
+        then fan out via SchedulerServer PUB so every worker forgets the
+        session (multi-worker pins). PUB is lossy by design (ZMQ does not
+        queue): a missed event only leaves the pin for the normal
+        stale/epoch/LRU fallback — affinity never fails a request.
+        """
+        client = self._scheduler_connection.get_client()
+        if client is None:
+            logger.warning(
+                "agent_status finalize: scheduler client unavailable, pins kept: session_id=%s",
+                session_id,
+            )
+            return
+        dropped = client.drop_session_pins(session_id)
+        logger.info(
+            "agent_status finalize released session pins: session_id=%s dropped=%d",
+            session_id,
+            dropped,
+        )
+        await client.report_agent_status(session_id, "finalize", epoch)
+
     def _apply_config_changes(self, new_config: CoordinatorConfig) -> None:
         """Apply Infer-specific config changes."""
+        normalize_http_errors = new_config.inference_workers_config.normalize_http_errors
+        if normalize_http_errors != self.normalize_http_errors:
+            logger.warning(
+                "inference_workers_config.normalize_http_errors changed from %s to %s and requires restarting "
+                "Coordinator to take effect",
+                self.normalize_http_errors,
+                normalize_http_errors,
+            )
         self._api_key_config = new_config.api_key_config
+        # agent_status enabled gates the route at process start (route
+        # registration is not hot-reloaded); TTL / capacity hot-reload here.
+        if self._agent_status_machine is not None:
+            self._agent_status_machine.update_limits(
+                session_ttl_s=new_config.agent_status_config.session_ttl_s,
+                max_sessions=new_config.agent_status_config.max_sessions,
+            )
         self._infer_ssl_config = new_config.infer_tls_config
         rlc = new_config.rate_limit_config
         if self._rate_limit_config is not None:
@@ -374,10 +1025,16 @@ class InferenceServer(BaseCoordinatorServer):
             holder.error_status_code = rlc.error_status_code
             holder.enabled = rlc.enable_rate_limit
             holder.max_request_body_size = rlc.max_request_body_size
+            # strict trust gate must follow hot-reloaded config: a rotated or
+            # disabled token set must take effect immediately (middleware
+            # live-reads the holder).
+            holder.strict_priority_enabled = new_config.strict_priority_config.enabled
+            holder.strict_priority_tokens = list(new_config.strict_priority_config.tokens)
             if holder.rate_limiter is not None:
                 holder.rate_limiter.update_config(
                     max_requests=rlc.max_requests,
                     window_size=rlc.window_size,
+                    priority_reserve_ratio=rlc.priority_reserve_ratio,
                 )
 
     def _get_scheduler_client(self):
@@ -388,14 +1045,12 @@ class InferenceServer(BaseCoordinatorServer):
         return client
 
     async def _is_available(self) -> bool:
-        """Whether instances are available (Worker reads SchedulerClient cache).
-        PD mode: available if has P or P+D.
-        """
+        """Whether the worker's scheduler view can route a request right now."""
         client = self._scheduler_connection.get_client()
         if client is None:
             return False
-        readiness = await client.has_required_instances()
-        return readiness.is_run()
+        decision = await evaluate_routing_availability(client, self.coordinator_config)
+        return decision.available
 
     def _register_routes(self) -> None:
         @self._inference_app.post("/v1/completions")
@@ -423,7 +1078,7 @@ class InferenceServer(BaseCoordinatorServer):
             request_manager: RequestManager = Depends(get_request_manager),
         ):
             self.verify_api_key(request)
-            return await self._handle_openai_request(request, RequestType.OPENAI, request_manager)
+            return await self._handle_responses_request(request, request_manager)
 
         @self._inference_app.post("/v1/messages")
         @self.timeout_handler()
@@ -432,26 +1087,25 @@ class InferenceServer(BaseCoordinatorServer):
             request_manager: RequestManager = Depends(get_request_manager),
         ):
             self.verify_api_key(request)
-            return await self._handle_anthropic_request(
-                request,
-                RequestType.ANTHROPIC,
-                request_manager,
-                require_max_tokens=True,
-            )
+            return await self._handle_anthropic_request(request, request_manager)
 
-        @self._inference_app.post("/v1/messages/count_tokens")
-        @self.timeout_handler()
-        async def anthropic_count_tokens(
-            request: Request,
-            request_manager: RequestManager = Depends(get_request_manager),
-        ):
+        @self._inference_app.post(COUNT_TOKENS_PATH)
+        async def anthropic_count_tokens(request: Request) -> Response:
             self.verify_api_key(request)
-            return await self._handle_anthropic_request(
-                request,
-                RequestType.ANTHROPIC,
-                request_manager,
-                require_max_tokens=False,
-            )
+            timeout = self.coordinator_config.count_tokens_config.timeout_seconds
+            try:
+                # HTTPcore shields connection cleanup from deadline cancellation in this scope.
+                with fail_after(timeout):
+                    response = await self._handle_anthropic_count_tokens(request)
+                    # A deadline that elapsed during shielded cleanup still returns 504.
+                    await checkpoint_if_cancelled()
+                    return response
+            except TimeoutError as exc:
+                logger.warning("Count Tokens request exceeded its %s second deadline", timeout)
+                raise HTTPException(status.HTTP_504_GATEWAY_TIMEOUT, "Token count request timed out") from exc
+
+        if self.coordinator_config.agent_status_config.enabled:
+            self._register_agent_status_routes()
 
         @self._inference_app.get("/v1/models")
         async def list_models():
@@ -465,32 +1119,60 @@ class InferenceServer(BaseCoordinatorServer):
 
     async def _build_models_metadata(self) -> list[dict[str, Any]]:
         base_model = self.coordinator_config.get_aigw_models()
-        if not base_model:
+        if not base_model and not self.coordinator_config.discover_registered_model:
             logger.warning("No AIGW models configured")
             return []
         scheduler = self._get_scheduler_client()
-        p_instances = len(await scheduler.get_available_instances(PDRole.ROLE_P))
-        d_instances = len(await scheduler.get_available_instances(PDRole.ROLE_D))
+        p_instances = await scheduler.get_available_instances(PDRole.ROLE_P)
+        d_instances = await scheduler.get_available_instances(PDRole.ROLE_D)
+        if not base_model:
+            # Standalone vLLM engines advertise their served model during registration.
+            names = {instance.model_name for pool in (p_instances, d_instances) for instance in pool.values()}
+            if len(names) != 1:
+                return []
+            base_model = {"id": names.pop(), "object": "model", "owned_by": "motor"}
         enriched = {
             **base_model,
-            "p_instances_num": p_instances,
-            "d_instances_num": d_instances,
+            "p_instances_num": len(p_instances),
+            "d_instances_num": len(d_instances),
             "created": self._service_start_timestamp,
         }
         return [enriched]
 
+    async def _handle_anthropic_count_tokens(self, request: Request) -> Response:
+        body = await request.body()
+        data = _decode_inference_body(body)
+        if not isinstance(data.get("model"), str):
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                "A JSON object with a model name is required",
+            )
+        _validate_anthropic_request(data, require_max_tokens=False)
+        state = request.app.state
+        if is_obfuscation_enabled(
+            getattr(state, "token_obfuscation_service", None),
+            getattr(state, "image_obfuscation_service", None),
+        ):
+            raise HTTPException(
+                status.HTTP_501_NOT_IMPLEMENTED,
+                "Obfuscation does not support Anthropic token counting",
+            )
+        return await self._count_tokens_proxy.forward(
+            self._scheduler_connection.get_client(),
+            self.coordinator_config,
+            data["model"],
+            body,
+            request.headers,
+        )
+
     async def _handle_anthropic_request(
         self,
         request: Request,
-        request_type: RequestType,
         request_manager: RequestManager,
-        *,
-        require_max_tokens: bool = True,
     ):
         try:
-            body = await request.body()
-            body_json = json.loads(body.decode("utf-8"))
-            _validate_anthropic_request(body_json, require_max_tokens=require_max_tokens)
+            body_json = _decode_inference_body(await request.body())
+            _validate_anthropic_request(body_json)
             if not await self._is_available():
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -519,8 +1201,7 @@ class InferenceServer(BaseCoordinatorServer):
         request_manager: RequestManager,
     ):
         try:
-            body = await request.body()
-            body_json = json.loads(body.decode("utf-8"))
+            body_json = _decode_inference_body(await request.body())
             _validate_openai_request(body_json, request_type)
             if not await self._is_available():
                 raise HTTPException(
@@ -542,6 +1223,36 @@ class InferenceServer(BaseCoordinatorServer):
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=str(e),
             ) from e
+
+    async def _handle_responses_request(
+        self,
+        request: Request,
+        request_manager: RequestManager,
+    ):
+        """Validate and transparently route a native Responses create request."""
+        try:
+            body_json = _decode_inference_body(await request.body())
+            _validate_responses_request(body_json)
+            if not await self._is_available():
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Service is not available",
+                )
+            return await handle_request(
+                request,
+                self.coordinator_config,
+                scheduler=self._get_scheduler_client(),
+                request_manager=request_manager,
+                request_json=body_json,
+            )
+        except HTTPException:
+            raise
+        except Exception as error:
+            logger.error("Failed to process Responses request: %s", error, exc_info=True)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(error),
+            ) from error
 
     def _initialize_config(self, coordinator_config: CoordinatorConfig | None) -> None:
         if coordinator_config is None:

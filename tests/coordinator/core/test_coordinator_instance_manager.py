@@ -15,7 +15,12 @@ import pytest
 
 from motor.common.resources import Instance, PDRole, Workload, Endpoint, EventType
 from motor.config.coordinator import CoordinatorConfig
-from motor.coordinator.domain.instance_manager import InstanceManager, UpdateInstanceMode
+from motor.coordinator.domain.instance_manager import (
+    TYPE_MGMT,
+    InstanceIdConflictError,
+    InstanceManager,
+    UpdateInstanceMode,
+)
 
 
 class TestInstanceManager:
@@ -50,6 +55,17 @@ class TestInstanceManager:
 
         self.endpoint = Endpoint(id=1, ip="127.0.0.1", business_port="8080")
 
+    @staticmethod
+    def _prefill_with_kv_events_port(port: int) -> Instance:
+        endpoint = Endpoint(id=1, ip="10.0.0.1", business_port="8080", kv_events_port=port)
+        return Instance(
+            job_name="test-prefill",
+            model_name="test-model",
+            id=1,
+            role=PDRole.ROLE_P,
+            endpoints={"10.0.0.1": {endpoint.id: endpoint}},
+        )
+
     def test_init(self):
         """Test InstanceManager initialization"""
         assert isinstance(self.instance_manager._prefill_pool, dict)
@@ -60,6 +76,67 @@ class TestInstanceManager:
         assert len(self.instance_manager._decode_pool) == 0
         assert len(self.instance_manager._hybrid_pool) == 0
         assert len(self.instance_manager._unavailable_pool) == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", [PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U])
+    async def test_retry_pause_add_set_resume_preserves_live_workload(self, role):
+        manager = self.instance_manager
+        instance = self.decode_instance
+        instance.role = role
+        instance.endpoints = {self.endpoint.ip: {self.endpoint.id: self.endpoint}}
+        await manager.refresh_instances(EventType.ADD, [instance])
+        self.endpoint.workload.active_tokens = 123
+        paused = instance.model_copy(update={"recovery_paused": True})
+        changed, _ = await manager.refresh_instances(EventType.ADD, [paused])
+        assert changed
+        assert instance.recovery_paused
+        assert self.endpoint.workload.active_tokens == 123
+        changed, removed = await manager.refresh_instances(EventType.SET, [paused])
+        assert not changed and not removed
+        assert manager.get_available_instances(role)[instance.id].recovery_paused
+        retained = instance.model_copy(update={"cancel_inflight": False})
+        changed, removed = await manager.refresh_instances(EventType.SET, [retained])
+        assert changed and not removed
+        assert not instance.cancel_inflight
+        cancelled = retained.model_copy(update={"cancel_inflight": True})
+        changed, _ = await manager.refresh_instances(EventType.ADD, [cancelled])
+        assert changed and instance.cancel_inflight
+        assert self.endpoint.workload.active_tokens == 123
+        resumed = instance.model_copy(update={"recovery_paused": False})
+        changed, removed = await manager.refresh_instances(EventType.SET, [resumed])
+        assert changed and not removed
+        assert not instance.recovery_paused
+        assert self.endpoint.workload.active_tokens == 123
+        await manager.refresh_instances(EventType.DEL, [instance])
+        assert not manager.get_available_instances(role)
+
+    @pytest.mark.asyncio
+    async def test_paused_topology_shrink_preserves_survivor_workload_and_full_restore(self):
+        manager = self.instance_manager
+        instance = self.decode_instance
+        survivor = self.endpoint
+        removed = Endpoint(id=2, ip=survivor.ip, business_port="8081")
+        instance.endpoints = {survivor.ip: {1: survivor, 2: removed}}
+        instance.recovery_paused = True
+        await manager.refresh_instances(EventType.ADD, [instance])
+        survivor.workload.active_tokens = 123
+        assert {ep.id for ep in instance.get_all_endpoints()} == {1, 2}
+        smaller = Instance.model_validate(instance.model_dump())
+        smaller.endpoints[survivor.ip].pop(2)
+        changed, deleted = await manager.refresh_instances(EventType.SET, [smaller])
+        assert changed and deleted == []
+        live = manager.get_available_instances()[instance.id]
+        assert live is instance
+        assert live.get_all_endpoints() == (survivor,)
+        assert live.endpoints[survivor.ip][1] is survivor
+        assert survivor.workload.active_tokens == 123
+        assert live.recovery_paused
+        full = Instance.model_validate(smaller.model_dump())
+        full.endpoints[survivor.ip][2] = removed
+        await manager.refresh_instances(EventType.SET, [full])
+        assert set(live.endpoints[survivor.ip]) == {1, 2}
+        assert {ep.id for ep in live.get_all_endpoints()} == {1, 2}
+        assert survivor.workload.active_tokens == 123
 
     def test_has_required_instances_from_role_topology(self):
         """Readiness is inferred from roles instead of a configured deploy mode."""
@@ -541,7 +618,7 @@ class TestInstanceManager:
         )
         self.instance_manager._add_instance_to_available_pool(existing)
 
-        changed = await self.instance_manager.refresh_instances(EventType.DEL, [reordered])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.DEL, [reordered])
 
         assert changed is True
         assert 1 not in self.instance_manager._available_pool
@@ -558,7 +635,7 @@ class TestInstanceManager:
         )
 
         instances = [new_prefill_instance, new_decode_instance]
-        changed = await self.instance_manager.refresh_instances(EventType.SET, instances)
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, instances)
         assert changed is True
         # Verify pools were set correctly
         assert len(self.instance_manager._prefill_pool) == 1
@@ -592,7 +669,7 @@ class TestInstanceManager:
         """Test refresh_instances with SET when pools have instances: SET applies diff (remove P, add D)."""
         self.instance_manager._add_instance_to_available_pool(self.prefill_instance)
         instances = [self.decode_instance]
-        changed = await self.instance_manager.refresh_instances(EventType.SET, instances)
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, instances)
         assert changed is True
         assert "SET: removing" in caplog.text and "adding" in caplog.text
         assert len(self.instance_manager._prefill_pool) == 0
@@ -631,7 +708,7 @@ class TestInstanceManager:
         new_prefill_instance = Instance(
             job_name="new-prefill", model_name="test-model", id=10, role=PDRole.ROLE_P, endpoints={}
         )
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [new_prefill_instance])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [new_prefill_instance])
         assert changed is True
         assert len(self.instance_manager._prefill_pool) == 1
         assert 10 in self.instance_manager._prefill_pool
@@ -642,7 +719,7 @@ class TestInstanceManager:
         self.instance_manager._add_instance_to_available_pool(self.prefill_instance)
         self.instance_manager._add_instance_to_available_pool(self.decode_instance)
         instances = [self.prefill_instance, self.decode_instance]
-        changed = await self.instance_manager.refresh_instances(EventType.SET, instances)
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, instances)
         assert changed is False
         assert len(self.instance_manager._prefill_pool) == 1 and len(self.instance_manager._decode_pool) == 1
 
@@ -651,7 +728,7 @@ class TestInstanceManager:
         """SET adds one new instance, keeps existing."""
         self.instance_manager._add_instance_to_available_pool(self.prefill_instance)
         new_decode = Instance(job_name="new-decode", model_name="test-model", id=20, role=PDRole.ROLE_D, endpoints={})
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance, new_decode])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance, new_decode])
         assert changed is True
         assert len(self.instance_manager._prefill_pool) == 1
         assert len(self.instance_manager._decode_pool) == 1
@@ -662,7 +739,7 @@ class TestInstanceManager:
         """SET removes one instance, keeps the other."""
         self.instance_manager._add_instance_to_available_pool(self.prefill_instance)
         self.instance_manager._add_instance_to_available_pool(self.decode_instance)
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
         assert changed is True
         assert len(self.instance_manager._prefill_pool) == 1
         assert len(self.instance_manager._decode_pool) == 0
@@ -672,7 +749,7 @@ class TestInstanceManager:
         """SET with empty list removes all instances."""
         self.instance_manager._add_instance_to_available_pool(self.prefill_instance)
         self.instance_manager._add_instance_to_available_pool(self.decode_instance)
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [])
         assert changed is True
         assert len(self.instance_manager._prefill_pool) == 0
         assert len(self.instance_manager._decode_pool) == 0
@@ -871,6 +948,188 @@ class TestInstanceManager:
         new = Instance(job_name="test", model_name="m", id=1, role=PDRole.ROLE_D, endpoints={})
         assert InstanceManager._instance_needs_update(existing, new) is True
 
+    def test_instance_needs_update_bootstrap_port_differs(self):
+        """SET diff must see a bootstrap_port-only change so the pool gets the new port."""
+
+        def make_instance(bootstrap_port):
+            endpoint = Endpoint(
+                id=1,
+                ip="10.0.0.1",
+                business_port="8080",
+                bootstrap_port=bootstrap_port,
+            )
+            return Instance(
+                job_name="test",
+                model_name="m",
+                id=1,
+                role=PDRole.ROLE_P,
+                endpoints={"10.0.0.1": {1: endpoint}},
+            )
+
+        assert InstanceManager._instance_needs_update(make_instance(9100), make_instance(9200)) is True
+        assert InstanceManager._instance_needs_update(make_instance(9100), make_instance(9100)) is False
+        assert InstanceManager._instance_needs_update(make_instance(9100), make_instance(None)) is True
+
+    @pytest.mark.asyncio
+    async def test_refresh_instances_set_updates_bootstrap_port(self, caplog):
+        """Same-ID SET with a new bootstrap_port replaces the pool entry with the new value."""
+        old_endpoint = Endpoint(id=1, ip="10.0.0.1", business_port="8080", bootstrap_port=9100)
+        existing = Instance(
+            job_name="test",
+            model_name="m",
+            id=1,
+            role=PDRole.ROLE_P,
+            endpoints={"10.0.0.1": {1: old_endpoint}},
+        )
+        self.instance_manager._add_instance_to_available_pool(existing)
+
+        new_endpoint = Endpoint(id=1, ip="10.0.0.1", business_port="8080", bootstrap_port=9200)
+        replacement = Instance(
+            job_name="test",
+            model_name="m",
+            id=1,
+            role=PDRole.ROLE_P,
+            endpoints={"10.0.0.1": {1: new_endpoint}},
+        )
+
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [replacement])
+
+        assert changed is True
+        pooled = self.instance_manager._available_pool[1]
+        assert pooled.endpoints["10.0.0.1"][1].bootstrap_port == 9200
+
+    @pytest.mark.asyncio
+    async def test_refresh_instances_add_rejects_mixed_engine_pool(self, caplog):
+        """ADD of a foreign engine into a populated pool must fail with a clear error."""
+        vllm_instance = Instance(
+            job_name="vllm-prefill",
+            model_name="m",
+            id=1,
+            role=PDRole.ROLE_P,
+            engine_type="vllm",
+            endpoints={"10.0.0.1": {1: Endpoint(id=1, ip="10.0.0.1", business_port="8080")}},
+        )
+        self.instance_manager._add_instance_to_available_pool(vllm_instance)
+
+        sglang_instance = Instance(
+            job_name="sglang-decode",
+            model_name="m",
+            id=2,
+            role=PDRole.ROLE_D,
+            engine_type="sglang",
+            endpoints={"10.0.0.2": {1: Endpoint(id=1, ip="10.0.0.2", business_port="8080")}},
+        )
+
+        with pytest.raises(ValueError, match="final pool would contain engine_type"):
+            await self.instance_manager.refresh_instances(EventType.ADD, [sglang_instance])
+
+        assert 2 not in self.instance_manager._available_pool
+
+    @pytest.mark.asyncio
+    async def test_refresh_instances_add_rejects_mixed_engine_in_single_batch(self, caplog):
+        """A single ADD batch must not introduce two engine families either."""
+        vllm_instance = Instance(
+            job_name="vllm-prefill",
+            model_name="m",
+            id=1,
+            role=PDRole.ROLE_P,
+            engine_type="vllm",
+            endpoints={"10.0.0.1": {1: Endpoint(id=1, ip="10.0.0.1", business_port="8080")}},
+        )
+        sglang_instance = Instance(
+            job_name="sglang-decode",
+            model_name="m",
+            id=2,
+            role=PDRole.ROLE_D,
+            engine_type="sglang",
+            endpoints={"10.0.0.2": {1: Endpoint(id=1, ip="10.0.0.2", business_port="8080")}},
+        )
+
+        with pytest.raises(ValueError, match="final pool would contain engine_type"):
+            await self.instance_manager.refresh_instances(EventType.ADD, [vllm_instance, sglang_instance])
+
+        assert not self.instance_manager._available_pool
+
+    @pytest.mark.asyncio
+    async def test_refresh_instances_set_rejects_mixed_engine_snapshot(self, caplog):
+        """SET must reject a snapshot that mixes vLLM and SGLang instances."""
+        vllm_instance = Instance(
+            job_name="vllm-prefill",
+            model_name="m",
+            id=1,
+            role=PDRole.ROLE_P,
+            engine_type="vllm",
+            endpoints={"10.0.0.1": {1: Endpoint(id=1, ip="10.0.0.1", business_port="8080")}},
+        )
+        sglang_instance = Instance(
+            job_name="sglang-decode",
+            model_name="m",
+            id=2,
+            role=PDRole.ROLE_D,
+            engine_type="sglang",
+            endpoints={"10.0.0.2": {1: Endpoint(id=1, ip="10.0.0.2", business_port="8080")}},
+        )
+
+        with pytest.raises(ValueError, match="mixed engine_type"):
+            await self.instance_manager.refresh_instances(EventType.SET, [vllm_instance, sglang_instance])
+
+        assert not self.instance_manager._available_pool
+
+    @pytest.mark.asyncio
+    async def test_refresh_instances_set_allows_whole_pool_engine_switch(self, caplog):
+        """SET may replace the entire pool with a different engine family."""
+        old_instance = Instance(
+            job_name="vllm-prefill",
+            model_name="m",
+            id=1,
+            role=PDRole.ROLE_P,
+            engine_type="vllm",
+            endpoints={"10.0.0.1": {1: Endpoint(id=1, ip="10.0.0.1", business_port="8080")}},
+        )
+        self.instance_manager._add_instance_to_available_pool(old_instance)
+
+        new_instance = Instance(
+            job_name="sglang-prefill",
+            model_name="m",
+            id=2,
+            role=PDRole.ROLE_P,
+            engine_type="sglang",
+            endpoints={"10.0.0.2": {1: Endpoint(id=1, ip="10.0.0.2", business_port="8080")}},
+        )
+
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [new_instance])
+
+        assert changed is True
+        assert 2 in self.instance_manager._available_pool
+        assert 1 not in self.instance_manager._available_pool
+
+    @pytest.mark.asyncio
+    async def test_refresh_instances_add_allows_same_engine(self, caplog):
+        """ADD of the same engine into a populated pool still succeeds."""
+        vllm_prefill = Instance(
+            job_name="vllm-prefill",
+            model_name="m",
+            id=1,
+            role=PDRole.ROLE_P,
+            engine_type="vllm",
+            endpoints={"10.0.0.1": {1: Endpoint(id=1, ip="10.0.0.1", business_port="8080")}},
+        )
+        self.instance_manager._add_instance_to_available_pool(vllm_prefill)
+
+        vllm_decode = Instance(
+            job_name="vllm-decode",
+            model_name="m",
+            id=2,
+            role=PDRole.ROLE_D,
+            engine_type="vllm",
+            endpoints={"10.0.0.2": {1: Endpoint(id=1, ip="10.0.0.2", business_port="8080")}},
+        )
+
+        changed, _ = await self.instance_manager.refresh_instances(EventType.ADD, [vllm_decode])
+
+        assert changed is True
+        assert 2 in self.instance_manager._available_pool
+
     def test_instance_needs_update_job_name_differs(self):
         """_instance_needs_update returns True when job_name differs."""
         existing = Instance(job_name="old-name", model_name="m", id=1, role=PDRole.ROLE_P, endpoints={})
@@ -943,13 +1202,77 @@ class TestInstanceManager:
             role=PDRole.ROLE_P,
             endpoints={"10.0.0.1": {self.endpoint.id: self.endpoint}},
         )
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [updated])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [updated])
         assert changed is True
         assert "1 instance(s) with same ID will be refreshed" in caplog.text
         assert 1 in self.instance_manager._available_pool
         # Endpoints should now be present
         stored = self.instance_manager._available_pool[1]
         assert stored.endpoints == {"10.0.0.1": {self.endpoint.id: self.endpoint}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("port_field", ["kv_events_port", "kv_replay_port"])
+    async def test_set_diff_updates_kv_events_port_and_registers_conductor(self, monkeypatch, port_field):
+        """SET must propagate a changed KV-events port to the conductor."""
+        manager = InstanceManager(self.config, typename=TYPE_MGMT)
+        existing = self._prefill_with_kv_events_port(5557)
+        updated = self._prefill_with_kv_events_port(5557)
+        setattr(existing.endpoints["10.0.0.1"][1], port_field, 5557)
+        setattr(updated.endpoints["10.0.0.1"][1], port_field, 6557)
+        manager._add_instance_to_available_pool(existing)
+        registered: list[list[Instance]] = []
+        monkeypatch.setattr(
+            "motor.coordinator.domain.instance_manager.ConductorApiClient.register_kv_instance",
+            registered.append,
+        )
+
+        changed, _ = await manager.refresh_instances(EventType.SET, [updated])
+
+        assert changed is True
+        assert getattr(manager._available_pool[1].endpoints["10.0.0.1"][1], port_field) == 6557
+        assert registered == [[updated]]
+
+    @pytest.mark.asyncio
+    async def test_set_diff_unregisters_removed_instances_and_role_switches(self, monkeypatch):
+        """P1-3: SET removals and role changes unregister removed instances from kv-conductor."""
+
+        def _mk(inst_id: int, role: PDRole, ip: str, port: str) -> Instance:
+            ep = Endpoint(id=0, ip=ip, business_port=port)
+            return Instance(
+                job_name=f"{role.value}-{inst_id}", model_name="m", id=inst_id, role=role, endpoints={ip: {0: ep}}
+            )
+
+        manager = InstanceManager(self.config, typename=TYPE_MGMT)
+        prefill, decode = _mk(1, PDRole.ROLE_P, "10.0.0.1", "8000"), _mk(2, PDRole.ROLE_D, "10.0.0.2", "8001")
+        manager._add_instance_to_available_pool(prefill)
+        manager._add_instance_to_available_pool(decode)
+
+        events: list[tuple[str, list[tuple[int, PDRole]]]] = []
+        for op, fn in (("reg", "register_kv_instance"), ("unreg", "unregister_kv_instance")):
+            monkeypatch.setattr(
+                f"motor.coordinator.domain.instance_manager.ConductorApiClient.{fn}",
+                lambda insts, _op=op: events.append((_op, [(i.id, i.role) for i in insts])) if insts else None,
+            )
+
+        changed, removed_ids = await manager.refresh_instances(EventType.SET, [prefill])
+        assert changed is True and removed_ids == [2] and events == [("unreg", [(2, PDRole.ROLE_D)])]
+
+        events.clear()
+        changed, _ = await manager.refresh_instances(EventType.SET, [_mk(1, PDRole.ROLE_U, "10.0.0.1", "8000")])
+        assert changed is True and events == [("unreg", [(1, PDRole.ROLE_P)]), ("reg", [(1, PDRole.ROLE_U)])]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("port_field", ["kv_events_port", "kv_replay_port"])
+    async def test_add_same_id_with_different_kv_events_port_is_conflict(self, port_field):
+        """ADD must not silently ignore a KV-events port change for an existing ID."""
+        existing = self._prefill_with_kv_events_port(5557)
+        updated = self._prefill_with_kv_events_port(5557)
+        setattr(existing.endpoints["10.0.0.1"][1], port_field, 5557)
+        setattr(updated.endpoints["10.0.0.1"][1], port_field, 6557)
+        self.instance_manager._add_instance_to_available_pool(existing)
+
+        with pytest.raises(InstanceIdConflictError):
+            await self.instance_manager.refresh_instances(EventType.ADD, [updated])
 
     @pytest.mark.asyncio
     async def test_set_diff_updates_same_id_different_role(self, caplog):
@@ -965,7 +1288,7 @@ class TestInstanceManager:
             role=PDRole.ROLE_D,
             endpoints={},
         )
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [updated])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [updated])
         assert changed is True
         # Old role pool empty, new role pool has it
         assert 1 not in self.instance_manager._prefill_pool
@@ -978,7 +1301,7 @@ class TestInstanceManager:
         (no unnecessary churn).
         """
         self.instance_manager._add_instance_to_available_pool(self.prefill_instance)
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
         assert changed is False
         # Instance should remain in pool unchanged
         assert 1 in self.instance_manager._available_pool
@@ -990,7 +1313,7 @@ class TestInstanceManager:
         self.instance_manager._paused_pool[1] = self.prefill_instance
 
         # SET with empty list → paused instance should be removed
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [])
         assert changed is True
         assert 1 not in self.instance_manager._paused_pool
 
@@ -1007,7 +1330,7 @@ class TestInstanceManager:
             role=PDRole.ROLE_P,
             endpoints={},
         )
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [restarted])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [restarted])
         assert changed is True
         # Old instance removed
         assert 1 not in self.instance_manager._available_pool
@@ -1024,7 +1347,7 @@ class TestInstanceManager:
         self.instance_manager._unavailable_pool[1] = self.prefill_instance
 
         # SET includes the same instance → should move to available
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
         assert changed is True
         assert 1 not in self.instance_manager._unavailable_pool
         assert 1 in self.instance_manager._available_pool
@@ -1036,7 +1359,7 @@ class TestInstanceManager:
         """SET moves an instance from paused pool back to available pool."""
         self.instance_manager._paused_pool[1] = self.prefill_instance
 
-        changed = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
+        changed, _ = await self.instance_manager.refresh_instances(EventType.SET, [self.prefill_instance])
         assert changed is True
         assert 1 not in self.instance_manager._paused_pool
         assert 1 in self.instance_manager._available_pool

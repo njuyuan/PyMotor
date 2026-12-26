@@ -10,7 +10,7 @@
 
 """Regression tests for ROLE_U support in KVA register/select flows."""
 
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from motor.common.resources.instance import PDRole
 from motor.coordinator.api_client.conductor_api_client import (
@@ -53,6 +53,20 @@ def test_conductor_instance_id_role_p() -> None:
     assert conductor_instance_id(instance) == "vllm-prefill-3"
 
 
+def test_conductor_instance_id_sglang_role_p() -> None:
+    instance = _build_instance(PDRole.ROLE_P)
+    instance.id = 3
+    instance.engine_type = "sglang"
+    assert conductor_instance_id(instance) == "sglang-prefill-3"
+
+
+def test_conductor_instance_id_sglang_role_u() -> None:
+    instance = _build_instance(PDRole.ROLE_U)
+    instance.id = 7
+    instance.engine_type = "sglang"
+    assert conductor_instance_id(instance) == "sglang-union-7"
+
+
 def test_register_post_uses_union_conductor_id_for_role_u() -> None:
     instance = _build_instance(PDRole.ROLE_U)
     instance.id = 2
@@ -75,6 +89,8 @@ def test_register_post_uses_union_conductor_id_for_role_u() -> None:
     mock_config.scheduler_config.kv_conductor_config.replay_endpoint = ""
     # _resolve_store_backend uses _kv_reg().store_backend
     mock_config.scheduler_config.kv_conductor_config.store_backend = "Mooncake"
+    mock_config.scheduler_config.kv_conductor_config.block_size_ratio = 1.0
+    mock_config.scheduler_config.kv_conductor_config.block_size = 128
 
     with (
         patch.object(ConductorApiClient, "coordinator_config", mock_config),
@@ -109,6 +125,8 @@ def test_register_post_formats_ipv6_endpoint_and_conductor_address() -> None:
     mock_config.scheduler_config.kv_conductor_config.endpoint = "tcp://*:5557"
     mock_config.scheduler_config.kv_conductor_config.replay_endpoint = "tcp://*:6667"
     mock_config.scheduler_config.kv_conductor_config.store_backend = "Mooncake"
+    mock_config.scheduler_config.kv_conductor_config.block_size_ratio = 1.0
+    mock_config.scheduler_config.kv_conductor_config.block_size = 128
 
     with (
         patch.object(ConductorApiClient, "coordinator_config", mock_config),
@@ -126,6 +144,14 @@ def test_register_post_formats_ipv6_endpoint_and_conductor_address() -> None:
     assert register_payload["replay_endpoint"] == "tcp://[2001:db8::1]:6669"
 
 
+def _mock_enabled_kv_reg():
+    """Return a KV conductor config with registration enabled for unit tests."""
+    mock_reg = Mock()
+    mock_reg.conductor_service = "kv-conductor"
+    mock_reg.store_backend = "YuanRong"
+    return mock_reg
+
+
 def test_register_kv_instance_supports_role_u() -> None:
     instances = [
         _build_instance(PDRole.ROLE_P),
@@ -133,20 +159,17 @@ def test_register_kv_instance_supports_role_u() -> None:
         _build_instance(PDRole.ROLE_D),
     ]
     with (
+        patch.object(ConductorApiClient, "_kv_reg", return_value=_mock_enabled_kv_reg()),
         patch.object(ConductorApiClient, "_register_hbm_dp") as mock_hbm_dp,
-        patch.object(ConductorApiClient, "_register_yuanrong_dp") as mock_yuanrong_dp,
+        patch.object(ConductorApiClient, "_register_yuanrong_node"),
         patch.object(ConductorApiClient, "_register_pool"),
     ):
         ConductorApiClient.register_kv_instance(instances)
 
-    # Depending on backend mode, either _register_hbm_dp or _register_yuanrong_dp
-    # is called for each KVA-eligible instance endpoint.
-    # Signature: _register_*_dp(cls, reg, store_backend, instance, endpoint)
-    # call.args excludes cls, so instance is at index 2.
-    registered_method = mock_hbm_dp if mock_hbm_dp.call_count else mock_yuanrong_dp
-    assert registered_method.call_count == 2
-    called_roles = {call.args[2].role for call in registered_method.call_args_list}
-    assert called_roles == {PDRole.ROLE_P, PDRole.ROLE_U}
+    # NPU/HBM is registered uniformly for P, D, and U instances.
+    assert mock_hbm_dp.call_count == 3
+    called_roles = {call.args[2].role for call in mock_hbm_dp.call_args_list}
+    assert called_roles == {PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U}
 
 
 def test_unregister_kv_instance_supports_role_u() -> None:
@@ -155,12 +178,16 @@ def test_unregister_kv_instance_supports_role_u() -> None:
         _build_instance(PDRole.ROLE_U),
         _build_instance(PDRole.ROLE_D),
     ]
-    with patch.object(ConductorApiClient, "unregister_post") as mock_unregister_post:
+    with (
+        patch.object(ConductorApiClient, "_kv_reg", return_value=_mock_enabled_kv_reg()),
+        patch.object(ConductorApiClient, "unregister_post") as mock_unregister_post,
+        patch.object(ConductorApiClient, "_unregister_yuanrong_node"),
+    ):
         ConductorApiClient.unregister_kv_instance(instances)
 
-    assert mock_unregister_post.call_count == 2
+    assert mock_unregister_post.call_count == 3
     called_roles = {call.args[0].role for call in mock_unregister_post.call_args_list}
-    assert called_roles == {PDRole.ROLE_P, PDRole.ROLE_U}
+    assert called_roles == {PDRole.ROLE_P, PDRole.ROLE_D, PDRole.ROLE_U}
 
 
 def test_kv_cache_affinity_uses_kva_for_role_u() -> None:
@@ -172,13 +199,12 @@ def test_kv_cache_affinity_uses_kva_for_role_u() -> None:
 
     with (
         patch(
-            "motor.coordinator.scheduler.runtime.scheduler_client."
+            "motor.coordinator.scheduler.runtime.builtin_endpoint_policy."
             "KvCacheAffinityPolicy.select_endpoint_candidates_from_list",
             return_value=ranked,
         ) as mock_kva,
-        patch.object(
-            client,
-            "_select_endpoint_candidates_by_load_balance",
+        patch(
+            "motor.coordinator.scheduler.runtime.builtin_endpoint_policy._LoadBalance._rank_candidates",
         ) as mock_load_balance,
     ):
         candidates, candidate_policy = client._select_endpoint_candidates_from_list_with_policy(
@@ -201,13 +227,12 @@ def test_kv_cache_affinity_falls_back_to_load_balance_for_role_u() -> None:
 
     with (
         patch(
-            "motor.coordinator.scheduler.runtime.scheduler_client."
+            "motor.coordinator.scheduler.runtime.builtin_endpoint_policy."
             "KvCacheAffinityPolicy.select_endpoint_candidates_from_list",
             return_value=[],
         ) as mock_kva,
-        patch.object(
-            client,
-            "_select_endpoint_candidates_by_load_balance",
+        patch(
+            "motor.coordinator.scheduler.runtime.builtin_endpoint_policy._LoadBalance._rank_candidates",
             return_value=lb_candidates,
         ) as mock_load_balance,
     ):
@@ -218,24 +243,28 @@ def test_kv_cache_affinity_falls_back_to_load_balance_for_role_u() -> None:
     assert candidates == lb_candidates
     assert candidate_policy == "load_balance"
     mock_kva.assert_called_once()
-    mock_load_balance.assert_called_once_with([instance], PDRole.ROLE_U, 1)
+    mock_load_balance.assert_called_once_with(client, [instance], PDRole.ROLE_U, 1, req_id=req_info.req_id)
 
 
 async def test_select_and_allocate_role_u_unified_forwards_top1() -> None:
-    """Unified affinity forwards every endpoint (with prefill_cost) to the scheduler for a global
-    re-rank, so the worker only needs its own top-1 locally.
-    """
+    """Unified affinity scores locally with top_k=1, then CAS-commits (no ALLOCATE RPC)."""
     client = _build_kv_client()  # default kv_affinity_mode is unified
+    client._workload_reader = Mock()
+    client._workload_reader.native = Mock()
     req_info = Mock()
     req_info.req_id = "req-1"
     req_info.req_data = {}
     req_info.req_len = 0
 
-    with patch.object(
-        client,
-        "_select_endpoint_candidates_with_policy",
-        return_value=([], "kv_cache_affinity"),
-    ) as mock_select:
+    with (
+        patch.object(client, "_refresh_cache_from_workload_reader", new_callable=AsyncMock),
+        patch.object(
+            client,
+            "_select_endpoint_candidates_with_policy",
+            new_callable=AsyncMock,
+            return_value=([], "kv_cache_affinity"),
+        ) as mock_select,
+    ):
         await client.select_and_allocate(PDRole.ROLE_U, req_info)
 
     mock_select.assert_awaited_once()
@@ -243,21 +272,25 @@ async def test_select_and_allocate_role_u_unified_forwards_top1() -> None:
 
 
 async def test_select_and_allocate_role_u_load_gated_uses_affinity_top_k() -> None:
-    """load_gated still proposes a fixed ranked alternate set the scheduler picks among, so it
-    keeps the affinity topK.
-    """
+    """load_gated still proposes a ranked alternate set; Worker CAS uses affinity topK."""
     client = _build_kv_client()
     client._kv_affinity_mode = KV_AFFINITY_MODE_LOAD_GATED
+    client._workload_reader = Mock()
+    client._workload_reader.native = Mock()
     req_info = Mock()
     req_info.req_id = "req-1"
     req_info.req_data = {}
     req_info.req_len = 0
 
-    with patch.object(
-        client,
-        "_select_endpoint_candidates_with_policy",
-        return_value=([], "kv_cache_affinity"),
-    ) as mock_select:
+    with (
+        patch.object(client, "_refresh_cache_from_workload_reader", new_callable=AsyncMock),
+        patch.object(
+            client,
+            "_select_endpoint_candidates_with_policy",
+            new_callable=AsyncMock,
+            return_value=([], "kv_cache_affinity"),
+        ) as mock_select,
+    ):
         await client.select_and_allocate(PDRole.ROLE_U, req_info)
 
     mock_select.assert_awaited_once()
@@ -274,12 +307,11 @@ def test_kv_cache_affinity_skips_kva_for_non_kva_roles() -> None:
 
     with (
         patch(
-            "motor.coordinator.scheduler.runtime.scheduler_client."
+            "motor.coordinator.scheduler.runtime.builtin_endpoint_policy."
             "KvCacheAffinityPolicy.select_endpoint_candidates_from_list"
         ) as mock_kva,
-        patch.object(
-            client,
-            "_select_endpoint_candidates_by_load_balance",
+        patch(
+            "motor.coordinator.scheduler.runtime.builtin_endpoint_policy._LoadBalance._rank_candidates",
             return_value=lb_candidates,
         ) as mock_load_balance,
     ):
@@ -290,4 +322,4 @@ def test_kv_cache_affinity_skips_kva_for_non_kva_roles() -> None:
     assert candidates == lb_candidates
     assert candidate_policy == "load_balance"
     mock_kva.assert_not_called()
-    mock_load_balance.assert_called_once_with([instance], PDRole.ROLE_D, 1)
+    mock_load_balance.assert_called_once_with(client, [instance], PDRole.ROLE_D, 1, req_id=req_info.req_id)

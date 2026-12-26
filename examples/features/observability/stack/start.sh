@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
-# Launch the pyMotor observability stack via Docker Compose.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All Rights Reserved.
+# MindIE-Motor is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#         http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+# Launch the Motor observability stack via Docker Compose.
 
 set -euo pipefail
 
@@ -39,10 +49,10 @@ while [[ $# -gt 0 ]]; do
       cat <<EOF
 Usage: $0 [options]
   --minimal          start core stack with Loki (default)
-  --full             add node-exporter/cAdvisor infra exporters
+  --full             add node-exporter infra exporter
   --with-mock        enable mock profile when present
   --profile <list>   comma-separated profiles (default: none)
-                     known: npu, full
+                     known: full
   -h, --help         show this help
 
 Loki image:
@@ -255,7 +265,7 @@ fi
 cat <<EOF
 
 ================================================================
-pyMotor observability stack is up.
+Motor observability stack is up.
 
   Grafana       http://localhost:${GRAFANA_PORT}   (user: motor / pass: motor)
   Prometheus    http://localhost:${PROMETHEUS_PORT}

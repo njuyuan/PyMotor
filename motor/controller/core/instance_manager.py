@@ -14,6 +14,7 @@ from collections.abc import Callable
 from fastapi import HTTPException
 
 from motor.common.resources import (
+    AgentCapability,
     HeartbeatMsg,
     Instance,
     InsStatus,
@@ -28,8 +29,14 @@ from motor.common.etcd.persistent_state import PersistentState
 from motor.common.utils.singleton import ThreadSafeSingleton
 from motor.config.controller import ControllerConfig
 from motor.controller.api_client.node_manager_api_client import NodeManagerApiClient
-from motor.controller.core import Observer, ObserverEvent
-from motor.controller.core.event_pusher import EventPusher
+from motor.controller.core.observer import Observer, ObserverEvent
+from motor.controller.fault_tolerance.engine_recovery.runtime import (
+    committed_dp_ranks,
+    partial_loss_policy,
+    get_ft_runtime_store,
+    FtPhase,
+    PartialLossPolicy,
+)
 from motor.common.logger import get_logger
 from motor.common.logger.rate_limited_logger import RateLimitedLogger
 from motor.common.alarm.instance_exception_alarm import InstanceExceptionAlarm, InstanceExceptionReason
@@ -44,6 +51,14 @@ _rl = RateLimitedLogger(logger)
 HEARTBEAT_HANDLER_SUCCESS = 200
 HEARTBEAT_HANDLER_ERROR = 500
 HEARTBEAT_HANDLER_RE_REGISTER = 503
+
+
+def _is_event_pusher(observer: object) -> bool:
+    """Match EventPusher without importing it (avoids event_pusher ↔ overlay ↔ here)."""
+    if type(observer).__name__ == "EventPusher":
+        return True
+    spec = getattr(observer, "_spec_class", None)
+    return getattr(spec, "__name__", None) == "EventPusher"
 
 
 class InstanceManager(ThreadSafeSingleton):
@@ -84,6 +99,13 @@ class InstanceManager(ThreadSafeSingleton):
             self.etcd_config = config.etcd_config
             self.etcd_tls_config = config.etcd_tls_config
             self.instance_manager_check_interval = config.instance_config.instance_manager_check_interval
+            self.enable_fault_tolerance = config.fault_tolerance_config.enable_fault_tolerance
+            self.enable_fast_recovery = (
+                self.enable_fault_tolerance and config.fault_tolerance_config.enable_fast_recovery
+            )
+            self.enable_dp_scale_down = (
+                self.enable_fault_tolerance and config.fault_tolerance_config.enable_dp_scale_down
+            )
 
         # Version control for data persistence
         self._data_version = 0
@@ -178,6 +200,13 @@ class InstanceManager(ThreadSafeSingleton):
             self.etcd_config = config.etcd_config
             self.etcd_tls_config = config.etcd_tls_config
             self.instance_manager_check_interval = config.instance_config.instance_manager_check_interval
+            self.enable_fault_tolerance = config.fault_tolerance_config.enable_fault_tolerance
+            self.enable_fast_recovery = (
+                self.enable_fault_tolerance and config.fault_tolerance_config.enable_fast_recovery
+            )
+            self.enable_dp_scale_down = (
+                self.enable_fault_tolerance and config.fault_tolerance_config.enable_dp_scale_down
+            )
 
             # Update ETCD client with new configuration
             self.etcd_client = EtcdClient(etcd_config=self.etcd_config, tls_config=self.etcd_tls_config)
@@ -236,6 +265,23 @@ class InstanceManager(ThreadSafeSingleton):
             logger.error("Error persisting instance manager data: %s", e)
             return False
 
+    def persist_topology(self, reason: str) -> bool:
+        """Save the current roster when Pod membership or ranks change.
+
+        A healthy heartbeat keeps an ACTIVE instance ACTIVE. ``_handle_active``
+        returns without persisting, so recovery must save explicitly. Otherwise
+        a restart reloads the previous Pod IPs and ranks.
+        """
+        with self.config_lock:
+            enabled = bool(self.etcd_config.enable_etcd_persistence)
+        if not enabled:
+            return True
+        logger.info("Persisting instance roster after %s", reason)
+        if self.persist_data():
+            return True
+        logger.error("Failed to persist instance roster after %s", reason)
+        return False
+
     def restore_data(self) -> bool:
         """Restore instance manager data from ETCD with version control and validation"""
         try:
@@ -266,7 +312,10 @@ class InstanceManager(ThreadSafeSingleton):
             with self._version_lock:
                 self._data_version = max(self._data_version, persistent_state.version)
 
-            # Restore instances
+            # Restore all state under the lock, then notify observers after the
+            # complete snapshot is visible. Observer callbacks may query this
+            # manager and must never run while ``ins_lock`` is held.
+            restored_active_instances = []
             with self.ins_lock:
                 self.instances.clear()
                 current_time = time.time()
@@ -277,27 +326,37 @@ class InstanceManager(ThreadSafeSingleton):
                     try:
                         instance = Instance(**instance_data)
                         # Maybe refresh heartbeat for restored instance
-                        self._maybe_refresh_heartbeat(instance, current_time, persistent_state.version)
+                        self._maybe_refresh_heartbeat(
+                            instance,
+                            current_time,
+                            persistent_state.version,
+                            should_notify=False,
+                        )
                         self.instances[instance.id] = instance
+                        if instance.status == InsStatus.ACTIVE:
+                            restored_active_instances.append(instance)
                         valid_instances += 1
                     except Exception as e:
                         logger.error("Error reconstructing instance %s: %s", ins_id_str, e)
                         invalid_instances += 1
                         continue
 
-                # Notify Coordinator that Controller just restarted,
-                # it should refresh all instance status.
-                for observer in self.observers:
-                    if isinstance(observer, EventPusher):
-                        observer.push_event(EventType.SET)
-                        break
+            for instance in restored_active_instances:
+                self.notify(instance, ObserverEvent.INSTANCE_READY)
 
-                logger.info(
-                    "Successfully restored %d valid instances, %d invalid instances skipped",
-                    valid_instances,
-                    invalid_instances,
-                )
-                return True
+            # Notify Coordinator that Controller just restarted,
+            # it should refresh all instance status.
+            for observer in self.observers:
+                if _is_event_pusher(observer):
+                    observer.push_event(EventType.SET)
+                    break
+
+            logger.info(
+                "Successfully restored %d valid instances, %d invalid instances skipped",
+                valid_instances,
+                invalid_instances,
+            )
+            return True
         except Exception as e:
             logger.error("Error restoring instance manager data: %s", e)
             return False
@@ -409,6 +468,63 @@ class InstanceManager(ThreadSafeSingleton):
             else:
                 logger.error("Instance %d not found.", ins_id)
 
+    def pause_instance(self, instance_id: int) -> bool:
+        """Pause an instance immediately and push PAUSE to observers."""
+        with self.ins_lock:
+            instance = self.instances.get(instance_id)
+            if instance is None:
+                logger.warning("No instance found to pause for instance ID %d", instance_id)
+                return False
+            if instance.status == InsStatus.PAUSED:
+                return True
+            if instance.status not in (InsStatus.ACTIVE, InsStatus.INACTIVE, InsStatus.INITIAL):
+                logger.warning(
+                    "Cannot pause instance %d from status %s",
+                    instance_id,
+                    instance.status,
+                )
+                return False
+            instance.update_instance_status(InsStatus.PAUSED)
+        self.notify(instance, ObserverEvent.INSTANCE_PAUSED)
+        self._report_inst_alarm(instance)
+        logger.info("Paused instance %s(id:%d)", instance.job_name, instance.id)
+        return True
+
+    def deregister(self, job_name: str) -> bool:
+        current = self.get_instance_by_job_name(job_name)
+        if current is None:
+            return False
+        return self.remove_instance(current.id, expected_job_name=job_name)
+
+    def remove_instance(self, instance_id: int, *, expected_job_name: str | None = None) -> bool:
+        """Remove an instance immediately and notify observers (Coordinator DEL / FT cleanup)."""
+        with self.ins_lock:
+            if expected_job_name is not None:
+                current = self.instances.get(instance_id)
+                if current is None or current.job_name != expected_job_name:
+                    return False
+                if current.nnodes != 1 or current.get_node_managers_num() != 1 or current.has_external_agent():
+                    return False
+            instance = self.instances.pop(instance_id, None)
+            if instance is None:
+                logger.warning("No instance found to remove for instance ID %d", instance_id)
+                return False
+            self.forced_separated_instances.discard(instance_id)
+            self._partial_loss_shutdown_sent.discard(instance_id)
+            instance.update_instance_status(InsStatus.DELETED)
+        self.notify(instance, ObserverEvent.INSTANCE_REMOVED)
+        with self.config_lock:
+            enable_persistence = self.etcd_config.enable_etcd_persistence
+        if enable_persistence and not self.persist_data():
+            logger.error("Failed to persist instance removal for instance %d", instance_id)
+        logger.info("Removed instance %s(id:%d) role:%s", instance.job_name, instance.id, instance.role)
+        return True
+
+    def find_instance(self, ins_id: int) -> Instance | None:
+        """Return an instance by id without logging a miss (lookup/probe path)."""
+        with self.ins_lock:
+            return self.instances.get(ins_id)
+
     def get_instance(self, ins_id: int) -> Instance | None:
         with self.ins_lock:
             if ins_id in self.instances:
@@ -439,10 +555,12 @@ class InstanceManager(ThreadSafeSingleton):
                 # bringing it back to ACTIVE.
                 with self.ins_lock:
                     self.forced_separated_instances.add(instance.id)
+                    was_recovery_paused = self.instances[instance.id].recovery_paused
+                    self.instances[instance.id].set_recovery_paused(False)
 
                 # Only transition ACTIVE -> INACTIVE and notify to avoid status flapping
                 # (e.g., INITIAL -> INACTIVE -> INITIAL) and noisy logs.
-                if instance.status == InsStatus.ACTIVE:
+                if instance.status == InsStatus.ACTIVE or was_recovery_paused:
                     old_status = instance.status
                     instance.update_instance_status(InsStatus.INACTIVE)
                     self.notify(instance, ObserverEvent.INSTANCE_SEPARATED)
@@ -544,7 +662,9 @@ class InstanceManager(ThreadSafeSingleton):
         current: Instance | None = None
         with self.ins_lock:
             for instance in self.instances.values():
-                if instance.job_name == job_name:
+                if instance.job_name != job_name:
+                    continue
+                if current is None or instance.id > current.id:
                     current = instance
         return current
 
@@ -586,7 +706,13 @@ class InstanceManager(ThreadSafeSingleton):
             logger.error("Instance %d not exists, need to re-register.", ins_id)
             raise HTTPException(HEARTBEAT_HANDLER_RE_REGISTER)
 
-        if instance.update_heartbeat(pod_ip, timestamp, heartbeat_msg.status):
+        ignored_endpoint_ids = committed_dp_ranks(ins_id) if self.enable_dp_scale_down else set()
+        if instance.update_heartbeat(
+            pod_ip,
+            timestamp,
+            heartbeat_msg.status,
+            ignored_endpoint_ids=ignored_endpoint_ids,
+        ):
             logger.debug("Heartbeat received successfully  for instance %d from IP %s.", ins_id, pod_ip)
         else:
             # instance.update_heartbeat already logs the specific reason (throttled).
@@ -607,6 +733,27 @@ class InstanceManager(ThreadSafeSingleton):
 
     # State transition callback function
 
+    def _recovery_heartbeat_policy(self, instance_id: int) -> PartialLossPolicy | None:
+        if self.enable_dp_scale_down:
+            return partial_loss_policy(instance_id)
+        if self.enable_fast_recovery:
+            runtime = get_ft_runtime_store().get(instance_id)
+            if runtime and (
+                runtime.get("recovery_paused")
+                or (runtime["phase"] == FtPhase.WAITING_ENGINE_FAULT.value and runtime["preserve_recovery_streams"])
+            ):
+                return partial_loss_policy(instance_id)
+        return None
+
+    def _is_effective_heartbeat_complete(self, instance: Instance) -> bool:
+        """Check heartbeat against the active Engine FT topology."""
+        policy = self._recovery_heartbeat_policy(instance.id)
+        if policy is None:
+            return instance.is_all_endpoints_alive()
+        if policy.protect_transaction:
+            return True
+        return instance.is_all_endpoints_alive(ignored_endpoint_ids=set(policy.ignored_dead_ranks))
+
     def _instances_management_loop(self) -> None:
         """Instance management loop"""
         while not self.stop_event.is_set():
@@ -617,7 +764,7 @@ class InstanceManager(ThreadSafeSingleton):
             for instance in cur_instances:
                 if instance.status == InsStatus.DELETED:
                     continue
-                if instance.is_all_endpoints_alive():
+                if self._is_effective_heartbeat_complete(instance):
                     continue
                 # Use _handle_state_transition with heartbeat timeout event to ensure persistence is triggered
                 if not self._handle_state_transition(instance, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT):
@@ -640,6 +787,9 @@ class InstanceManager(ThreadSafeSingleton):
     def _handle_active(self, from_state: InsStatus, condition_event: InsConditionEvent, instance: Instance) -> None:
         if from_state == InsStatus.ACTIVE:
             return
+        # The recovery task's overlay owns any remaining pause. A heartbeat-only
+        # episode that self-cleared must not leave the authoritative instance paused.
+        instance.set_recovery_paused(False)
         # The instance recovered (or a new one with this id was assembled) —
         # allow the shutdown dispatch again for a future loss episode.
         self._partial_loss_shutdown_sent.discard(instance.id)
@@ -658,11 +808,24 @@ class InstanceManager(ThreadSafeSingleton):
             return
 
         if condition_event == InsConditionEvent.INSTANCE_ABNORMAL:
+            # The NM is alive and reporting an engine failure. Preserve streams
+            # before FT evidence arrives; explicit separation follows its own DEL path.
+            if (
+                from_state == InsStatus.ACTIVE
+                and (self.enable_dp_scale_down or self.enable_fast_recovery)
+                and instance.ft_capability.enabled
+                and instance.is_all_endpoints_heartbeat_fresh(ignored_endpoint_ids=committed_dp_ranks(instance.id))
+            ):
+                instance.set_recovery_paused(True, cancel_inflight=False)
             instance.update_instance_status(InsStatus.INACTIVE)
             self.notify(instance, ObserverEvent.INSTANCE_SEPARATED)
             return
 
         if condition_event == InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT:
+            policy = self._recovery_heartbeat_policy(instance.id)
+            if policy is not None and policy.protect_transaction:
+                logger.debug("Instance %d partial-loss handling deferred to Engine FT", instance.id)
+                return
             # When heartbeat times out, actively check the instance status to avoid
             # false positives caused by the controller's own service being unavailable,
             # which prevents node_manager from reporting heartbeats.
@@ -707,6 +870,10 @@ class InstanceManager(ThreadSafeSingleton):
         marker clears when the instance recovers to ACTIVE or is deleted (a
         re-assembled instance gets a fresh id).
         """
+        policy = self._recovery_heartbeat_policy(instance.id)
+        if policy is not None and policy.suppress_legacy_shutdown:
+            logger.info("Instance %d survivor shutdown suppressed by Engine FT", instance.id)
+            return
         if instance.id in self._partial_loss_shutdown_sent:
             return
         self._partial_loss_shutdown_sent.add(instance.id)
@@ -716,6 +883,14 @@ class InstanceManager(ThreadSafeSingleton):
             len(reachable_nms),
         )
         for node_mgr in reachable_nms:
+            if not node_mgr.supports(AgentCapability.STOP):
+                logger.warning(
+                    "Skip partial-loss stop for node manager %s:%s (instance %d): agent does not support stop",
+                    node_mgr.pod_ip,
+                    node_mgr.port,
+                    instance.id,
+                )
+                continue
             try:
                 NodeManagerApiClient.stop(node_mgr)
                 logger.error(
@@ -840,16 +1015,24 @@ class InstanceManager(ThreadSafeSingleton):
             bool: Whether handle state transition is successful
         """
         from_state = instance.status
+        policy = self._recovery_heartbeat_policy(instance.id)
+        ignored_endpoint_ids = set(policy.ignored_dead_ranks) if policy else set()
+        if policy is not None and policy.protect_transaction:
+            logger.debug(
+                "Instance %d state transition deferred during Engine FT transaction",
+                instance.id,
+            )
+            return True
 
         # Use override event if provided, otherwise detect event based on instance status
         if event_override is not None:
             event = event_override
             to_state = self.transitions.get((from_state, event), None)
-        elif instance.is_all_endpoints_paused():
+        elif instance.is_all_endpoints_paused(ignored_endpoint_ids):
             event = InsConditionEvent.INSTANCE_PAUSED
             to_state = self.transitions.get((from_state, event), None)
-        elif instance.is_all_endpoints_ready():
-            if not instance.is_all_endpoints_heartbeat_fresh():
+        elif instance.is_all_endpoints_ready(ignored_endpoint_ids):
+            if not instance.is_all_endpoints_heartbeat_fresh(ignored_endpoint_ids=ignored_endpoint_ids):
                 # Every endpoint reports NORMAL but some endpoint's heartbeat
                 # timed out (its NodeManager is gone and nobody updates its
                 # status field anymore). A lone surviving NodeManager's
@@ -866,10 +1049,10 @@ class InstanceManager(ThreadSafeSingleton):
             else:
                 event = InsConditionEvent.INSTANCE_NORMAL
             to_state = self.transitions.get((from_state, event), None)
-        elif instance.is_have_one_endpoint_abnormal():
+        elif instance.is_have_one_endpoint_abnormal(ignored_endpoint_ids):
             event = InsConditionEvent.INSTANCE_ABNORMAL
             to_state = self.transitions.get((from_state, event), None)
-        elif instance.is_any_endpoint_paused():
+        elif instance.is_any_endpoint_paused(ignored_endpoint_ids):
             # Mixed PAUSED + NORMAL/INITIAL (no ABNORMAL): treat as PAUSED event.
             # Prevents INACTIVE → INITIAL when PreStop PAUSED overwrites ABNORMAL in heartbeat.
             event = InsConditionEvent.INSTANCE_PAUSED

@@ -18,6 +18,8 @@
 import json
 from unittest.mock import patch
 
+import pytest
+
 from motor.controller.fault_tolerance.k8s.configmap_parser import (
     is_configmap_valid,
     _parse_json_string,
@@ -27,6 +29,7 @@ from motor.controller.fault_tolerance.k8s.configmap_parser import (
     _resolve_device_list_key,
     _parse_switch_fault_key,
     process_device_info,
+    process_dpu_info,
     process_switch_info,
     process_manually_separate_npu,
 )
@@ -405,52 +408,26 @@ def test_process_switch_info_with_malformed_hex_code():
     assert result[0].fault_code == 0x2001  # Default fault code
 
 
-def test_process_manually_separate_npu_empty():
-    """Test processing empty manual separation config"""
-    result = process_manually_separate_npu("")
-    assert not result
-    result = process_manually_separate_npu("   ")
-    assert not result
-
-
-def test_process_manually_separate_npu_valid():
-    """Test processing valid manual separation config"""
-    config = "Ascend910-0,Ascend910-2,Ascend910-5"
-    result = process_manually_separate_npu(config)
-    expected = [0, 2, 5]
-    assert result == expected
-
-
-def test_process_manually_separate_npu_with_whitespace():
-    """Test processing config with whitespace"""
-    config = " Ascend910-0 , Ascend910-2 , Ascend910-5 "
-    result = process_manually_separate_npu(config)
-    expected = [0, 2, 5]
-    assert result == expected
-
-
-def test_process_manually_separate_npu_invalid_format():
-    """Test processing config with invalid NPU name format"""
-    config = "Ascend910-0,InvalidName,Ascend910-2"
-    result = process_manually_separate_npu(config)
-    expected = [0, 2]  # Invalid name should be skipped
-    assert result == expected
-
-
-def test_process_manually_separate_npu_invalid_rank_number():
-    """Test processing config with invalid rank number"""
-    config = "Ascend910-abc,Ascend910-1"
-    result = process_manually_separate_npu(config)
-    expected = [1]  # Invalid rank should be skipped
-    assert result == expected
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        ("", []),
+        ("   ", []),
+        ("Ascend910-0,Ascend910-2,Ascend910-5", [0, 2, 5]),
+        (" Ascend910-0 , Ascend910-2 , Ascend910-5 ", [0, 2, 5]),
+        ("Ascend910-0,InvalidName,Ascend910-2", [0, 2]),
+        ("Ascend910-abc,Ascend910-1", [1]),
+        ("npu-0,npu-2,npu-5", [0, 2, 5]),
+        ("Ascend910-0,npu-3,Ascend910-7", [0, 3, 7]),
+    ],
+)
+def test_process_manually_separate_npu(config, expected):
+    assert process_manually_separate_npu(config) == expected
 
 
 def test_process_manually_separate_npu_exception_handling():
-    """Test exception handling in manual NPU separation processing"""
     with patch("motor.controller.fault_tolerance.k8s.configmap_parser.logger") as mock_logger:
-        # Force an exception by passing None
-        result = process_manually_separate_npu(None)
-        assert not result
+        assert process_manually_separate_npu(None) == []
         mock_logger.error.assert_called()
 
 
@@ -459,23 +436,18 @@ def test_process_manually_separate_npu_exception_handling():
 # =============================================================================
 
 
-def test_map_fault_level_sub_health_fault():
-    """SubHealthFault should statically map to L1 (informational)."""
-    assert map_fault_level(OriginFaultLevel.SUB_HEALTH_FAULT) == FaultLevel.L1
-
-
-def test_map_fault_level_pre_separate_npu_static():
-    """PreSeparateNPU statically maps to L6 — runtime downgrade to L2 is
-    handled by FaultManager._handle_fault_info_update, not by the parser.
-    """
-    assert map_fault_level(OriginFaultLevel.PRE_SEPARATE_NPU) == FaultLevel.L6
-
-
-def test_map_fault_level_manually_separate_npu_static():
-    """ManuallySeparateNPU statically maps to L6 — no runtime downgrade.
-    Unlike PreSeparateNPU, ManuallySeparateNPU is never downgraded to L2.
-    """
-    assert map_fault_level(OriginFaultLevel.MANUALLY_SEPARATE_NPU) == FaultLevel.L6
+@pytest.mark.parametrize(
+    "origin,expected",
+    [
+        (OriginFaultLevel.SUB_HEALTH_FAULT, FaultLevel.L1),
+        (OriginFaultLevel.PRE_SEPARATE_NPU, FaultLevel.L6),
+        (OriginFaultLevel.MANUALLY_SEPARATE_NPU, FaultLevel.L6),
+        ("NonExistentFaultLevel", FaultLevel.HEALTHY),
+        ("", FaultLevel.HEALTHY),
+    ],
+)
+def test_map_fault_level(origin, expected):
+    assert map_fault_level(origin) == expected
 
 
 def test_process_device_info_with_sub_health_fault_level():
@@ -576,46 +548,29 @@ def test_process_switch_info_with_sub_health_fault_level():
     assert result[0].origin_fault_level == OriginFaultLevel.SUB_HEALTH_FAULT
 
 
-def test_map_fault_level_unknown_string_returns_healthy():
-    """Unrecognized fault level string should default to HEALTHY (0)."""
-    assert map_fault_level("NonExistentFaultLevel") == FaultLevel.HEALTHY
-    assert map_fault_level("") == FaultLevel.HEALTHY
-
-
 # =============================================================================
 # 7. Comma-separated fault code parsing tests
 # =============================================================================
 
 
-def test_parse_device_fault_code_single_hex():
-    """Single hex fault code should be parsed as-is."""
-    assert _parse_device_fault_code("0x1001") == 0x1001
-    assert _parse_device_fault_code("80F38003") == 0x80F38003
-    assert _parse_device_fault_code("110001024") == 0x110001024
-
-
-def test_parse_device_fault_code_comma_separated():
-    """Comma-separated fault codes — first valid one wins."""
-    # "8F180E00,110001024" → parse "8F180E00" first, return it
-    assert _parse_device_fault_code("8F180E00,110001024") == 0x8F180E00
-    # "110001024" alone
-    assert _parse_device_fault_code("110001024") == 0x110001024
-
-
-def test_parse_device_fault_code_comma_separated_with_spaces():
-    """Comma-separated codes with whitespace around them."""
-    assert _parse_device_fault_code("8F180E00 , 110001024") == 0x8F180E00
-
-
-def test_parse_device_fault_code_all_invalid():
-    """If all codes in the comma list are invalid, return default."""
-    assert _parse_device_fault_code("not_hex,also_bad") == 0x1001
-
-
-def test_parse_device_fault_code_empty_and_none():
-    """Empty or None input returns default fault code."""
-    assert _parse_device_fault_code("") == 0x1001
-    assert _parse_device_fault_code(None) == 0x1001
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("0x1001", 0x1001),
+        ("80F38003", 0x80F38003),
+        ("110001024", 0x110001024),
+        ("8F180E00,110001024", 0x8F180E00),
+        ("8F180E00 , 110001024", 0x8F180E00),
+        ("not_hex,also_bad", 0x1001),
+        ("", 0x1001),
+        (None, 0x1001),
+        ("0x80e18400", 0x80E18400),
+        ("0X80E01809", 0x80E01809),
+        ("80e01801", 0x80E01801),
+    ],
+)
+def test_parse_device_fault_code(value, expected):
+    assert _parse_device_fault_code(value) == expected
 
 
 # =============================================================================
@@ -744,16 +699,19 @@ def test_process_device_info_with_new_key_naming():
     device_info_json = json.dumps(device_info_dict)
     result = process_device_info(device_info_json)
 
-    assert len(result) == 2
+    assert len(result) == 3
     assert result[0].npu_name == "npu-0"
     assert result[0].fault_code == 0x110001024
     assert result[0].fault_level == FaultLevel.L1  # NotHandleFault → L1
     assert result[0].fault_type == HardwareFaultType.CARD_UNHEALTHY
 
     assert result[1].npu_name == "npu-1"
-    assert result[1].fault_code == 0x8F180E00  # first of comma-separated
+    assert result[1].fault_code == 0x8F180E00
     assert result[1].fault_level == FaultLevel.L1
     assert result[1].fault_type == HardwareFaultType.CARD_UNHEALTHY
+
+    assert result[2].npu_name == "npu-1"
+    assert result[2].fault_code == 0x110001024
 
 
 def test_process_device_info_with_new_network_unhealthy_key():
@@ -823,15 +781,13 @@ def test_process_device_info_new_key_json_string_format():
 
     # All 3 fault devices should be parsed from npu-Fault (nested JSON string)
     # npu-NetworkUnhealthy is empty string → skipped
-    assert len(result) == 3
+    assert len(result) == 4
     npu_names = [f.npu_name for f in result]
     assert "npu-0" in npu_names
     assert "npu-1" in npu_names
     assert "npu-5" in npu_names
 
-    # npu-1 has comma-separated fault code → first one wins
-    npu1 = next(f for f in result if f.npu_name == "npu-1")
-    assert npu1.fault_code == 0x8F180E00
+    assert {f.fault_code for f in result if f.npu_name == "npu-1"} == {0x8F180E00, 0x110001024}
 
 
 def test_process_device_info_new_fault_and_old_network_unhealthy():
@@ -950,77 +906,48 @@ def test_process_device_info_network_unhealthy_comma_separated():
 
 
 # =============================================================================
-# 10. _normalize_fault_level_string tests (MindCluster 26.0.0+ SwitchInfoCfg values)
+# 10. Fault-level normalization tests
 # =============================================================================
 
 
-def test_normalize_fault_level_string_standard_values():
-    """Standard OriginFaultLevel values should pass through unchanged."""
-    assert _normalize_fault_level_string("NotHandleFault") == "NotHandleFault"
-    assert _normalize_fault_level_string("SubHealthFault") == "SubHealthFault"
-    assert _normalize_fault_level_string("RestartRequest") == "RestartRequest"
-    assert _normalize_fault_level_string("RestartBusiness") == "RestartBusiness"
-    assert _normalize_fault_level_string("FreeRestartNPU") == "FreeRestartNPU"
-    assert _normalize_fault_level_string("RestartNPU") == "RestartNPU"
-    assert _normalize_fault_level_string("SeparateNPU") == "SeparateNPU"
-    assert _normalize_fault_level_string("PreSeparateNPU") == "PreSeparateNPU"
-
-
-def test_normalize_fault_level_string_shortened_switch_values():
-    """MindCluster 26.0.0+ SwitchInfoCfg shortened values."""
-    # NotHandle → NotHandleFault (L1)
-    assert _normalize_fault_level_string("NotHandle") == "NotHandleFault"
-    # Separate → SeparateNPU (L6)
-    assert _normalize_fault_level_string("Separate") == "SeparateNPU"
-
-
-def test_normalize_fault_level_string_empty_and_unknown():
-    """Empty or unknown values fall back to NotHandleFault."""
-    assert _normalize_fault_level_string("") == "NotHandleFault"
-    assert _normalize_fault_level_string("UnknownLevel") == "NotHandleFault"
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("NotHandleFault", "NotHandleFault"),
+        ("SubHealthFault", "SubHealthFault"),
+        ("RestartRequest", "RestartRequest"),
+        ("RestartBusiness", "RestartBusiness"),
+        ("FreeRestartNPU", "FreeRestartNPU"),
+        ("RestartNPU", "RestartNPU"),
+        ("SeparateNPU", "SeparateNPU"),
+        ("PreSeparateNPU", "PreSeparateNPU"),
+        ("NotHandle", "NotHandleFault"),
+        ("Separate", "SeparateNPU"),
+        ("", "NotHandleFault"),
+        ("UnknownLevel", "NotHandleFault"),
+    ],
+)
+def test_normalize_fault_level_string(value, expected):
+    assert _normalize_fault_level_string(value) == expected
 
 
 # =============================================================================
-# 11. _parse_switch_fault_key — new key format (MindCluster 26.0.0+)
+# 11. Switch fault-key parsing tests
 # =============================================================================
 
 
-def test_parse_switch_fault_key_old_bracket_format():
-    """Old format: [0x2001,info]_1_2."""
-    code, chip, port = _parse_switch_fault_key("[0x2001,info]_1_2")
-    assert code == 0x2001
-    assert chip == 1
-    assert port == 2
-
-
-def test_parse_switch_fault_key_new_plain_format():
-    """New format (MindCluster 26.0.0+): 0x2001_1_2."""
-    code, chip, port = _parse_switch_fault_key("0x2001_1_2")
-    assert code == 0x2001
-    assert chip == 1
-    assert port == 2
-
-
-def test_parse_switch_fault_key_new_format_non_hex_code():
-    """New format with non-0x-prefixed hex code."""
-    code, chip, port = _parse_switch_fault_key("80F38003_3_5")
-    assert code == 0x80F38003
-    assert chip == 3
-    assert port == 5
-
-
-def test_parse_switch_fault_key_new_format_invalid_code():
-    """New format with invalid hex falls back to default."""
-    code, chip, port = _parse_switch_fault_key("not_hex_1_2")
-    assert code == 0x2001  # default
-
-
-def test_parse_switch_fault_key_no_underscores():
-    """Malformed key with no underscores returns defaults."""
-    code, chip, port = _parse_switch_fault_key("nounderscores")
-    assert code == 0x2001
-    assert chip == 0
-    assert port == 0
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("[0x2001,info]_1_2", (0x2001, 1, 2)),
+        ("0x2001_1_2", (0x2001, 1, 2)),
+        ("80F38003_3_5", (0x80F38003, 3, 5)),
+        ("not_hex_1_2", (0x2001, 0, 1)),
+        ("nounderscores", (0x2001, 0, 0)),
+    ],
+)
+def test_parse_switch_fault_key(value, expected):
+    assert _parse_switch_fault_key(value) == expected
 
 
 # =============================================================================
@@ -1028,39 +955,23 @@ def test_parse_switch_fault_key_no_underscores():
 # =============================================================================
 
 
-def test_process_switch_info_new_fault_level_not_handle():
-    """SwitchInfoCfg with FaultLevel='NotHandle' should map to L1."""
-    switch_info_dict = {
-        "FaultLevel": "NotHandle",
-        "UpdateTime": 1234567890,
-        "FaultTimeAndLevelMap": {
-            "0x2001_1_2": {"fault_time": 1234567890, "fault_level": "NotHandle"},
-        },
-    }
-    switch_info_json = json.dumps(switch_info_dict)
-    result = process_switch_info(switch_info_json)
-
+@pytest.mark.parametrize(
+    "level,key,expected_code,expected_level,expected_origin",
+    [
+        ("NotHandle", "0x2001_1_2", 0x2001, FaultLevel.L1, OriginFaultLevel.NOT_HANDLE_FAULT),
+        ("Separate", "0xA001_0_3", 0xA001, FaultLevel.L6, OriginFaultLevel.SEPARATE_NPU),
+    ],
+)
+def test_process_switch_info_new_fault_level(level, key, expected_code, expected_level, expected_origin):
+    result = process_switch_info(
+        json.dumps({"FaultTimeAndLevelMap": {key: {"fault_time": 1234567890, "fault_level": level}}})
+    )
     assert len(result) == 1
-    assert result[0].fault_code == 0x2001
-    assert result[0].fault_level == FaultLevel.L1  # NotHandle → NotHandleFault → L1
-    assert result[0].origin_fault_level == OriginFaultLevel.NOT_HANDLE_FAULT
-
-
-def test_process_switch_info_new_fault_level_separate():
-    """SwitchInfoCfg with FaultLevel='Separate' should map to L6."""
-    switch_info_dict = {
-        "FaultLevel": "Separate",
-        "FaultTimeAndLevelMap": {
-            "0xA001_0_3": {"fault_time": 1234567890, "fault_level": "Separate"},
-        },
-    }
-    switch_info_json = json.dumps(switch_info_dict)
-    result = process_switch_info(switch_info_json)
-
-    assert len(result) == 1
-    assert result[0].fault_code == 0xA001
-    assert result[0].fault_level == FaultLevel.L6  # Separate → SeparateNPU → L6
-    assert result[0].origin_fault_level == OriginFaultLevel.SEPARATE_NPU
+    assert (result[0].fault_code, result[0].fault_level, result[0].origin_fault_level) == (
+        expected_code,
+        expected_level,
+        expected_origin,
+    )
 
 
 def test_process_switch_info_new_key_format():
@@ -1099,27 +1010,205 @@ def test_process_switch_info_mixed_old_and_new_key_formats():
     assert len(result) == 2
 
 
-# =============================================================================
-# 13. process_manually_separate_npu — npu-N format (Atlas 950)
-# =============================================================================
+@pytest.mark.parametrize("codes", ["80E01801,8F19A017", "8F19A017,80E01801"])
+@pytest.mark.parametrize("key", ["huawei.com/npu-Fault", "huawei.com/Ascend910-NetworkUnhealthy"])
+def test_device_mixed_faults_preserve_individual_levels(codes, key):
+    """An unrelated card isolation alarm must not hide or reclassify HBM UCE."""
+    entry = {
+        "fault_type": "CardUnhealthy",
+        "npu_name": "npu-6",
+        "fault_code": codes,
+        "fault_level": "PreSeparateNPU",
+        "fault_time_and_level_map": {
+            "0x80e01801": {"fault_level": "RestartBusiness", "fault_time": 1},
+            "8F19A017": {"fault_level": "PreSeparateNPU", "fault_time": 1},
+        },
+    }
+    result = process_device_info(json.dumps({"DeviceInfo": {"DeviceList": {key: json.dumps([entry])}}}))
+    assert {(f.npu_name, f.fault_code, f.origin_fault_level, f.fault_level) for f in result} == {
+        ("npu-6", 0x80E01801, OriginFaultLevel.RESTART_BUSINESS, FaultLevel.L3),
+        ("npu-6", 0x8F19A017, OriginFaultLevel.PRE_SEPARATE_NPU, FaultLevel.L6),
+    }
 
 
-def test_process_manually_separate_npu_npu_format():
-    """Atlas 950 uses 'npu-0,npu-1' format instead of 'Ascend910-0'."""
-    config = "npu-0,npu-2,npu-5"
-    result = process_manually_separate_npu(config)
-    assert result == [0, 2, 5]
+@pytest.mark.parametrize("details", [None, [], {"80E01801": None}, {"80E01801": {"fault_level": ""}}])
+def test_device_fault_missing_detail_uses_card_level(details):
+    entry = {
+        "fault_type": "CardUnhealthy",
+        "npu_name": "npu-6",
+        "fault_code": "invalid,80E01801,0x80e01801",
+        "fault_level": "RestartBusiness",
+        "fault_time_and_level_map": details,
+    }
+    result = process_device_info(json.dumps({"DeviceInfo": {"DeviceList": {"huawei.com/npu-Fault": [entry]}}}))
+    assert len(result) == 1
+    assert result[0].fault_code == 0x80E01801
+    assert result[0].fault_level == FaultLevel.L3
 
 
-def test_process_manually_separate_npu_mixed_old_new_format():
-    """Mixed Ascend910-N and npu-N format should both parse."""
-    config = "Ascend910-0,npu-3,Ascend910-7"
-    result = process_manually_separate_npu(config)
-    assert result == [0, 3, 7]
+def test_process_dpu_info_skips_subhealth_and_recovers_separate_dpu_like_separate_npu():
+    """SubHealthFault is dropped. SeparateDPU is stored at L6, same as SeparateNPU."""
+    payload = {
+        "DPUInfo": {
+            "DPUList": [
+                {
+                    "HcaName": "hrn5_0",
+                    "EthName": "ens0f0",
+                    "AffectedNPU": [0],
+                    "FaultList": [
+                        {"FaultCode": "21000022", "FaultLevel": "SubHealthFault", "Description": "ub port down"},
+                        {"FaultCode": "21000024", "FaultLevel": "SeparateDPU", "Description": "hca port down"},
+                    ],
+                }
+            ],
+            "NodeEvent": {
+                "NodeName": "motor-worker-114",
+                "FaultList": [
+                    {"FaultCode": "22000026", "FaultLevel": "SeparateDPU", "Description": "dpu card drop"},
+                ],
+            },
+        },
+        "UpdateTime": 1,
+    }
+    result = process_dpu_info(json.dumps(payload))
+    assert [
+        (item.fault_code, item.npu_name, item.origin_fault_level, item.fault_level, item.fault_type) for item in result
+    ] == [
+        (21000024, "Ascend910-0", OriginFaultLevel.SEPARATE_DPU, FaultLevel.L6, HardwareFaultType.CARD_UNHEALTHY),
+        (22000026, "", OriginFaultLevel.SEPARATE_DPU, FaultLevel.L6, HardwareFaultType.CARD_UNHEALTHY),
+    ]
+    assert map_fault_level(OriginFaultLevel.SEPARATE_DPU) == map_fault_level(OriginFaultLevel.SEPARATE_NPU)
+    assert map_fault_level(OriginFaultLevel.SUB_HEALTH_FAULT) == FaultLevel.L1
 
 
-def test_process_manually_separate_npu_ascend_format_still_works():
-    """Old Ascend910-N format must still work."""
-    config = "Ascend910-0,Ascend910-2,Ascend910-5"
-    result = process_manually_separate_npu(config)
-    assert result == [0, 2, 5]
+def test_process_dpu_info_skips_invalid_fault_code_and_keeps_later_faults():
+    """A missing DPU code must not become fault code 0, and must not drop the node event."""
+    payload = {
+        "DPUInfo": {
+            "DPUList": [
+                {
+                    "AffectedNPU": [0],
+                    "FaultList": [
+                        {"FaultCode": "", "FaultLevel": "SeparateDPU"},
+                        {"FaultCode": "0x", "FaultLevel": "SeparateDPU"},
+                        {"FaultCode": "21000024", "FaultLevel": "SeparateDPU"},
+                    ],
+                }
+            ],
+            "NodeEvent": {
+                "FaultList": [{"FaultCode": "0", "FaultLevel": "SeparateDPU"}],
+            },
+        }
+    }
+    result = process_dpu_info(json.dumps(payload))
+    assert [(item.fault_code, item.npu_name, item.fault_type) for item in result] == [
+        (21000024, "Ascend910-0", HardwareFaultType.CARD_UNHEALTHY),
+    ]
+
+
+def test_process_dpu_info_accepts_json_string_fields_and_rejects_scalar_body():
+    """Nested JSON strings are parsed. A scalar DPUInfo is rejected instead of looking healthy."""
+    body = {
+        "DPUList": [
+            {
+                "AffectedNPU": [0],
+                "FaultList": [{"FaultCode": "21000024", "FaultLevel": "SeparateDPU"}],
+            }
+        ],
+        "NodeEvent": {"FaultList": [{"FaultCode": "22000026", "FaultLevel": "SeparateDPU"}]},
+    }
+    encoded = {"DPUInfo": json.dumps(body)}
+    result = process_dpu_info(json.dumps(encoded))
+    assert [(item.fault_code, item.npu_name, item.fault_type) for item in result] == [
+        (21000024, "Ascend910-0", HardwareFaultType.CARD_UNHEALTHY),
+        (22000026, "", HardwareFaultType.CARD_UNHEALTHY),
+    ]
+
+    rejected = process_dpu_info(json.dumps({"DPUInfo": 1, "NodeEventIgnored": True}))
+    assert rejected is None
+    assert process_dpu_info("[") is None
+    assert process_dpu_info("[]") is None
+
+
+def test_process_dpu_info_keeps_node_event_when_one_dpu_item_fails():
+    """One bad DPU list item does not discard a later node-level SeparateDPU."""
+    payload = {
+        "DPUInfo": {
+            "DPUList": ["not-an-object"],
+            "NodeEvent": {
+                "FaultList": json.dumps([{"FaultCode": "22000026", "FaultLevel": "SeparateDPU"}]),
+            },
+        }
+    }
+    result = process_dpu_info(json.dumps(payload))
+    assert [(item.fault_code, item.npu_name, item.fault_level, item.fault_type) for item in result] == [
+        (22000026, "", FaultLevel.L6, HardwareFaultType.CARD_UNHEALTHY),
+    ]
+
+
+def test_process_dpu_info_keeps_snapshot_when_list_shape_is_unparseable():
+    """A present field that is not a list returns None. A missing field is no fault."""
+    object_list = process_dpu_info(
+        json.dumps(
+            {
+                "DPUInfo": {
+                    "DPUList": {
+                        "AffectedNPU": [0],
+                        "FaultList": [{"FaultCode": "21000024", "FaultLevel": "SeparateDPU"}],
+                    }
+                }
+            }
+        )
+    )
+    assert object_list is None
+    truncated_faults = process_dpu_info(
+        json.dumps(
+            {
+                "DPUInfo": {
+                    "DPUList": [{"AffectedNPU": [0], "FaultList": "[{"}],
+                }
+            }
+        )
+    )
+    assert truncated_faults is None
+    scalar_node_event = process_dpu_info(json.dumps({"DPUInfo": {"NodeEvent": 123}}))
+    assert scalar_node_event is None
+    bad_node_faults = process_dpu_info(
+        json.dumps(
+            {
+                "DPUInfo": {
+                    "DPUList": [
+                        {"AffectedNPU": [0], "FaultList": [{"FaultCode": "21000024", "FaultLevel": "SeparateDPU"}]}
+                    ],
+                    "NodeEvent": {"FaultList": {"FaultCode": "22000026", "FaultLevel": "SeparateDPU"}},
+                }
+            }
+        )
+    )
+    assert bad_node_faults is None
+    assert process_dpu_info(json.dumps({"DPUInfo": {"UpdateTime": 1}})) == []
+
+
+def test_process_dpu_info_skips_dpu_list_item_without_a_chip_id():
+    """A DPUList item without one integer chip id is skipped. NodeEvent stays node-level."""
+    payload = {
+        "DPUInfo": {
+            "DPUList": [
+                {"FaultList": [{"FaultCode": "21000024", "FaultLevel": "SeparateDPU"}]},
+                {"AffectedNPU": [], "FaultList": [{"FaultCode": "21000024", "FaultLevel": "SeparateDPU"}]},
+                {
+                    "AffectedNPU": ["Ascend910-0"],
+                    "FaultList": [{"FaultCode": "21000024", "FaultLevel": "SeparateDPU"}],
+                },
+                {"AffectedNPU": [0], "FaultList": [{"FaultCode": "21000024", "FaultLevel": "SeparateDPU"}]},
+            ],
+            "NodeEvent": {
+                "FaultList": [{"FaultCode": "22000026", "FaultLevel": "SeparateDPU"}],
+            },
+        }
+    }
+    result = process_dpu_info(json.dumps(payload))
+    assert [(item.fault_code, item.npu_name, item.fault_level, item.fault_type) for item in result] == [
+        (21000024, "Ascend910-0", FaultLevel.L6, HardwareFaultType.CARD_UNHEALTHY),
+        (22000026, "", FaultLevel.L6, HardwareFaultType.CARD_UNHEALTHY),
+    ]

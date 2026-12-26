@@ -9,6 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 import asyncio
+import copy
 import time
 from contextlib import aclosing
 from dataclasses import dataclass, replace
@@ -25,7 +26,7 @@ from motor.common.utils.net import format_address, is_unspecified_host
 from motor.common.resources.endpoint import WorkloadAction
 from motor.common.resources.dispatch import DispatchPlan
 from motor.common.resources.instance import PDRole
-from motor.config.coordinator import CoordinatorConfig
+from motor.config.coordinator import CoordinatorConfig, EpdConfig
 from motor.coordinator.domain import (
     ScheduledResource,
     SchedulingFacade,
@@ -33,20 +34,54 @@ from motor.coordinator.domain import (
 )
 from motor.coordinator.domain.request_manager import RequestManager
 from motor.coordinator.models.request import RequestInfo, ReqState
+from motor.coordinator.scheduler.runtime.scheduling_obs_metrics import (
+    classify_and_record_kv_attribution,
+    is_cache_load_failure_signal,
+    mark_kv_cache_load_failed,
+)
+from motor.coordinator.render.models import TokenizedRequest
+from motor.coordinator.render.streaming_response import StreamingDerenderProcessor, StreamingRenderSession
+from motor.coordinator.render.vllm_render_client import VLLMRenderClient
+from motor.coordinator.router.token_only import (
+    active_token_only_request,
+    build_token_only_batch,
+    build_response_ready_callbacks,
+    build_streaming_derender_processor,
+    build_streaming_render_session,
+    build_trigger_token_only_decode_request,
+    build_trigger_token_only_prefill_request,
+    finish_token_only_response,
+    gather_generate_responses,
+    is_token_only_unsupported,
+    merge_token_only_streams,
+    require_kv_transfer,
+    run_token_only_or_fallback,
+)
 from motor.coordinator.router.dispatch_session import (
     AttemptContext,
     AttemptState,
     AttemptStopReason,
     PDDispatchSession,
 )
-from motor.coordinator.router.strategies.base import BaseRouter, check_cancel_error
+from motor.coordinator.router.render_execution import (
+    RenderAttemptPlan,
+    RenderExecutionMode,
+    build_render_attempt_plan,
+    can_fallback_to_native,
+    merge_native_completion_responses,
+    merge_native_completion_streams,
+)
+from motor.coordinator.router.epd.rank import dp_rank_headers
+from motor.coordinator.router.strategies.base import BaseRouter, EpdRoutingError, check_cancel_error
 from motor.coordinator.router.strategies.pd_hybrid import PDHybridRouter
 from motor.coordinator.router.rescheduler.rescheduler import (
     Rescheduler,
     RetryRequestPlan,
 )
 from motor.coordinator.router.workload import WorkloadActionHandler
-from motor.coordinator.router.precision_sample.request import inject_logprobs
+from motor.coordinator.metrics.request_lifecycle_metrics import (
+    get_request_lifecycle_metrics,
+)
 from motor.coordinator.router.adapters.completion_to_chat import (
     adapt_completion_nonstream_to_chat,
     is_completion_like_body,
@@ -55,9 +90,14 @@ from motor.coordinator.router.adapters.pd_protocol import (
     ADAPTERS,
     CoordinationMode,
     EngineEndpointMetadata,
+    EngineLegSpec,
+    EnginePhase,
     EngineProtocolError,
     EngineRequest,
+    GenerationConstraint,
+    KVTransferDescriptor,
     LegContext,
+    NATIVE_GENERATE_API,
     PDProtocolAdapter,
     PrefillMetadata,
     VllmProtocolAdapter,
@@ -81,6 +121,10 @@ from motor.coordinator.router.upstream_error import (
 _SGLANG_PROTOCOL_ADAPTER = ADAPTERS["sglang"]
 _TRIGGER_CAPABILITY = DispatchPlan.CONCURRENT_ENGINE_SYNC.value
 _HANDOFF_CAPABILITY = DispatchPlan.PREFILL_HANDOFF_DECODE.value
+
+
+class MissingMessagesPrefillKVError(UpstreamHTTPError):
+    """Missing Messages handoff ticket; terminate without retry or hybrid fallback."""
 
 
 @dataclass(frozen=True)
@@ -128,6 +172,8 @@ class UnifiedPDRouter(BaseRouter):
     for native-engine request mapping.
     """
 
+    _supports_epd_metadata = True
+
     # Background workload-release RPC retry policy.
     _RELEASE_RPC_ATTEMPTS = 3
     _RELEASE_RPC_BACKOFF_BASE_S = 0.05
@@ -159,10 +205,95 @@ class UnifiedPDRouter(BaseRouter):
         self._active_retry_plan: RetryRequestPlan | None = None
         self._hybrid_stream_fallback_attempted = False  # A request is only allowed to fallback once.
         self._pd_uses_trigger: bool | None = None
+        self._render_client: VLLMRenderClient | None = None
+        self._streaming_render_session: StreamingRenderSession | None = None
+        self._messages_prefill_usage: dict[str, int] = {}
         # Task -> its bookkeeping record (dedup key, logging context, computed work item).
         self._release_records: dict[asyncio.Task[bool], _ReleaseTaskRecord] = {}
         # Dedup reverse index: release key -> the single in-flight task for that key.
         self._release_inflight: dict[ReleaseKey, asyncio.Task[bool]] = {}
+
+    def set_render_client(self, render_client: VLLMRenderClient | None) -> None:
+        """Attach the request worker's shared Render/Derender client."""
+        self._render_client = render_client
+
+    async def _do_encode_epd(self, epd_config: EpdConfig, *, prefill: ScheduledResource | None = None) -> None:
+        if await self._pd_cluster_uses_trigger():
+            raise HTTPException(
+                status_code=503,
+                detail="EPD metadata routing requires non-layerwise Handoff P/D instances",
+            )
+        await super()._do_encode_epd(epd_config, prefill=prefill)
+
+    async def _encode_for_attempt(self, attempt: AttemptContext) -> None:
+        prefill = attempt.prefill_resource
+        if self._active_epd_config() is None or prefill is None or self._active_retry_plan is not None:
+            return
+        self._epd_prefill_body = None
+        self._epd_dp_rank = None
+        try:
+            await self.do_encode(prefill=prefill)
+        finally:
+            self.is_meta = False
+
+    def _render_execution_mode(self, attempt: AttemptContext) -> RenderExecutionMode:
+        plan = self._render_attempt_plan(attempt)
+        return plan.mode if plan is not None else RenderExecutionMode.NATIVE_FULL
+
+    def _render_attempt_plan(self, attempt: AttemptContext) -> RenderAttemptPlan | None:
+        if self._epd_prefill_body is not None:
+            # EC metadata is carried by the native request, not token-only Render requests.
+            return None
+        if not attempt.render_plan_resolved:
+            adapter = self._require_adapter_for_attempt(attempt)
+            attempt.render_plan = build_render_attempt_plan(
+                self.req_info,
+                self.config,
+                adapter.engine_type,
+                attempt_seq=attempt.attempt_seq,
+                retry_plan=self._active_retry_plan,
+            )
+            attempt.render_plan_resolved = True
+        return attempt.render_plan
+
+    def _uses_token_only_derender(self, attempt: AttemptContext) -> bool:
+        return self._render_execution_mode(attempt) is RenderExecutionMode.TOKEN_ONLY_DERENDER
+
+    def _inject_render_tokens_into_native_request(
+        self,
+        attempt: AttemptContext,
+        body: dict[str, Any],
+        *,
+        api: str | None = None,
+        tokenized_requests: list[TokenizedRequest] | None = None,
+    ) -> bool:
+        adapter = self._require_adapter_for_attempt(attempt)
+        if self._render_execution_mode(attempt) is not RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE:
+            return False
+        request_api = api if api is not None else self.req_info.effective_entry_api()
+        requests = tokenized_requests
+        if requests is None:
+            plan = self._render_attempt_plan(attempt)
+            requests = plan.tokenized_requests if plan is not None else []
+        if VllmProtocolAdapter.inject_render_prompt_tokens(
+            body,
+            request_api,
+            requests,
+        ):
+            return True
+        raise EngineProtocolError(
+            engine_type=adapter.engine_type,
+            phase="render-native",
+            message=(
+                "failed to inject Render prompt tokens into native request "
+                f"for api={request_api!r} prompt_count={len(requests)}"
+            ),
+        )
+
+    def _get_streaming_render_session(self) -> StreamingRenderSession | None:
+        if self._streaming_render_session is None:
+            self._streaming_render_session = build_streaming_render_session(self.req_info, self._render_client)
+        return self._streaming_render_session
 
     def _capture_prompt_tokens_details(self, body: dict[str, Any]) -> None:
         candidates = [body]
@@ -172,6 +303,8 @@ class UnifiedPDRouter(BaseRouter):
 
         for candidate in candidates:
             usage = candidate.get("usage")
+            if self.req_info.effective_entry_api().strip("/") == "v1/messages" and isinstance(usage, dict):
+                self._capture_messages_prefill_usage(usage)
             if not isinstance(usage, dict) or "prompt_tokens_details" not in usage:
                 continue
             details = usage["prompt_tokens_details"]
@@ -180,8 +313,38 @@ class UnifiedPDRouter(BaseRouter):
             self.req_info.update_prompt_tokens_details(details)
             return
 
+    def _capture_messages_prefill_usage(self, usage: dict[str, Any]) -> None:
+        """Normalize native Messages or Generate cache counts; absent counts stay unknown."""
+        counts = {}
+        details = usage.get("prompt_tokens_details")
+        for native_key, generate_key in (
+            ("cache_read_input_tokens", "cached_tokens"),
+            ("cache_creation_input_tokens", "created_cache_tokens"),
+        ):
+            value = (
+                usage.get(native_key)
+                if native_key in usage
+                else (details.get(generate_key) if isinstance(details, dict) else None)
+            )
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                counts[native_key] = value
+        total = usage.get("prompt_tokens")
+        native_input = usage.get("input_tokens")
+        if isinstance(native_input, int) and not isinstance(native_input, bool) and native_input >= 0:
+            total = native_input + sum(counts.values())
+        if counts and isinstance(total, int) and not isinstance(total, bool) and total >= 0:
+            counts["prompt_tokens"] = total
+        self._messages_prefill_usage = counts
+
     def _record_prefill_complete(self, body: dict[str, Any]) -> None:
         self._capture_prompt_tokens_details(body)
+        usage = body.get("usage") if isinstance(body, dict) else None
+        if not isinstance(usage, dict) and isinstance(body, dict) and isinstance(body.get("payload"), dict):
+            usage = body["payload"].get("usage")
+        details = usage.get("prompt_tokens_details") if isinstance(usage, dict) else None
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        if isinstance(cached, int) and not isinstance(cached, bool):
+            classify_and_record_kv_attribution(self.req_info, usage=usage)
         self.req_info.update_state(ReqState.PREFILL_END)
 
     def _record_bootstrap_prefill_response(
@@ -209,6 +372,8 @@ class UnifiedPDRouter(BaseRouter):
         self._record_prefill_complete(body)
 
     def _merge_prompt_tokens_details(self, body: dict[str, Any]) -> bool:
+        if self.req_info.effective_entry_api().strip("/") == "v1/messages":
+            return self._merge_messages_prefill_usage(body)
         details = self.req_info.prompt_tokens_details
         usage = body.get("usage")
         if not details or not isinstance(usage, dict) or not usage:
@@ -218,8 +383,33 @@ class UnifiedPDRouter(BaseRouter):
         usage["prompt_tokens_details"] = details
         return True
 
+    def _merge_messages_prefill_usage(self, body: dict[str, Any]) -> bool:
+        message = body.get("message") if body.get("type") == "message_start" else body
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not self._messages_prefill_usage or not isinstance(usage, dict) or not usage:
+            return False
+        merged = dict(usage)
+        total = self._messages_prefill_usage.get("prompt_tokens")
+        native_input = usage.get("input_tokens")
+        if total is None and isinstance(native_input, int) and not isinstance(native_input, bool):
+            total = usage["input_tokens"] + sum(
+                usage.get(key, 0) or 0 for key in ("cache_read_input_tokens", "cache_creation_input_tokens")
+            )
+        for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
+            if key in self._messages_prefill_usage:
+                merged[key] = self._messages_prefill_usage[key]
+        if total is not None:
+            merged["input_tokens"] = max(
+                0,
+                total - (merged.get("cache_read_input_tokens") or 0) - (merged.get("cache_creation_input_tokens") or 0),
+            )
+        if merged == usage:
+            return False
+        usage.update(merged)
+        return True
+
     def _merge_prompt_tokens_details_into_stream_chunk(self, chunk: bytes) -> bytes:
-        if not self.req_info.prompt_tokens_details:
+        if not self.req_info.prompt_tokens_details and not self._messages_prefill_usage:
             return chunk
         # Only usage-bearing chunks (typically just the final include_usage chunk) can carry
         # prompt_tokens_details; skip the JSON parse for the vast majority that have no usage.
@@ -286,11 +476,15 @@ class UnifiedPDRouter(BaseRouter):
         return encode_stream_chunk_bytes(chunk, chunk_json) if mutated else chunk
 
     async def handle_request(self) -> Response:
-        await self.do_encode()
-        self.is_meta = False
+        epd_enabled = self._active_epd_config() is not None
+        if not epd_enabled:
+            await self.do_encode()
         uses_trigger = await self._pd_cluster_uses_trigger()
         if uses_trigger:
+            if epd_enabled:
+                await self.do_encode()
             self._ensure_trigger_metaserver()
+        self.is_meta = False
         if self.req_info.req_data.get("stream", False):
             commit_parts = {"decode"} if uses_trigger else {"prefill", "decode"}
             self._stream_commit_controller = StreamCommitController.requiring(commit_parts)
@@ -298,6 +492,7 @@ class UnifiedPDRouter(BaseRouter):
                 self._generate_stream_response(),
                 self._stream_commit_controller,
                 on_first_body_sent=self._mark_stream_body_sent,
+                timeout=self._stream_overall_timeout(),
             )
         return await self._generate_response()
 
@@ -310,7 +505,7 @@ class UnifiedPDRouter(BaseRouter):
         return self.rescheduler.can_resume_after_visible_output(self.req_info.req_data)
 
     def _build_hybrid_fallback_router(self) -> PDHybridRouter:
-        return PDHybridRouter(
+        hybrid = PDHybridRouter(
             self.req_info,
             self.config,
             scheduler=self._scheduler,
@@ -318,6 +513,8 @@ class UnifiedPDRouter(BaseRouter):
             workload_action_handler=self._workload_action_handler,
             sampling_manager=self._sampling_manager,
         )
+        hybrid.set_render_client(self._render_client)
+        return hybrid
 
     async def _hybrid_fallback_feasible(self) -> bool:
         """True when decode pool is exhausted (no unblocked D) but a hybrid candidate exists.
@@ -407,6 +604,7 @@ class UnifiedPDRouter(BaseRouter):
                 req_data=self.req_info.req_data.copy(),
                 attempt_id=fallback_attempt_id,
                 mark_unified_ready=_mark_unified_ready,
+                render_session=self._get_streaming_render_session(),
             )
         ) as fallback_stream:
             async for chunk in fallback_stream:
@@ -450,6 +648,8 @@ class UnifiedPDRouter(BaseRouter):
                 attempt_id=fallback_attempt_id,
                 api=replay_api,
                 is_resume=True,
+                retry_plan=retry_plan,
+                render_session=self._get_streaming_render_session(),
             )
         ) as fallback_stream:
             async for chunk in fallback_stream:
@@ -462,12 +662,20 @@ class UnifiedPDRouter(BaseRouter):
             session = PDDispatchSession(self.req_info.req_id)
 
             async with self._manage_request_context():
+                retry_started_at: float | None = None
                 for attempt_index in range(max_retry):
+                    get_request_lifecycle_metrics().record_attempt("unified_pd")
                     attempt: AttemptContext | None = None
                     cleanup_reason = AttemptStopReason.OTHER
+                    render_session = self._get_streaming_render_session()
+                    if render_session is not None:
+                        render_session.begin_attempt()
+                    render_attempt_visible = False
                     try:
                         self._active_retry_plan = None
                         if attempt_index > 0:
+                            if retry_started_at is None:
+                                retry_started_at = time.perf_counter()
                             self.rescheduler.is_rescheduling = True
                             self.rescheduler.retry_count = attempt_index
                             self._active_retry_plan = self.rescheduler.build_retry_plan(self.req_info.req_data)
@@ -477,6 +685,7 @@ class UnifiedPDRouter(BaseRouter):
                             self._stream_commit_controller.begin_attempt(attempt.attempt_seq)
                         attempt.register_canceller()
                         coordination_mode = self._select_coordination_mode(attempt)
+                        await self._encode_for_attempt(attempt)
                         if attempt_index > 0:
                             self.logger.warning(
                                 "Rescheduling %d/%d: P=[%s], D=[%s]",
@@ -486,8 +695,14 @@ class UnifiedPDRouter(BaseRouter):
                                 self._resource_label(attempt.decode_resource),
                             )
                         attempt.transition(AttemptState.DISPATCHING)
+                        stream_usage: dict[str, Any] | None = None
                         async with aclosing(self._run_stream_attempt(attempt, coordination_mode)) as attempt_stream:
                             async for chunk in attempt_stream:
+                                if isinstance(chunk, (bytes, bytearray)) and b"usage" in chunk:
+                                    chunk_json = parse_stream_chunk_json(chunk, self.logger)
+                                    if isinstance(chunk_json, dict) and isinstance(chunk_json.get("usage"), dict):
+                                        stream_usage = chunk_json["usage"]
+                                render_attempt_visible = True
                                 attempt.transition(AttemptState.FIRST_VISIBLE)
                                 yield chunk
                         await self._release_attempt(attempt, wait=False)
@@ -500,35 +715,77 @@ class UnifiedPDRouter(BaseRouter):
                                 attempt.attempt_seq,
                             )
                         attempt.transition(AttemptState.DONE)
+                        if retry_started_at is not None:
+                            get_request_lifecycle_metrics().record_retry_recovered(
+                                "unified_pd", time.perf_counter() - retry_started_at
+                            )
+                        classify_and_record_kv_attribution(self.req_info, usage=stream_usage)
+                        if render_session is not None:
+                            render_session.finish_attempt(True)
                         self.logger.info(trace_obj.set_end_and_ttft_tpot())
                         return
                     except GeneratorExit:
                         cleanup_reason = AttemptStopReason.CLIENT_DISCONNECT
+                        tracker = getattr(self.req_info, "_lifecycle_tracker", None)
+                        if tracker is not None:
+                            tracker.set_terminal_hint("client_disconnect")
+                        if render_session is not None:
+                            render_session.finish_attempt(render_attempt_visible)
                         raise
                     except (asyncio.CancelledError, Exception) as e:
+                        if render_session is not None:
+                            render_session.finish_attempt(render_attempt_visible)
                         error, retry = await self._process_response_error(
                             attempt,
                             attempt_index,
                             e,
                             allow_retry=self._stream_retry_allowed(),
                         )
+                        if isinstance(error, EpdRoutingError):
+                            raise error
                         if await self._should_use_hybrid_fallback_stream_restart():
+                            fb_start = retry_started_at or time.perf_counter()
+                            get_request_lifecycle_metrics().record_retry("unified_pd", "hybrid_fallback")
                             async with aclosing(
                                 self._run_hybrid_fallback_stream_restart(attempt, attempt_index)
                             ) as fallback_stream:
                                 async for chunk in fallback_stream:
                                     yield chunk
+                            get_request_lifecycle_metrics().record_retry_recovered(
+                                "unified_pd", time.perf_counter() - fb_start
+                            )
                             return
                         if await self._should_use_hybrid_fallback_stream_resume():
+                            fb_start = retry_started_at or time.perf_counter()
+                            get_request_lifecycle_metrics().record_retry("unified_pd", "hybrid_fallback")
                             async with aclosing(
                                 self._run_hybrid_fallback_stream_resume(attempt, attempt_index)
                             ) as fallback_stream:
                                 async for chunk in fallback_stream:
                                     yield chunk
+                            get_request_lifecycle_metrics().record_retry_recovered(
+                                "unified_pd", time.perf_counter() - fb_start
+                            )
                             self.logger.info(trace_obj.set_end_and_ttft_tpot())
                             return
                         if not retry:
+                            if retry_started_at is not None:
+                                get_request_lifecycle_metrics().record_retry_duration(
+                                    "unified_pd", time.perf_counter() - retry_started_at
+                                )
                             raise error
+                        if retry_started_at is None:
+                            retry_started_at = time.perf_counter()
+                        retry_reason = (
+                            "cancelled"
+                            if isinstance(e, asyncio.CancelledError)
+                            else "timeout"
+                            if isinstance(e, (TimeoutError, httpx.TimeoutException))
+                            else "upstream_error"
+                            if isinstance(e, (UpstreamHTTPError, httpx.RequestError))
+                            else "other"
+                        )
+                        get_request_lifecycle_metrics().record_retry("unified_pd", retry_reason)
                     finally:
                         if attempt is not None:
                             attempt.unregister_canceller()
@@ -545,13 +802,18 @@ class UnifiedPDRouter(BaseRouter):
             session = PDDispatchSession(self.req_info.req_id)
 
             async with self._manage_request_context():
+                retry_started_at: float | None = None
                 for attempt_index in range(max_retry):
+                    get_request_lifecycle_metrics().record_attempt("unified_pd")
                     attempt: AttemptContext | None = None
                     try:
                         attempt = await self._create_attempt(session)
                         attempt.register_canceller()
                         coordination_mode = self._select_coordination_mode(attempt)
+                        await self._encode_for_attempt(attempt)
                         if attempt_index > 0:
+                            if retry_started_at is None:
+                                retry_started_at = time.perf_counter()
                             self.rescheduler.retry_count = attempt_index
                             self.logger.warning(
                                 "Rescheduling %d/%d: P=[%s], D=[%s]",
@@ -564,21 +826,54 @@ class UnifiedPDRouter(BaseRouter):
                         body = await self._run_nonstream_attempt(attempt, coordination_mode)
                         attempt.unregister_canceller()
                         attempt.transition(AttemptState.DONE)
+                        if retry_started_at is not None:
+                            get_request_lifecycle_metrics().record_retry_recovered(
+                                "unified_pd", time.perf_counter() - retry_started_at
+                            )
                         self._merge_prompt_tokens_details(body)
+                        classify_and_record_kv_attribution(
+                            self.req_info,
+                            usage=body.get("usage") if isinstance(body, dict) else None,
+                        )
                         if "chat" in self.req_info.effective_entry_api() and is_completion_like_body(body):
                             adapt_completion_nonstream_to_chat(body, req_id=self.req_info.req_id)
                         self._strip_native_internal_fields_from_body(body, attempt)
                         strip_nonstream_response_body_for_client(
                             body,
                             client_return_token_ids=self.req_info.client_expects_token_ids,
+                            preserve_chat_token_id_keys=self._preserve_chat_token_id_keys(attempt.decode_resource),
                         )
                         return JSONResponse(content=body)
                     except (asyncio.CancelledError, Exception) as e:
                         error, retry = await self._process_response_error(attempt, attempt_index, e)
-                        if await self._should_use_hybrid_fallback_nonstream():
-                            return await self._run_hybrid_fallback_nonstream()
-                        if not retry:
+                        if isinstance(error, EpdRoutingError):
                             raise error
+                        if await self._should_use_hybrid_fallback_nonstream():
+                            fb_start = retry_started_at or time.perf_counter()
+                            get_request_lifecycle_metrics().record_retry("unified_pd", "hybrid_fallback")
+                            resp = await self._run_hybrid_fallback_nonstream()
+                            get_request_lifecycle_metrics().record_retry_recovered(
+                                "unified_pd", time.perf_counter() - fb_start
+                            )
+                            return resp
+                        if not retry:
+                            if retry_started_at is not None:
+                                get_request_lifecycle_metrics().record_retry_duration(
+                                    "unified_pd", time.perf_counter() - retry_started_at
+                                )
+                            raise error
+                        if retry_started_at is None:
+                            retry_started_at = time.perf_counter()
+                        retry_reason = (
+                            "cancelled"
+                            if isinstance(e, asyncio.CancelledError)
+                            else "timeout"
+                            if isinstance(e, (TimeoutError, httpx.TimeoutException))
+                            else "upstream_error"
+                            if isinstance(e, (UpstreamHTTPError, httpx.RequestError))
+                            else "other"
+                        )
+                        get_request_lifecycle_metrics().record_retry("unified_pd", retry_reason)
 
         error_message = "Unified PD request ended without response"
         trace_obj.set_trace_prompt(self.req_info.req_data)
@@ -607,12 +902,15 @@ class UnifiedPDRouter(BaseRouter):
         else:
             reason = AttemptStopReason.PEER_FAILED
             reason_str = str(error)
+            mark_kv_cache_load_failed(self.req_info, reason_str)
             retry = allow_retry and attempt_index < max_retry - 1
-            if isinstance(error, HTTPException):
+            if isinstance(error, (HTTPException, MissingMessagesPrefillKVError)):
                 retry = False
             elif isinstance(error, (UpstreamHTTPError, httpx.RequestError)):
                 retry = retry and is_retryable_upstream_error(error)
             label = f"Unified PD exception {attempt_index}/{max_retry}"
+        if not retry:
+            classify_and_record_kv_attribution(self.req_info)
 
         if attempt:
             error_msg = str(
@@ -628,6 +926,11 @@ class UnifiedPDRouter(BaseRouter):
             trace_obj.set_trace_error_message(error_msg)
             self.logger.warning("%s", error_msg)
 
+        if isinstance(error, MissingMessagesPrefillKVError):
+            # Cleanup must finish before bypassing the caller's hybrid fallback.
+            self.req_info.update_state(ReqState.EXCEPTION)
+            raise error
+
         if retry:
             await asyncio.sleep(self.config.exception_config.retry_delay * (2**attempt_index))
         else:
@@ -640,6 +943,8 @@ class UnifiedPDRouter(BaseRouter):
             return AttemptStopReason.PEER_FAILED
         if reason == cancel_error.CLIENT_DISCONNECT:
             return AttemptStopReason.CLIENT_DISCONNECT
+        if reason == cancel_error.INFER_TIMEOUT:
+            return AttemptStopReason.TIMEOUT
         return AttemptStopReason.OTHER
 
     @staticmethod
@@ -649,6 +954,7 @@ class UnifiedPDRouter(BaseRouter):
         return f"{resource.endpoint.ip} {resource.instance.job_name}"
 
     async def _create_attempt(self, session: PDDispatchSession) -> AttemptContext:
+        self._messages_prefill_usage = {}
         attempt_seq = session._attempt_seq + 1
         if await self._pd_cluster_uses_trigger():
             self._ensure_trigger_metaserver()
@@ -669,14 +975,22 @@ class UnifiedPDRouter(BaseRouter):
                 attempt_seq,
                 required_engine_type=str(p_resource.instance.engine_type),
             )
-        except Exception as e:
+        except BaseException as e:
             error_message = (
                 f"Unified PD D allocation failed after P allocated "
-                f"req_id={self.req_info.req_id} attempt={attempt_seq}: {e}"
+                f"req_id={self.req_info.req_id} attempt={attempt_seq}: {e!r}"
             )
             self.req_info.trace_obj.set_trace_error_message(error_message)
             self.logger.warning(error_message)
-            await self._release_attempt_resource(p_resource, attempt_seq, WorkloadAction.RELEASE_TOKENS)
+            self._submit_release_attempt_resource_background(p_resource, attempt_seq, WorkloadAction.RELEASE_TOKENS)
+            try:
+                await self._drain_release_tasks()
+            except asyncio.CancelledError:
+                self.logger.warning(
+                    "Unified PD cancelled while draining P release after D allocation failure req_id=%s attempt=%s",
+                    self.req_info.req_id,
+                    attempt_seq,
+                )
             raise
         return session.new_attempt(p_resource, d_resource, self.config)
 
@@ -760,17 +1074,119 @@ class UnifiedPDRouter(BaseRouter):
     def _bind_trigger_attempt(self, attempt: AttemptContext) -> None:
         self.req_info._trigger_attempt = attempt
 
-    def _trigger_decode_request_for_attempt(self, attempt: AttemptContext) -> tuple[dict[str, Any], str]:
+    async def _trigger_decode_request_for_attempt(
+        self,
+        attempt: AttemptContext,
+        *,
+        prompt_index: int | None = None,
+    ) -> tuple[dict[str, Any], str]:
         adapter = self._require_adapter_for_attempt(attempt)
         if not isinstance(adapter, VllmProtocolAdapter):
             raise RuntimeError(f"Trigger decode requires vLLM adapter, got {adapter.engine_type}")
         req, api = self._base_request_for_attempt(PDRole.ROLE_D)
+        api = api.lstrip("/")
+        plan = self._render_attempt_plan(attempt)
+        prompt = plan.prompts[prompt_index] if plan is not None and prompt_index is not None else None
         context = replace(
             self._native_leg_context(attempt, PDRole.ROLE_D, api),
-            engine_request_id=self.req_info.req_id,
+            engine_request_id=prompt.engine_request_id if prompt is not None else self.req_info.req_id,
         )
         engine_request = adapter.build_trigger_decode_request(req, context, self._trigger_metaserver_url(attempt))
+        self._inject_render_tokens_into_native_request(
+            attempt,
+            engine_request.body,
+            api=api,
+            tokenized_requests=[prompt.tokenized_request] if prompt is not None else None,
+        )
         return engine_request.body, engine_request.api
+
+    def _select_active_token_only_request(
+        self,
+        attempt: AttemptContext,
+        *,
+        allow_streaming: bool = False,
+        require_render_client: bool = True,
+        prompt_index: int | None = None,
+    ) -> TokenizedRequest | None:
+        if require_render_client and self._render_client is None:
+            return None
+        plan = self._render_attempt_plan(attempt)
+        requests = plan.tokenized_requests if plan is not None else []
+        if self.req_info.req_data.get("stream", False) and not allow_streaming:
+            return None
+        return active_token_only_request(requests, prompt_index) if requests else None
+
+    def _tokenized_trigger_decode_request_for_attempt(
+        self,
+        attempt: AttemptContext,
+        *,
+        prompt_index: int | None = None,
+    ) -> EngineRequest | None:
+        stream = bool(self.req_info.req_data.get("stream", False))
+        if not self._uses_token_only_derender(attempt):
+            return None
+        tokenized = self._select_active_token_only_request(
+            attempt,
+            allow_streaming=stream,
+            prompt_index=prompt_index,
+        )
+        if tokenized is None:
+            return None
+        adapter = self._require_adapter_for_attempt(attempt)
+        if not isinstance(adapter, VllmProtocolAdapter):
+            return None
+        plan = self._render_attempt_plan(attempt)
+        context = replace(
+            self._native_leg_context(attempt, PDRole.ROLE_D, self.req_info.entry_api),
+            engine_request_id=(
+                plan.prompts[prompt_index].engine_request_id
+                if plan is not None and prompt_index is not None
+                else self.req_info.req_id
+            ),
+        )
+        return build_trigger_token_only_decode_request(
+            adapter,
+            tokenized,
+            context,
+            self._trigger_metaserver_url(attempt),
+            stream=stream,
+        )
+
+    def _tokenized_trigger_prefill_request(
+        self,
+        attempt: AttemptContext,
+        kv_transfer_params: dict[str, Any],
+        *,
+        prompt_index: int | None = None,
+    ) -> EngineRequest | None:
+        if self._render_execution_mode(attempt) is not RenderExecutionMode.TOKEN_ONLY_DERENDER:
+            return None
+        tokenized = self._select_active_token_only_request(
+            attempt,
+            allow_streaming=True,
+            require_render_client=False,
+            prompt_index=prompt_index,
+        )
+        if tokenized is None:
+            return None
+        adapter = self._require_adapter_for_attempt(attempt)
+        if not isinstance(adapter, VllmProtocolAdapter):
+            return None
+        plan = self._render_attempt_plan(attempt)
+        context = replace(
+            self._native_leg_context(attempt, PDRole.ROLE_P, self.req_info.entry_api),
+            engine_request_id=(
+                plan.prompts[prompt_index].engine_request_id
+                if plan is not None and prompt_index is not None
+                else self.req_info.req_id
+            ),
+        )
+        return build_trigger_token_only_prefill_request(
+            adapter,
+            tokenized,
+            context,
+            kv_transfer_params,
+        )
 
     async def _run_stream_attempt(
         self, attempt: AttemptContext, coordination_mode: CoordinationMode
@@ -789,9 +1205,10 @@ class UnifiedPDRouter(BaseRouter):
     async def _run_bootstrap_stream_attempt(self, attempt: AttemptContext) -> AsyncGenerator[str, None]:
         attempt.transition(AttemptState.ACTIVE)
         p_req, p_api = self._request_for_attempt(attempt, PDRole.ROLE_P)
-        d_req, d_api = self._request_for_attempt(attempt, PDRole.ROLE_D)
         stream_adapter_state = {}
         sampling_state = self._init_sampling_state()
+        d_req, d_api = await self._decode_request_for_attempt(attempt, sampling_state)
+        await self._claim_decode_precision_sample(attempt, d_req, sampling_state, tokenized_decode=None)
         async with (
             self._client_for(attempt.prefill_resource) as p_client,
             self._client_for(attempt.decode_resource) as d_client,
@@ -801,9 +1218,7 @@ class UnifiedPDRouter(BaseRouter):
             async def prefill_task():
                 try:
                     attempt.mark_dispatched(PDRole.ROLE_P.value)
-                    response = await self.forward_request(
-                        p_api, p_req, p_client, self.config.exception_config.first_token_timeout
-                    )
+                    response = await self._forward_prefill(EngineRequest(api=p_api, body=p_req), p_client)
                     attempt.mark_completed(PDRole.ROLE_P.value)
                     self._record_bootstrap_prefill_response(attempt, response)
                     self._stream_commit_controller.mark_ready("prefill", attempt.attempt_seq)
@@ -847,6 +1262,15 @@ class UnifiedPDRouter(BaseRouter):
     ) -> AsyncGenerator[str, None]:
         queue = asyncio.Queue(maxsize=1)
         terminal = asyncio.get_running_loop().create_future()
+        stream_derender = (
+            build_streaming_derender_processor(
+                self.req_info,
+                self._render_client,
+                self._get_streaming_render_session(),
+            )
+            if d_api.strip("/") == NATIVE_GENERATE_API
+            else None
+        )
         self._start_stream_decode_task(
             attempt,
             queue,
@@ -854,6 +1278,16 @@ class UnifiedPDRouter(BaseRouter):
             d_api,
             d_req,
             d_client,
+            first_token_start=attempt.prefill_completed_event,
+            first_token_timeout=max(
+                0.0,
+                self.config.exception_config.decode_first_token_timeout
+                - (
+                    time.perf_counter() - attempt.prefill_completed_at
+                    if attempt.prefill_completed_at is not None
+                    else 0.0
+                ),
+            ),
         )
         async with aclosing(
             self._iter_stream_decode_queue(
@@ -861,6 +1295,7 @@ class UnifiedPDRouter(BaseRouter):
                 queue,
                 terminal,
                 stream_adapter_state,
+                stream_derender=stream_derender,
                 sampling_state=sampling_state,
                 prefill_task=prefill_task,
                 release_prefill_on_stream=release_prefill_on_stream,
@@ -868,6 +1303,11 @@ class UnifiedPDRouter(BaseRouter):
         ) as queue_stream:
             async for chunk in queue_stream:
                 yield chunk
+        if stream_derender is not None:
+            self.logger.info(
+                "token-only generate and derender success request_id=%s prompt_count=1 stream=true",
+                self.req_info.req_id,
+            )
 
     def _start_stream_decode_task(
         self,
@@ -877,18 +1317,28 @@ class UnifiedPDRouter(BaseRouter):
         d_api: str,
         d_req: dict[str, Any],
         d_client,
+        *,
+        first_token_start: asyncio.Event | None = None,
+        first_token_timeout: float | None = None,
     ) -> asyncio.Task:
         d_instance_id = attempt.decode_resource.instance.id
 
         async def decode_task() -> None:
             try:
                 attempt.mark_dispatched(PDRole.ROLE_D.value)
-                async for chunk in self.forward_stream_request(
+                stream = self.forward_stream_request(
                     d_api,
                     d_req,
                     d_client,
                     self.config.exception_config.infer_timeout,
                     on_response_ready=lambda: self._stream_commit_controller.mark_ready("decode", attempt.attempt_seq),
+                )
+                async for chunk in self._iter_with_first_item_timeout(
+                    stream,
+                    first_token_timeout
+                    if first_token_timeout is not None
+                    else self.config.exception_config.decode_first_token_timeout,
+                    start_event=first_token_start,
                 ):
                     if chunk:
                         await queue.put(chunk)
@@ -909,6 +1359,49 @@ class UnifiedPDRouter(BaseRouter):
 
         return attempt.register_decode_task(asyncio.create_task(decode_task()))
 
+    @staticmethod
+    async def _iter_with_first_item_timeout(
+        stream,
+        timeout: float,
+        *,
+        start_event: asyncio.Event | None = None,
+    ) -> AsyncGenerator[bytes, None]:
+        """Apply one absolute deadline to the first complete stream item only."""
+        iterator = aiter(stream)
+        first_item_task = asyncio.create_task(anext(iterator))
+        start_task = None
+        try:
+            if start_event is not None and not start_event.is_set():
+                start_task = asyncio.create_task(start_event.wait())
+                done, _ = await asyncio.wait((first_item_task, start_task), return_when=asyncio.FIRST_COMPLETED)
+                if first_item_task in done:
+                    start_task.cancel()
+                    try:
+                        first_item = first_item_task.result()
+                    except StopAsyncIteration:
+                        return
+                    yield first_item
+                    async for item in iterator:
+                        yield item
+                    return
+
+            try:
+                first_item = await asyncio.wait_for(asyncio.shield(first_item_task), timeout=timeout)
+            except StopAsyncIteration:
+                return
+            yield first_item
+            async for item in iterator:
+                yield item
+        finally:
+            if start_task is not None and not start_task.done():
+                start_task.cancel()
+            if not first_item_task.done():
+                first_item_task.cancel()
+            await asyncio.gather(
+                *(task for task in (start_task, first_item_task) if task is not None),
+                return_exceptions=True,
+            )
+
     async def _iter_stream_decode_queue(
         self,
         attempt: AttemptContext,
@@ -916,6 +1409,7 @@ class UnifiedPDRouter(BaseRouter):
         terminal: asyncio.Future,
         stream_adapter_state: dict,
         *,
+        stream_derender: StreamingDerenderProcessor | None = None,
         sampling_state: dict | None = None,
         prefill_task: asyncio.Task | None = None,
         release_prefill_on_stream: bool = False,
@@ -982,21 +1476,18 @@ class UnifiedPDRouter(BaseRouter):
                         release_prefill_on_stream = False
                     if sampling_state is not None:
                         value = self._collect_logprobs_from_stream_chunk(value, sampling_state)
-                    if self.config.exception_config.reschedule_enabled:
-                        # process_stream_chunk already merges prompt_tokens_details into any usage
-                        # block while it parses, so the standalone merge would only re-parse every
-                        # chunk to find the work already done. Keep the two paths mutually exclusive.
-                        value = self.rescheduler.process_stream_chunk(
-                            value,
-                            stream_adapter_state=stream_adapter_state,
-                        )
-                    else:
-                        value = self._merge_prompt_tokens_details_into_stream_chunk(value)
-                        value = strip_stream_chunk_bytes_for_client(
-                            value,
-                            client_return_token_ids=self.req_info.client_expects_token_ids,
-                        )
-                    value = self._strip_native_internal_fields_from_stream_chunk(value, attempt)
+                    if stream_derender is not None:
+                        value = await stream_derender.process(value)
+                    value = self._process_stream_chunk_for_client(
+                        value,
+                        stream_adapter_state=stream_adapter_state,
+                        rescheduler=(self.rescheduler if self.config.exception_config.reschedule_enabled else None),
+                        usage_merger=self._merge_prompt_tokens_details_into_stream_chunk,
+                        preserve_chat_token_id_keys=self._preserve_chat_token_id_keys(attempt.decode_resource),
+                        internal_filter=lambda chunk: self._strip_native_internal_fields_from_stream_chunk(
+                            chunk, attempt
+                        ),
+                    )
                     yield value
                 elif key == "done":
                     if prefill_task is not None:
@@ -1036,9 +1527,46 @@ class UnifiedPDRouter(BaseRouter):
     async def _run_trigger_stream_attempt(self, attempt: AttemptContext) -> AsyncGenerator[str, None]:
         self._bind_trigger_attempt(attempt)
         attempt.transition(AttemptState.ACTIVE)
-        d_req, d_api = self._trigger_decode_request_for_attempt(attempt)
+        completion_requests = self._tokenized_stream_completion_requests(attempt)
+        if len(completion_requests) > 1:
+            try:
+                async for chunk in self._run_trigger_completion_stream(attempt, completion_requests):
+                    yield chunk
+                return
+            except UpstreamHTTPError as error:
+                native_plan = self._switch_trigger_completion_to_native(attempt, error)
+                if native_plan is None:
+                    raise
+                self.logger.warning(
+                    "vLLM token-only Trigger Completion stream is unsupported; retrying the whole batch with "
+                    "native Decode req_id=%s status_code=%s",
+                    self.req_info.req_id,
+                    error.status_code,
+                )
+                render_session = self._get_streaming_render_session()
+                if render_session is not None:
+                    render_session.rollback_attempt()
+                    render_session.begin_attempt()
+                if self._stream_commit_controller is not None and not self._stream_commit_controller.commit_sealed:
+                    self._stream_commit_controller.begin_attempt(attempt.attempt_seq)
+                async for chunk in self._run_trigger_completion_stream(
+                    attempt,
+                    native_plan.tokenized_requests,
+                ):
+                    yield chunk
+                return
+        plan = self._render_attempt_plan(attempt)
+        prompt_index = 0 if plan is not None and len(plan.prompts) == 1 else None
         stream_adapter_state = {}
         sampling_state = self._init_sampling_state()
+        d_req, d_api = await self._trigger_decode_request_for_attempt(
+            attempt,
+            prompt_index=prompt_index,
+        )
+        tokenized_decode = self._tokenized_trigger_decode_request_for_attempt(attempt, prompt_index=prompt_index)
+        if tokenized_decode is not None:
+            d_req, d_api = tokenized_decode.body, tokenized_decode.api
+        await self._claim_decode_precision_sample(attempt, d_req, sampling_state, tokenized_decode=tokenized_decode)
         async with self._client_for(attempt.decode_resource) as d_client:
             async with aclosing(
                 self._run_stream_decode_phase(
@@ -1053,11 +1581,255 @@ class UnifiedPDRouter(BaseRouter):
                 async for chunk in decode_stream:
                     yield chunk
 
+    @staticmethod
+    def _reset_trigger_legs(attempt: AttemptContext) -> None:
+        attempt.prefill_task = None
+        attempt.decode_task = None
+        attempt.prefill_dispatched = False
+        attempt.prefill_completed = False
+        attempt.prefill_completed_at = None
+        attempt.prefill_completed_event.clear()
+        attempt.decode_dispatched = False
+        attempt.decode_completed = False
+
+    def _switch_trigger_completion_to_native(
+        self,
+        attempt: AttemptContext,
+        error: UpstreamHTTPError,
+    ) -> RenderAttemptPlan | None:
+        plan = self._render_attempt_plan(attempt)
+        if (
+            not is_token_only_unsupported(error)
+            or plan is None
+            or plan.mode is not RenderExecutionMode.TOKEN_ONLY_DERENDER
+            or not can_fallback_to_native(plan)
+        ):
+            return None
+        native_plan = plan.with_mode(
+            self.req_info.req_id,
+            RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE,
+        )
+        attempt.render_plan = native_plan
+        attempt.reset_trigger_prompts()
+        self._reset_trigger_legs(attempt)
+        return native_plan
+
+    async def _build_trigger_completion_requests(
+        self,
+        attempt: AttemptContext,
+        tokenized_requests: list[TokenizedRequest],
+    ) -> list[EngineRequest]:
+        mode = self._render_execution_mode(attempt)
+        if mode is RenderExecutionMode.TOKEN_ONLY_DERENDER:
+            requests = []
+            for index, _ in enumerate(tokenized_requests):
+                tokenized_decode = self._tokenized_trigger_decode_request_for_attempt(
+                    attempt,
+                    prompt_index=index,
+                )
+                if tokenized_decode is None:
+                    raise RuntimeError("Trigger Completion batch requires a tokenized vLLM request")
+                requests.append(tokenized_decode)
+            return requests
+        requests = []
+        for index, _ in enumerate(tokenized_requests):
+            native_body, native_api = await self._trigger_decode_request_for_attempt(attempt, prompt_index=index)
+            requests.append(EngineRequest(api=native_api, body=native_body))
+        return requests
+
+    async def _run_trigger_completion_stream(
+        self,
+        attempt: AttemptContext,
+        tokenized_requests: list[TokenizedRequest],
+    ) -> AsyncGenerator[str, None]:
+        if self._stream_commit_controller is None:
+            raise RuntimeError("Trigger Completion stream requires a commit controller")
+        attempt.trigger_batch_active = True
+        sampling_state = self._init_sampling_state()
+        decode_requests = await self._build_trigger_completion_requests(
+            attempt,
+            tokenized_requests,
+        )
+        sampled_index = 0
+        if await self._claim_precision_sample_tokenized(
+            attempt.decode_resource,
+            [decode_requests[sampled_index]],
+            sampling_state,
+        ):
+            sampling_state["tokenized_sample_index"] = sampled_index
+            sampling_state["info"]["cached_prompt_token_ids"] = list(tokenized_requests[sampled_index].prompt_token_ids)
+        d_instance_id = attempt.decode_resource.instance.id
+        native_decode = self._render_execution_mode(attempt) is RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE
+        if not native_decode and self._render_client is None:
+            raise RuntimeError("Derender client is not configured")
+        try:
+            async with self._client_for(attempt.decode_resource) as d_client:
+                ready_callbacks = build_response_ready_callbacks(
+                    len(decode_requests),
+                    lambda: self._stream_commit_controller.mark_ready("decode", attempt.attempt_seq),
+                )
+                streams = [
+                    self._iter_with_first_item_timeout(
+                        self.forward_stream_request(
+                            request.api,
+                            request.body,
+                            d_client,
+                            self.config.exception_config.infer_timeout,
+                            on_response_ready=ready_callbacks[index],
+                        ),
+                        self.config.exception_config.decode_first_token_timeout,
+                        start_event=attempt.trigger_prompt(index).prefill_completed_event,
+                    )
+                    for index, request in enumerate(decode_requests)
+                ]
+
+                def before_derender(index: int, chunk: bytes) -> bytes:
+                    if index == sampled_index:
+                        return self._collect_logprobs_from_stream_chunk(chunk, sampling_state)
+                    return chunk
+
+                attempt.mark_dispatched(PDRole.ROLE_D.value)
+                if native_decode:
+                    merged_stream = merge_native_completion_streams(
+                        streams,
+                        request_id=self.req_info.req_id,
+                        model=self.req_info.req_data.get("model"),
+                        choices_per_prompt=int(self.req_info.req_data.get("n", 1)),
+                        before_merge=before_derender,
+                    )
+                else:
+                    merged_stream = merge_token_only_streams(
+                        self.req_info,
+                        self._render_client,
+                        streams,
+                        tokenized_requests=tokenized_requests,
+                        session=self._get_streaming_render_session(),
+                        emit_prompt_token_ids=not bool(self.req_info.prompt_token_ids),
+                        before_derender=before_derender,
+                    )
+                pending_chunks = []
+                async for chunk in merged_stream:
+                    pending_chunks.append(chunk)
+                    if not self._stream_commit_controller.ready_to_commit:
+                        continue
+                    for pending in pending_chunks:
+                        pending = self._merge_prompt_tokens_details_into_stream_chunk(pending)
+                        pending = strip_stream_chunk_bytes_for_client(
+                            pending,
+                            client_return_token_ids=self.req_info.client_expects_token_ids,
+                        )
+                        yield self._strip_native_internal_fields_from_stream_chunk(pending, attempt)
+                    pending_chunks.clear()
+                if pending_chunks:
+                    raise RuntimeError("Trigger Completion stream ended before every Decode stream was ready")
+                attempt.mark_completed(PDRole.ROLE_D.value)
+                await self._scheduler.report_cb_event(d_instance_id, "success")
+        finally:
+            attempt.trigger_batch_active = False
+
+        self.req_info.update_state(ReqState.DECODE_END)
+        await self._maybe_submit_sample(attempt, sampling_state)
+
+    async def _run_trigger_completion_batch(
+        self,
+        attempt: AttemptContext,
+        tokenized_requests: list[TokenizedRequest],
+        sampling_state: dict,
+    ) -> dict[str, Any]:
+        generate_responses = []
+        d_instance_id = attempt.decode_resource.instance.id
+        attempt.trigger_batch_active = True
+        mode = self._render_execution_mode(attempt)
+        decode_requests = await self._build_trigger_completion_requests(
+            attempt,
+            tokenized_requests,
+        )
+        try:
+            # A Completion batch is one outer request but contains independent prompts.
+            # One admission must produce one independent sample, so select its first
+            # prompt deterministically and leave every other body untouched.
+            sampled_index = 0
+            if await self._claim_precision_sample_tokenized(
+                attempt.decode_resource,
+                [decode_requests[sampled_index]],
+                sampling_state,
+            ):
+                sampling_state["tokenized_sample_index"] = sampled_index
+                sampling_state["info"]["cached_prompt_token_ids"] = list(
+                    tokenized_requests[sampled_index].prompt_token_ids
+                )
+            async with self._client_for(attempt.decode_resource) as d_client:
+                for index, tokenized_decode in enumerate(decode_requests):
+                    self._reset_trigger_legs(attempt)
+                    attempt.mark_dispatched(PDRole.ROLE_D.value)
+                    response = await self.forward_request(
+                        tokenized_decode.api,
+                        tokenized_decode.body,
+                        d_client,
+                        self.config.exception_config.infer_timeout,
+                    )
+                    attempt.mark_completed(PDRole.ROLE_D.value)
+                    await self._scheduler.report_cb_event(d_instance_id, "success")
+                    generate_responses.append(response.json())
+        finally:
+            attempt.trigger_batch_active = False
+
+        if mode is RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE:
+            body = merge_native_completion_responses(
+                generate_responses,
+                request_id=self.req_info.req_id,
+                choices_per_prompt=int(self.req_info.req_data.get("n", 1)),
+            )
+        else:
+            if self._render_client is None:
+                raise RuntimeError("Derender client is not configured")
+            body = await finish_token_only_response(self._render_client, self.req_info, generate_responses)
+        self.req_info.update_state(ReqState.DECODE_END)
+        sampled_index = sampling_state.get("tokenized_sample_index")
+        if sampled_index is not None:
+            self._collect_logprobs_from_nonstream_body(generate_responses[sampled_index], sampling_state)
+        await self._maybe_submit_sample(attempt, sampling_state)
+        self._strip_logprobs_for_client(body, sampling_state)
+        await self._release_attempt(attempt, wait=False)
+        await self._drain_release_tasks()
+        return body
+
     async def _run_trigger_nonstream_attempt(self, attempt: AttemptContext) -> dict[str, Any]:
         self._bind_trigger_attempt(attempt)
         attempt.transition(AttemptState.ACTIVE)
-        d_req, d_api = self._trigger_decode_request_for_attempt(attempt)
+        tokenized_requests = self._tokenized_completion_batch(attempt)
+        if len(tokenized_requests) > 1:
+            try:
+                return await self._run_trigger_completion_batch(
+                    attempt,
+                    tokenized_requests,
+                    self._init_sampling_state(),
+                )
+            except UpstreamHTTPError as error:
+                native_plan = self._switch_trigger_completion_to_native(attempt, error)
+                if native_plan is None:
+                    raise
+                self.logger.warning(
+                    "vLLM token-only Trigger Completion batch is unsupported; retrying the whole batch with "
+                    "native Decode req_id=%s status_code=%s",
+                    self.req_info.req_id,
+                    error.status_code,
+                )
+                return await self._run_trigger_completion_batch(
+                    attempt,
+                    native_plan.tokenized_requests,
+                    self._init_sampling_state(),
+                )
+
         sampling_state = self._init_sampling_state()
+        plan = self._render_attempt_plan(attempt)
+        prompt_index = 0 if plan is not None and len(plan.prompts) == 1 else None
+        d_req, d_api = await self._trigger_decode_request_for_attempt(
+            attempt,
+            prompt_index=prompt_index,
+        )
+        tokenized_decode = self._tokenized_trigger_decode_request_for_attempt(attempt, prompt_index=prompt_index)
+        await self._claim_decode_precision_sample(attempt, d_req, sampling_state, tokenized_decode=tokenized_decode)
         async with self._client_for(attempt.decode_resource) as d_client:
             return await self._await_nonstream_decode(
                 attempt,
@@ -1065,24 +1837,39 @@ class UnifiedPDRouter(BaseRouter):
                 d_req,
                 d_client,
                 sampling_state=sampling_state,
+                tokenized_decode=tokenized_decode,
             )
 
-    async def handle_metaserver_request(self, kv_transfer_params: dict[str, Any]) -> dict[str, Any]:
+    async def handle_metaserver_request(
+        self,
+        kv_transfer_params: dict[str, Any],
+        *,
+        prompt_index: int | None = None,
+    ) -> dict[str, Any]:
         """Forward Decode's layerwise metaserver callback to a scheduled Prefill instance."""
         t0_metaserver = time.perf_counter()
         attempt = self.req_info._trigger_attempt
         if not isinstance(attempt, AttemptContext):
             raise HTTPException(status_code=404, detail="Trigger attempt not found")
-        async with attempt.trigger_lock:
+        plan = self._render_attempt_plan(attempt)
+        if prompt_index is None and plan is not None and len(plan.prompts) == 1:
+            prompt_index = 0
+        if plan is None and prompt_index is not None:
+            raise HTTPException(status_code=409, detail="Invalid trigger prompt callback")
+        if plan is not None and (prompt_index is None or not 0 <= prompt_index < len(plan.prompts)):
+            raise HTTPException(status_code=409, detail="Invalid trigger prompt callback")
+        prompt = plan.prompts[prompt_index] if plan is not None and prompt_index is not None else None
+        prompt_state = attempt.trigger_prompt(prompt_index)
+        async with prompt_state.lock:
             if self.req_info.is_cancelled:
                 raise HTTPException(status_code=409, detail="Request already cancelled")
             if attempt.state in (AttemptState.STOPPING, AttemptState.STOPPED, AttemptState.DONE):
                 raise HTTPException(status_code=409, detail="Trigger attempt is no longer active")
             if attempt.decode_resource is None:
                 raise HTTPException(status_code=409, detail="Trigger decode resource is missing")
-            if attempt.prefill_completed:
+            if prompt_state.prefill_completed:
                 return {}
-            if attempt.prefill_dispatched:
+            if prompt_state.prefill_dispatched:
                 raise HTTPException(status_code=409, detail="Prefill dispatch did not complete")
 
             adapter = self._require_adapter_for_attempt(attempt)
@@ -1092,15 +1879,17 @@ class UnifiedPDRouter(BaseRouter):
             current_task = asyncio.current_task()
             if current_task is None:
                 raise RuntimeError("Metaserver callback must run in an asyncio task")
-            attempt.register_prefill_task(current_task)
+            prompt_state.prefill_task = current_task
             p_instance_id = None
             try:
                 if attempt.prefill_resource is None:
-                    attempt.prefill_resource = await self._prepare_attempt_resource(
-                        PDRole.ROLE_P,
-                        attempt.attempt_seq,
-                        required_engine_type=str(attempt.decode_resource.instance.engine_type),
-                    )
+                    async with attempt.trigger_lock:
+                        if attempt.prefill_resource is None:
+                            attempt.prefill_resource = await self._prepare_attempt_resource(
+                                PDRole.ROLE_P,
+                                attempt.attempt_seq,
+                                required_engine_type=str(attempt.decode_resource.instance.engine_type),
+                            )
                 if self.req_info.is_cancelled or attempt.state in (
                     AttemptState.STOPPING,
                     AttemptState.STOPPED,
@@ -1111,24 +1900,61 @@ class UnifiedPDRouter(BaseRouter):
                 req, api = self._base_request_for_attempt(PDRole.ROLE_P)
                 context = replace(
                     self._native_leg_context(attempt, PDRole.ROLE_P, api),
-                    engine_request_id=self.req_info.req_id,
+                    engine_request_id=prompt.engine_request_id if prompt is not None else self.req_info.req_id,
                 )
-                engine_request = adapter.build_trigger_prefill_request(req, context, kv_transfer_params)
+                fallback_request = adapter.build_trigger_prefill_request(req, context, kv_transfer_params)
+                self._inject_render_tokens_into_native_request(
+                    attempt,
+                    fallback_request.body,
+                    api=api,
+                    tokenized_requests=[prompt.tokenized_request] if prompt is not None else None,
+                )
+                tokenized_request = self._tokenized_trigger_prefill_request(
+                    attempt,
+                    kv_transfer_params,
+                    prompt_index=prompt_index,
+                )
                 p_instance_id = attempt.prefill_resource.instance.id
                 async with self._client_for(attempt.prefill_resource) as p_client:
+
+                    async def send(request: EngineRequest):
+                        return await self._forward_prefill(request, p_client)
+
+                    def log_fallback(error: UpstreamHTTPError) -> None:
+                        self.logger.warning(
+                            "vLLM token-only Trigger Prefill is unsupported; fallback to native OpenAI Prefill "
+                            "req_id=%s status_code=%s",
+                            self.req_info.req_id,
+                            error.status_code,
+                        )
+
                     attempt.register_canceller()
+                    attempt.prefill_completed = False
+                    attempt.prefill_completed_at = None
+                    attempt.prefill_completed_event.clear()
                     attempt.mark_dispatched(PDRole.ROLE_P.value)
-                    response = await self.forward_request(
-                        engine_request.api,
-                        engine_request.body,
-                        p_client,
-                        self.config.exception_config.first_token_timeout,
+                    prompt_state.mark_dispatched()
+                    response, used_token_only = await run_token_only_or_fallback(
+                        tokenized_request,
+                        fallback_request,
+                        send,
+                        on_unsupported=log_fallback,
+                        allow_fallback=can_fallback_to_native(plan),
                     )
                     attempt.mark_completed(PDRole.ROLE_P.value)
+                    prompt_state.mark_completed()
                     body = response.json()
                     self._record_prefill_complete(body)
+                    if used_token_only:
+                        self.logger.info(
+                            "token-only prefill success request_id=%s prompt_length=%d stream=%s",
+                            self.req_info.req_id,
+                            len(self.req_info.token_ids or []),
+                            str(bool(self.req_info.req_data.get("stream", False))).lower(),
+                        )
                     await self._scheduler.report_cb_event(p_instance_id, "success")
-                    self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
+                    if not attempt.trigger_batch_active:
+                        self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
                     elapsed_ms = (time.perf_counter() - t0_metaserver) * 1000
                     self.logger.info(
                         "Scheduling latency stage=metaserver_request_total elapsed_ms=%.2f role=ROLE_P req_id=%s",
@@ -1153,17 +1979,19 @@ class UnifiedPDRouter(BaseRouter):
                     await self._scheduler.report_cb_event(p_instance_id, "failure")
                 if isinstance(e, UpstreamHTTPError):
                     attempt.mark_completed(PDRole.ROLE_P.value)
+                    prompt_state.mark_completed()
                 await self._stop_attempt(attempt, AttemptStopReason.PEER_FAILED)
                 raise
             finally:
-                if attempt.prefill_task is current_task:
-                    attempt.prefill_task = None
+                if prompt_state.prefill_task is current_task:
+                    prompt_state.prefill_task = None
 
     async def _run_bootstrap_nonstream_attempt(self, attempt: AttemptContext) -> dict[str, Any]:
         attempt.transition(AttemptState.ACTIVE)
         p_req, p_api = self._request_for_attempt(attempt, PDRole.ROLE_P)
-        d_req, d_api = self._request_for_attempt(attempt, PDRole.ROLE_D)
         sampling_state = self._init_sampling_state()
+        d_req, d_api = await self._decode_request_for_attempt(attempt, sampling_state)
+        await self._claim_decode_precision_sample(attempt, d_req, sampling_state, tokenized_decode=None)
         async with (
             self._client_for(attempt.prefill_resource) as p_client,
             self._client_for(attempt.decode_resource) as d_client,
@@ -1173,9 +2001,7 @@ class UnifiedPDRouter(BaseRouter):
             async def prefill_task():
                 try:
                     attempt.mark_dispatched(PDRole.ROLE_P.value)
-                    response = await self.forward_request(
-                        p_api, p_req, p_client, self.config.exception_config.first_token_timeout
-                    )
+                    response = await self._forward_prefill(EngineRequest(api=p_api, body=p_req), p_client)
                     attempt.mark_completed(PDRole.ROLE_P.value)
                     self._record_bootstrap_prefill_response(attempt, response)
                     await self._scheduler.report_cb_event(p_instance_id, "success")
@@ -1207,18 +2033,59 @@ class UnifiedPDRouter(BaseRouter):
         *,
         sampling_state: dict | None = None,
         prefill_task: asyncio.Task | None = None,
+        tokenized_decode: EngineRequest | None = None,
     ) -> dict[str, Any]:
         d_instance_id = attempt.decode_resource.instance.id
 
-        async def decode_task() -> tuple[Any, Any]:
+        async def decode_task() -> tuple[Any, Any, bool, dict[str, Any] | None]:
+            fallback_request = EngineRequest(api=d_api, body=d_req)
+
+            async def send(request: EngineRequest):
+                return await self.forward_request(
+                    request.api,
+                    request.body,
+                    d_client,
+                    self.config.exception_config.infer_timeout,
+                )
+
+            def log_fallback(error: UpstreamHTTPError) -> None:
+                self.logger.warning(
+                    "vLLM token-only Decode is unsupported; fallback to native OpenAI Decode req_id=%s status_code=%s",
+                    self.req_info.req_id,
+                    error.status_code,
+                )
+
+            generate_body: dict[str, Any] | None = None
             try:
                 attempt.mark_dispatched(PDRole.ROLE_D.value)
-                response = await self.forward_request(
-                    d_api, d_req, d_client, self.config.exception_config.infer_timeout
+                response, used_token_only = await run_token_only_or_fallback(
+                    tokenized_decode,
+                    fallback_request,
+                    send,
+                    on_unsupported=log_fallback,
+                    allow_fallback=can_fallback_to_native(self._render_attempt_plan(attempt)),
                 )
+                response_body = response.json()
+                if used_token_only:
+                    # The claimed sampling fields only live on the token-only body;
+                    # keep the raw GenerateResponse for logprob collection.
+                    generate_body = response_body
+                    if self._render_client is None:
+                        raise RuntimeError("Derender client is not configured")
+                    response_body = await finish_token_only_response(
+                        self._render_client,
+                        self.req_info,
+                        [response_body],
+                    )
+                elif sampling_state is not None and sampling_state["enabled"] and tokenized_decode is not None:
+                    # The token-only body claimed the sampling window but the engine
+                    # rejected it; the fallback body carries no injected fields, so
+                    # disable sampling instead of collecting nonexistent logprobs.
+                    sampling_state["enabled"] = False
+                    sampling_state["logprobs_metadata"] = None
                 attempt.mark_completed(PDRole.ROLE_D.value)
                 await self._scheduler.report_cb_event(d_instance_id, "success")
-                return response.json(), None
+                return response_body, None, used_token_only, generate_body
             except asyncio.CancelledError:  # pylint: disable=try-except-raise
                 raise
             except Exception as e:
@@ -1226,7 +2093,7 @@ class UnifiedPDRouter(BaseRouter):
                     attempt.mark_completed(PDRole.ROLE_D.value)
                 if is_cb_reportable_failure(e):
                     await self._scheduler.report_cb_event(d_instance_id, "failure")
-                return None, e
+                return None, e, False, None
 
         d_task = attempt.register_decode_task(asyncio.create_task(decode_task()))
         try:
@@ -1242,7 +2109,7 @@ class UnifiedPDRouter(BaseRouter):
                 if d_task in done:
                     break
 
-            response, error = await d_task
+            response, error, used_token_only, generate_body = await d_task
             if error:
                 await attempt.cancel(repr(error))
                 await self._release_attempt(attempt, wait=False)
@@ -1255,9 +2122,21 @@ class UnifiedPDRouter(BaseRouter):
             self._submit_prefill_release_background(attempt, WorkloadAction.RELEASE_TOKENS)
             self.req_info.update_state(ReqState.DECODE_END)
             if sampling_state is not None:
-                response = self._collect_logprobs_from_nonstream_body(response, sampling_state)
+                if used_token_only and generate_body is not None:
+                    # Token-only path: logprobs live on the raw GenerateResponse, which
+                    # was consumed by Derender; collect from it without replacing the
+                    # client-visible derendered body.
+                    self._collect_logprobs_from_nonstream_body(generate_body, sampling_state)
+                else:
+                    self._collect_logprobs_from_nonstream_body(response, sampling_state)
                 await self._maybe_submit_sample(attempt, sampling_state)
                 self._strip_logprobs_for_client(response, sampling_state)
+            if used_token_only:
+                strip_nonstream_response_body_for_client(
+                    response,
+                    client_return_token_ids=self.req_info.client_expects_token_ids,
+                    preserve_chat_token_id_keys=self._preserve_chat_token_id_keys(attempt.decode_resource),
+                )
             await self._release_attempt(attempt, wait=False)
             await self._drain_release_tasks()
             return response
@@ -1273,8 +2152,40 @@ class UnifiedPDRouter(BaseRouter):
             await self._drain_release_tasks()
             raise
 
+    def _tokenized_handoff_decode_request(
+        self,
+        attempt: AttemptContext,
+        prefill_result: PrefillMetadata,
+        *,
+        allow_streaming: bool = False,
+    ) -> EngineRequest | None:
+        if not self._uses_token_only_derender(attempt):
+            return None
+        tokenized = self._select_active_token_only_request(attempt, allow_streaming=allow_streaming)
+        if tokenized is None:
+            return None
+        adapter = self._require_adapter_for_attempt(attempt)
+        if not isinstance(adapter, VllmProtocolAdapter):
+            return None
+        context = self._native_leg_context(attempt, PDRole.ROLE_D, self.req_info.entry_api)
+        return adapter.build_tokenized_request(
+            tokenized.physical_prompt_token_ids,
+            tokenized.metadata,
+            EngineLegSpec(
+                context=context,
+                phase=EnginePhase.DECODE,
+                generation=GenerationConstraint(stream=allow_streaming),
+                kv_transfer=require_kv_transfer(prefill_result.handoff_ticket, phase=EnginePhase.DECODE),
+            ),
+        )
+
     async def _run_handoff_stream_attempt(self, attempt: AttemptContext) -> AsyncGenerator[str, None]:
         attempt.transition(AttemptState.ACTIVE)
+        completion_requests = self._tokenized_stream_completion_requests(attempt)
+        if completion_requests:
+            async for chunk in self._run_handoff_completion_stream(attempt, completion_requests):
+                yield chunk
+            return
         stream_adapter_state = {}
         sampling_state = self._init_sampling_state()
         async with self._client_for(attempt.prefill_resource) as p_client:
@@ -1287,7 +2198,19 @@ class UnifiedPDRouter(BaseRouter):
             attempt,
         )
         late_decode = await self._ensure_handoff_decode_resource(attempt)
-        d_req, d_api = self._request_for_attempt(attempt, PDRole.ROLE_D, prefill_result=prefill_result)
+        d_req, d_api = await self._decode_request_for_attempt(
+            attempt,
+            sampling_state,
+            prefill_result=prefill_result,
+        )
+        tokenized_decode = self._tokenized_handoff_decode_request(
+            attempt,
+            prefill_result,
+            allow_streaming=True,
+        )
+        if tokenized_decode is not None:
+            d_req, d_api = tokenized_decode.body, tokenized_decode.api
+        await self._claim_decode_precision_sample(attempt, d_req, sampling_state, tokenized_decode=tokenized_decode)
         async with self._client_for(attempt.decode_resource) as d_client:
             if late_decode:
                 # Client is now in the pool; the canceller can bind to it.
@@ -1305,8 +2228,309 @@ class UnifiedPDRouter(BaseRouter):
                 async for chunk in decode_stream:
                     yield chunk
 
+    def _tokenized_stream_completion_requests(self, attempt: AttemptContext) -> list[TokenizedRequest]:
+        plan = self._render_attempt_plan(attempt)
+        if plan is None or self._render_client is None:
+            return []
+        if self.req_info.effective_entry_api().strip("/") != "v1/completions":
+            return []
+        return plan.tokenized_requests
+
+    def _tokenized_completion_batch(self, attempt: AttemptContext) -> list[TokenizedRequest]:
+        plan = self._render_attempt_plan(attempt)
+        requests = plan.tokenized_requests if plan is not None and self._render_client is not None else []
+        if self.req_info.effective_entry_api().strip("/") != "v1/completions":
+            return []
+        if plan is not None and plan.mode is RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE:
+            return requests
+        return requests if len(requests) > 1 else []
+
+    def _build_handoff_batch_requests(
+        self,
+        attempt: AttemptContext,
+        tokenized_requests: list[TokenizedRequest],
+        *,
+        prefill_results: list[PrefillMetadata] | None = None,
+        stream: bool = False,
+    ) -> list[EngineRequest]:
+        adapter = self._require_adapter_for_attempt(attempt)
+        if not isinstance(adapter, VllmProtocolAdapter):
+            return []
+        role = PDRole.ROLE_P if prefill_results is None else PDRole.ROLE_D
+        plan = self._render_attempt_plan(attempt)
+
+        def leg_factory(index: int) -> EngineLegSpec:
+            context = replace(
+                self._native_leg_context(attempt, role, self.req_info.entry_api),
+                engine_request_id=plan.prompts[index].engine_request_id,
+            )
+            if prefill_results is None:
+                return EngineLegSpec(
+                    context=context,
+                    phase=EnginePhase.PREFILL,
+                    generation=GenerationConstraint(max_tokens=1, min_tokens=1),
+                    kv_transfer=KVTransferDescriptor(
+                        {
+                            "do_remote_decode": True,
+                            "do_remote_prefill": False,
+                        }
+                    ),
+                )
+            ticket = prefill_results[index].handoff_ticket
+            return EngineLegSpec(
+                context=context,
+                phase=EnginePhase.DECODE,
+                generation=GenerationConstraint(stream=stream),
+                kv_transfer=require_kv_transfer(ticket, phase=EnginePhase.DECODE),
+            )
+
+        if (
+            prefill_results is not None
+            and self._render_execution_mode(attempt) is RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE
+        ):
+            requests = []
+            for index, tokenized in enumerate(tokenized_requests):
+                request, api = self._base_request_for_attempt(PDRole.ROLE_D)
+                context = leg_factory(index).context
+                engine_request = adapter.build_decode_request(request, context, prefill_results[index])
+                self._inject_render_tokens_into_native_request(
+                    attempt,
+                    engine_request.body,
+                    api=api,
+                    tokenized_requests=[tokenized],
+                )
+                requests.append(engine_request)
+            return requests
+        return build_token_only_batch(adapter, tokenized_requests, leg_factory)
+
+    async def _run_handoff_completion_batch(
+        self,
+        attempt: AttemptContext,
+        tokenized_requests: list[TokenizedRequest],
+        sampling_state: dict,
+    ) -> dict[str, Any]:
+        adapter = self._require_adapter_for_attempt(attempt)
+        prefill_requests = self._build_handoff_batch_requests(attempt, tokenized_requests)
+        p_instance_id = attempt.prefill_resource.instance.id
+        async with self._client_for(attempt.prefill_resource) as p_client:
+
+            async def send_prefill(request: EngineRequest) -> dict[str, Any]:
+                response = await self._forward_prefill(request, p_client)
+                return response.json()
+
+            attempt.mark_dispatched(PDRole.ROLE_P.value)
+            prefill_bodies = await gather_generate_responses(prefill_requests, send_prefill)
+            prefill_results = [adapter.parse_prefill_response(body) for body in prefill_bodies]
+            attempt.mark_completed(PDRole.ROLE_P.value)
+            await self._scheduler.report_cb_event(p_instance_id, "success")
+
+        self._submit_release_attempt_resource_background(
+            attempt.prefill_resource,
+            attempt.attempt_seq,
+            WorkloadAction.RELEASE_TOKENS,
+            attempt,
+        )
+        late_decode = await self._ensure_handoff_decode_resource(attempt)
+        decode_requests = self._build_handoff_batch_requests(
+            attempt,
+            tokenized_requests,
+            prefill_results=prefill_results,
+        )
+        # A Completion batch is one outer request but contains independent prompts.
+        # One admission must produce one independent sample, so select its first
+        # prompt deterministically and leave every other body untouched.
+        sampled_index = 0
+        if await self._claim_precision_sample_tokenized(
+            attempt.decode_resource,
+            [decode_requests[sampled_index]],
+            sampling_state,
+        ):
+            sampling_state["tokenized_sample_index"] = sampled_index
+            sampling_state["info"]["cached_prompt_token_ids"] = list(tokenized_requests[sampled_index].prompt_token_ids)
+        d_instance_id = attempt.decode_resource.instance.id
+        async with self._client_for(attempt.decode_resource) as d_client:
+            if late_decode:
+                attempt.register_decode_canceller()
+
+            async def send_decode(request: EngineRequest) -> dict[str, Any]:
+                response = await self.forward_request(
+                    request.api,
+                    request.body,
+                    d_client,
+                    self.config.exception_config.infer_timeout,
+                )
+                return response.json()
+
+            attempt.mark_dispatched(PDRole.ROLE_D.value)
+            generate_responses = await gather_generate_responses(decode_requests, send_decode)
+            attempt.mark_completed(PDRole.ROLE_D.value)
+            await self._scheduler.report_cb_event(d_instance_id, "success")
+
+        if self._render_execution_mode(attempt) is RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE:
+            body = merge_native_completion_responses(
+                generate_responses,
+                request_id=self.req_info.req_id,
+                choices_per_prompt=int(self.req_info.req_data.get("n", 1)),
+            )
+        else:
+            if self._render_client is None:
+                raise RuntimeError("Derender client is not configured")
+            body = await finish_token_only_response(self._render_client, self.req_info, generate_responses)
+        self.req_info.update_state(ReqState.DECODE_END)
+        sampled_index = sampling_state.get("tokenized_sample_index")
+        if sampled_index is not None:
+            self._collect_logprobs_from_nonstream_body(generate_responses[sampled_index], sampling_state)
+        await self._maybe_submit_sample(attempt, sampling_state)
+        self._strip_logprobs_for_client(body, sampling_state)
+        await self._release_attempt(attempt, wait=False)
+        await self._drain_release_tasks()
+        return body
+
+    async def _run_handoff_completion_stream(
+        self,
+        attempt: AttemptContext,
+        tokenized_requests: list[TokenizedRequest],
+    ) -> AsyncGenerator[str, None]:
+        adapter = self._require_adapter_for_attempt(attempt)
+        sampling_state = self._init_sampling_state()
+        prefill_requests = self._build_handoff_batch_requests(attempt, tokenized_requests)
+        p_instance_id = attempt.prefill_resource.instance.id
+        async with self._client_for(attempt.prefill_resource) as p_client:
+
+            async def send_prefill(request: EngineRequest) -> tuple[dict[str, Any], float]:
+                response = await self._forward_prefill(request, p_client)
+                return response.json(), time.perf_counter()
+
+            attempt.mark_dispatched(PDRole.ROLE_P.value)
+            timed_prefill_bodies = await gather_generate_responses(prefill_requests, send_prefill)
+            prefill_bodies = [body for body, _ in timed_prefill_bodies]
+            prefill_completed_at = [completed_at for _, completed_at in timed_prefill_bodies]
+            prefill_results = [adapter.parse_prefill_response(body) for body in prefill_bodies]
+            if len(prefill_results) == 1 and prefill_results[0].usage is not None:
+                self._capture_prompt_tokens_details({"usage": prefill_results[0].usage})
+            self.req_info.update_state(ReqState.PREFILL_END)
+            if self._stream_commit_controller is not None:
+                self._stream_commit_controller.mark_ready("prefill", attempt.attempt_seq)
+            attempt.mark_completed(PDRole.ROLE_P.value)
+            await self._scheduler.report_cb_event(p_instance_id, "success")
+
+        self._submit_release_attempt_resource_background(
+            attempt.prefill_resource,
+            attempt.attempt_seq,
+            WorkloadAction.RELEASE_TOKENS,
+            attempt,
+        )
+        late_decode = await self._ensure_handoff_decode_resource(attempt)
+        decode_requests = self._build_handoff_batch_requests(
+            attempt,
+            tokenized_requests,
+            prefill_results=prefill_results,
+            stream=True,
+        )
+        sampled_index = 0
+        if await self._claim_precision_sample_tokenized(
+            attempt.decode_resource,
+            [decode_requests[sampled_index]],
+            sampling_state,
+        ):
+            sampling_state["tokenized_sample_index"] = sampled_index
+            sampling_state["info"]["cached_prompt_token_ids"] = list(tokenized_requests[sampled_index].prompt_token_ids)
+        d_instance_id = attempt.decode_resource.instance.id
+        stream_adapter_state: dict[str, Any] = {}
+        native_decode = self._render_execution_mode(attempt) is RenderExecutionMode.RENDER_PREFILL_NATIVE_DECODE
+        if not native_decode and self._render_client is None:
+            raise RuntimeError("Derender client is not configured")
+        async with self._client_for(attempt.decode_resource) as d_client:
+            if late_decode:
+                attempt.register_decode_canceller()
+            ready_callbacks = build_response_ready_callbacks(
+                len(decode_requests),
+                lambda: self._stream_commit_controller.mark_ready("decode", attempt.attempt_seq),
+            )
+            streams = [
+                self._iter_with_first_item_timeout(
+                    self.forward_stream_request(
+                        request.api,
+                        request.body,
+                        d_client,
+                        self.config.exception_config.infer_timeout,
+                        on_response_ready=ready_callbacks[index],
+                    ),
+                    max(
+                        0.0,
+                        self.config.exception_config.decode_first_token_timeout
+                        - (time.perf_counter() - prefill_completed_at[index]),
+                    ),
+                )
+                for index, request in enumerate(decode_requests)
+            ]
+
+            def before_derender(index: int, chunk: bytes) -> bytes:
+                if index == sampled_index:
+                    return self._collect_logprobs_from_stream_chunk(chunk, sampling_state)
+                return chunk
+
+            attempt.mark_dispatched(PDRole.ROLE_D.value)
+            if native_decode:
+                merged_stream = merge_native_completion_streams(
+                    streams,
+                    request_id=self.req_info.req_id,
+                    model=self.req_info.req_data.get("model"),
+                    choices_per_prompt=int(self.req_info.req_data.get("n", 1)),
+                    before_merge=before_derender,
+                )
+            else:
+                merged_stream = merge_token_only_streams(
+                    self.req_info,
+                    self._render_client,
+                    streams,
+                    tokenized_requests=tokenized_requests,
+                    session=self._get_streaming_render_session(),
+                    emit_prompt_token_ids=not bool(self.req_info.prompt_token_ids),
+                    before_derender=before_derender,
+                )
+            async for chunk in merged_stream:
+                if self.config.exception_config.reschedule_enabled and len(tokenized_requests) == 1:
+                    chunk = self.rescheduler.process_stream_chunk(
+                        chunk,
+                        stream_adapter_state=stream_adapter_state,
+                    )
+                else:
+                    chunk = self._merge_prompt_tokens_details_into_stream_chunk(chunk)
+                    chunk = strip_stream_chunk_bytes_for_client(
+                        chunk,
+                        client_return_token_ids=self.req_info.client_expects_token_ids,
+                    )
+                yield self._strip_native_internal_fields_from_stream_chunk(chunk, attempt)
+            attempt.mark_completed(PDRole.ROLE_D.value)
+            await self._scheduler.report_cb_event(d_instance_id, "success")
+
+        self.req_info.update_state(ReqState.DECODE_END)
+        await self._maybe_submit_sample(attempt, sampling_state)
+
     async def _run_handoff_nonstream_attempt(self, attempt: AttemptContext) -> dict[str, Any]:
         attempt.transition(AttemptState.ACTIVE)
+        tokenized_requests = self._tokenized_completion_batch(attempt)
+        if tokenized_requests:
+            try:
+                return await self._run_handoff_completion_batch(
+                    attempt,
+                    tokenized_requests,
+                    self._init_sampling_state(),
+                )
+            except UpstreamHTTPError as error:
+                if not is_token_only_unsupported(error) or not can_fallback_to_native(
+                    self._render_attempt_plan(attempt)
+                ):
+                    raise
+                self.logger.warning(
+                    "vLLM token-only Completion batch is unsupported; fallback to native OpenAI request "
+                    "req_id=%s status_code=%s",
+                    self.req_info.req_id,
+                    error.status_code,
+                )
+                self.req_info.tokenized_requests = []
+
         sampling_state = self._init_sampling_state()
         async with self._client_for(attempt.prefill_resource) as p_client:
             prefill_result = await self._await_handoff_prefill(attempt, p_client)
@@ -1318,12 +2542,25 @@ class UnifiedPDRouter(BaseRouter):
             attempt,
         )
         late_decode = await self._ensure_handoff_decode_resource(attempt)
-        d_req, d_api = self._request_for_attempt(attempt, PDRole.ROLE_D, prefill_result=prefill_result)
+        d_req, d_api = await self._decode_request_for_attempt(
+            attempt,
+            sampling_state,
+            prefill_result=prefill_result,
+        )
+        tokenized_decode = self._tokenized_handoff_decode_request(attempt, prefill_result)
+        await self._claim_decode_precision_sample(attempt, d_req, sampling_state, tokenized_decode=tokenized_decode)
         async with self._client_for(attempt.decode_resource) as d_client:
             if late_decode:
                 # Client is now in the pool; the canceller can bind to it.
                 attempt.register_decode_canceller()
-            return await self._await_nonstream_decode(attempt, d_api, d_req, d_client, sampling_state=sampling_state)
+            return await self._await_nonstream_decode(
+                attempt,
+                d_api,
+                d_req,
+                d_client,
+                sampling_state=sampling_state,
+                tokenized_decode=tokenized_decode,
+            )
 
     async def _ensure_handoff_decode_resource(self, attempt: AttemptContext) -> bool:
         """Lazily allocate the decode leg for a handoff attempt.
@@ -1382,6 +2619,8 @@ class UnifiedPDRouter(BaseRouter):
             except asyncio.CancelledError:  # pylint: disable=try-except-raise
                 raise
             except Exception as e:
+                if is_cache_load_failure_signal(e):
+                    classify_and_record_kv_attribution(self.req_info, cache_load_failed=True)
                 if is_cb_reportable_failure(e):
                     await self._scheduler.report_cb_event(p_instance_id, "failure")
                 raise
@@ -1407,9 +2646,95 @@ class UnifiedPDRouter(BaseRouter):
             prefill_metadata=prefill_result,
         )
 
+    def _tokenized_handoff_prefill_request(self, attempt: AttemptContext) -> EngineRequest | None:
+        if self._render_execution_mode(attempt) is RenderExecutionMode.NATIVE_FULL:
+            return None
+        tokenized_request = self._select_active_token_only_request(
+            attempt,
+            allow_streaming=True,
+            require_render_client=False,
+        )
+        if tokenized_request is None:
+            return None
+        adapter = self._require_adapter_for_attempt(attempt)
+        if not isinstance(adapter, VllmProtocolAdapter):
+            return None
+        context = self._native_leg_context(attempt, PDRole.ROLE_P, self.req_info.entry_api)
+        return adapter.build_tokenized_request(
+            tokenized_request.physical_prompt_token_ids,
+            tokenized_request.metadata,
+            EngineLegSpec(
+                context=context,
+                phase=EnginePhase.PREFILL,
+                generation=GenerationConstraint(max_tokens=1, min_tokens=1),
+                kv_transfer=KVTransferDescriptor(
+                    {
+                        "do_remote_decode": True,
+                        "do_remote_prefill": False,
+                    }
+                ),
+            ),
+        )
+
+    async def _decode_request_for_attempt(
+        self,
+        attempt: AttemptContext,
+        sampling_state: dict,
+        *,
+        prefill_result: PrefillMetadata | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        req, api = self._base_request_for_attempt(PDRole.ROLE_D)
+        adapter = self._require_adapter_for_attempt(attempt)
+        return self._native_request_for_attempt(
+            attempt,
+            PDRole.ROLE_D,
+            adapter=adapter,
+            req=req,
+            api=api,
+            prefill_metadata=prefill_result,
+        )
+
+    async def _claim_decode_precision_sample(
+        self,
+        attempt: AttemptContext,
+        d_req: dict[str, Any],
+        sampling_state: dict,
+        *,
+        tokenized_decode: EngineRequest | None,
+    ) -> None:
+        """Claim D-instance admission against the decode body actually dispatched.
+
+        Token-only decode bypasses the OpenAI-shaped body, so when a tokenized
+        request exists the claim injects into its body instead of the fallback
+        ``d_req``; otherwise the engine would run without logprobs while the exit
+        path collects them (空采).
+        """
+        if tokenized_decode is not None:
+            await self._claim_precision_sample_tokenized(attempt.decode_resource, [tokenized_decode], sampling_state)
+        else:
+            await self._claim_precision_sample(attempt.decode_resource, d_req, sampling_state)
+
+    @staticmethod
+    def _select_attempt_body(
+        original: dict[str, Any],
+        epd_body: dict[str, Any] | None,
+        role: PDRole,
+        replay: bool,
+    ) -> dict[str, Any]:
+        if epd_body is not None and role == PDRole.ROLE_P and not replay:
+            return copy.deepcopy(epd_body)
+        request = original.copy() if epd_body is None else copy.deepcopy(original)
+        request.pop("ec_transfer_params", None)
+        return request
+
     def _base_request_for_attempt(self, role: PDRole) -> tuple[dict[str, Any], str]:
         api = self.req_info.entry_api
-        req = self.req_info.req_data.copy()
+        req = self._select_attempt_body(
+            self.req_info.req_data,
+            getattr(self, "_epd_prefill_body", None),
+            role,
+            self._active_retry_plan is not None,
+        )
         stream = self.req_info.req_data.get("stream", False)
         if stream and self.config.exception_config.reschedule_enabled:
             req["return_token_ids"] = True
@@ -1419,13 +2744,33 @@ class UnifiedPDRouter(BaseRouter):
                     self._active_retry_plan,
                     prefill=role == PDRole.ROLE_P,
                 )
-        if (
-            role == PDRole.ROLE_D
-            and self.config.precision_detection_config.precision_check_enabled
-            and self._sampling_manager is not None
-        ):
-            inject_logprobs(req, self.config.precision_detection_config, req_id=self.req_info.req_id)
         return req, api
+
+    def _pin_sglang_prefill_dp(self, adapter: PDProtocolAdapter, attempt: AttemptContext, req: dict[str, Any]) -> None:
+        """Send an SGLang prefill to the DP that holds the matched prefix.
+
+        One HTTP endpoint fronts every engine DP. ``routed_dp_rank`` is honored
+        before round-robin. vLLM builds its own body and never reads this field.
+        """
+        if getattr(adapter, "engine_type", None) != "sglang":
+            return
+        resource = attempt.prefill_resource
+        if resource is None or resource.instance is None or resource.endpoint is None:
+            return
+        ranks = getattr(self.req_info, "kv_routed_dp_rank", None)
+        if not isinstance(ranks, dict):
+            return
+        rank = ranks.get((resource.instance.id, resource.endpoint.id))
+        if not isinstance(rank, int) or isinstance(rank, bool) or rank < 0:
+            return
+        req["routed_dp_rank"] = rank
+        self.logger.info(
+            "sglang prefill routed_dp_rank=%s instance=%s endpoint=%s req_id=%s",
+            rank,
+            resource.instance.id,
+            resource.endpoint.id,
+            self.req_info.req_id,
+        )
 
     def _native_request_for_attempt(
         self,
@@ -1439,9 +2784,12 @@ class UnifiedPDRouter(BaseRouter):
     ) -> tuple[dict[str, Any], str]:
         context = self._native_leg_context(attempt, role, api)
         if role == PDRole.ROLE_P:
+            self._pin_sglang_prefill_dp(adapter, attempt, req)
             engine_request = adapter.build_prefill_request(req, context)
         else:
             engine_request = adapter.build_decode_request(req, context, prefill_metadata)
+        if isinstance(adapter, VllmProtocolAdapter):
+            self._inject_render_tokens_into_native_request(attempt, engine_request.body)
         return engine_request.body, engine_request.api
 
     @staticmethod
@@ -1469,19 +2817,41 @@ class UnifiedPDRouter(BaseRouter):
             bootstrap_port=endpoint.bootstrap_port,
         )
 
+    async def _forward_prefill(self, request: EngineRequest, client: httpx.AsyncClient) -> httpx.Response:
+        rank = self._epd_dp_rank if self._active_retry_plan is None else None
+        headers = dp_rank_headers(rank)
+        args = {"extra_headers": headers} if headers else {}
+        return await self.forward_request(
+            request.api, request.body, client, self.config.exception_config.first_token_timeout, **args
+        )
+
     async def _request_prefill_result(
         self,
         attempt: AttemptContext,
         p_client,
     ) -> PrefillMetadata:
+        tokenized_request = self._tokenized_handoff_prefill_request(attempt)
         p_req, p_api = self._request_for_attempt(attempt, PDRole.ROLE_P)
+        fallback_request = EngineRequest(api=p_api, body=p_req)
+
+        async def send(request: EngineRequest):
+            return await self._forward_prefill(request, p_client)
+
+        def log_fallback(error: UpstreamHTTPError) -> None:
+            self.logger.warning(
+                "vLLM token-only Prefill is unsupported; fallback to native OpenAI Prefill req_id=%s status_code=%s",
+                self.req_info.req_id,
+                error.status_code,
+            )
+
         attempt.mark_dispatched(PDRole.ROLE_P.value)
         try:
-            response = await self.forward_request(
-                p_api,
-                p_req,
-                p_client,
-                self.config.exception_config.first_token_timeout,
+            response, used_token_only = await run_token_only_or_fallback(
+                tokenized_request,
+                fallback_request,
+                send,
+                on_unsupported=log_fallback,
+                allow_fallback=can_fallback_to_native(self._render_attempt_plan(attempt)),
             )
         except UpstreamHTTPError:
             attempt.mark_completed(PDRole.ROLE_P.value)
@@ -1492,14 +2862,28 @@ class UnifiedPDRouter(BaseRouter):
         try:
             prefill_metadata = adapter.parse_prefill_response(response_body)
         except EngineProtocolError as error:
-            raise UpstreamHTTPError(
+            error_type = UpstreamHTTPError
+            if (
+                self.req_info.effective_entry_api().strip("/") == "v1/messages"
+                and response_body.get("kv_transfer_params") is None
+            ):
+                error_type = MissingMessagesPrefillKVError
+            raise error_type(
                 status_code=502,
                 body=str(error).encode("utf-8"),
                 headers={"content-type": "text/plain; charset=utf-8"},
                 phase="prefill",
+                synthesized=True,
             ) from error
         if prefill_metadata.usage is not None:
             self._capture_prompt_tokens_details({"usage": prefill_metadata.usage})
+        if used_token_only:
+            self.logger.info(
+                "token-only prefill success request_id=%s prompt_length=%d stream=%s",
+                self.req_info.req_id,
+                len(self.req_info.token_ids or []),
+                str(bool(self.req_info.req_data.get("stream", False))).lower(),
+            )
         self.req_info.update_state(ReqState.PREFILL_END)
         if self._stream_commit_controller is not None:
             self._stream_commit_controller.mark_ready("prefill", attempt.attempt_seq)
@@ -1574,12 +2958,29 @@ class UnifiedPDRouter(BaseRouter):
                 raise HTTPException(status_code=503, detail=error_message)
             raise RuntimeError(error_message)
         ins, endpoint, workload = result
-        if not await self._request_manager.add_req_attempt_workload(
-            self.req_info.req_id,
-            attempt_seq,
-            role,
-            workload,
-        ):
+        try:
+            recorded = await self._request_manager.add_req_attempt_workload(
+                self.req_info.req_id,
+                attempt_seq,
+                role,
+                workload,
+                instance_id=ins.id,
+                endpoint_id=endpoint.id,
+            )
+        except BaseException as e:
+            self.logger.error(
+                "Workload bookkeeping interrupted after allocation; rolling back "
+                "req_id=%s attempt_seq=%s role=%s instance_id=%s endpoint_id=%s error=%r",
+                self.req_info.req_id,
+                attempt_seq,
+                role,
+                ins.id,
+                endpoint.id,
+                e,
+            )
+            await self._rollback_allocated_workload(ins, endpoint, role, workload)
+            raise
+        if not recorded:
             await self._rollback_allocated_workload(ins, endpoint, role, workload)
             raise RuntimeError(
                 f"Request {self.req_info.req_id} already allocated for attempt {attempt_seq} role {role}"
@@ -1604,6 +3005,10 @@ class UnifiedPDRouter(BaseRouter):
                 attempt,
                 wait=wait,
             )
+
+    async def _drain_pending_releases(self) -> None:
+        """Unified PD runs releases as background tasks; settle them before residual reclaim."""
+        await self._drain_release_tasks()
 
     def _submit_prefill_release_background(self, attempt: AttemptContext, action: WorkloadAction) -> None:
         if attempt.prefill_resource is None:
@@ -1720,14 +3125,15 @@ class UnifiedPDRouter(BaseRouter):
                 record.item = item
             ok = await self._send_release_work_item(item)
             if ok:
-                # Scheduler ACKed the release: drop the worker-side ledger record that
-                # compute_and_update intentionally retained for failure recomputation.
+                # Mark released BEFORE finalize: this is the atomic commit point, so a
+                # finalize_release failure below can't reopen the window for a later re-enqueue
+                # to resend (and double-subtract) the same delta.
+                if item.attempt is not None:
+                    self._mark_released(item.attempt, item.role, item.action)
                 try:
                     await self._workload_action_handler.finalize_release(self.req_info.req_id, item.role, attempt_seq)
                 except Exception as exc:
-                    # The scheduler already applied the release; a finalize failure only leaves
-                    # a stale local record (a later re-release is deduped by operation_id).
-                    # Log it but do not turn the ACKed release into a failure/retry.
+                    # Scheduler already applied the release; keep the ACK as success regardless.
                     self.logger.warning(
                         "finalize_release failed after scheduler ACK req_id=%s attempt_seq=%s action=%s: %s",
                         self.req_info.req_id,
@@ -1735,12 +3141,6 @@ class UnifiedPDRouter(BaseRouter):
                         action.value,
                         exc,
                     )
-                else:
-                    # Mark released only after the local record is gone: a finalize failure
-                    # leaves the release unmarked, so a later re-enqueue can recompute the
-                    # delta and finalize again instead of skipping as already-released.
-                    if item.attempt is not None:
-                        self._mark_released(item.attempt, item.role, item.action)
             return ok
         except Exception as exc:
             self._log_release_task_result_error(None, "raised", exc, context=task_context)
@@ -1770,9 +3170,8 @@ class UnifiedPDRouter(BaseRouter):
             req_id=self.req_info.req_id,
             workload_action=action,
             workload_change=workload_change,
-            # Deterministic id keyed on (request, attempt, endpoint, action): stable across the
-            # retries in _send_release_work_item, so a release whose ACK was lost is de-duplicated by
-            # the scheduler instead of applied twice (which would drive the load ledger negative).
+            # Deterministic id for log/trace correlation across retries only -- the CAS release
+            # path does not dedup on it (see _mark_released in _release_attempt_resource_task).
             operation_id=(
                 f"{self.req_info.req_id}:a{attempt_seq}:{resource.instance.id}:{resource.endpoint.id}:{action.value}"
             ),
@@ -1822,10 +3221,18 @@ class UnifiedPDRouter(BaseRouter):
     async def _send_release_work_item(self, item: ReleaseWorkItem) -> bool:
         start = time.perf_counter()
         attempts = self._RELEASE_RPC_ATTEMPTS
+        last_timeout = False
+        retries_done = 0
         for retry in range(attempts):
+            if retry > 0:
+                retries_done += 1
             try:
                 ok = await self._scheduler.update_workload(item.params)
+                last_timeout = False
             except asyncio.CancelledError:
+                get_request_lifecycle_metrics().record_resource_release(
+                    item.role, "failed", time.perf_counter() - start, retries=retries_done
+                )
                 self.logger.warning(
                     "Release workload task cancelled stage=%s req_id=%s role=%s action=%s retry=%d",
                     item.stage,
@@ -1835,8 +3242,21 @@ class UnifiedPDRouter(BaseRouter):
                     retry,
                 )
                 raise
+            except TimeoutError as exc:
+                ok = False
+                last_timeout = True
+                self.logger.warning(
+                    "Release workload RPC timed out stage=%s req_id=%s role=%s action=%s retry=%d error=%s",
+                    item.stage,
+                    item.params.req_id,
+                    item.role.value,
+                    item.action.value,
+                    retry,
+                    exc,
+                )
             except Exception as exc:
                 ok = False
+                last_timeout = isinstance(exc, (TimeoutError, httpx.TimeoutException))
                 self.logger.warning(
                     "Release workload RPC raised stage=%s req_id=%s role=%s action=%s retry=%d error=%s",
                     item.stage,
@@ -1850,7 +3270,11 @@ class UnifiedPDRouter(BaseRouter):
                 # NOTE: the release is NOT marked here. The mark happens in the caller only after
                 # finalize_release removed the local ledger record, so a finalize failure leaves
                 # the release unmarked and a later re-enqueue can recompute and finalize it.
-                elapsed_ms = (time.perf_counter() - start) * 1000
+                elapsed_s = time.perf_counter() - start
+                elapsed_ms = elapsed_s * 1000
+                get_request_lifecycle_metrics().record_resource_release(
+                    item.role, "success", elapsed_s, retries=retries_done
+                )
                 self.logger.info(
                     "Release workload succeeded stage=%s elapsed_ms=%.2f instance_id=%s endpoint_id=%s role=%s action=%s retry=%d",
                     item.stage,
@@ -1864,7 +3288,14 @@ class UnifiedPDRouter(BaseRouter):
                 return True
             if retry < attempts - 1:
                 await asyncio.sleep(self._RELEASE_RPC_BACKOFF_BASE_S * (retry + 1))
-        elapsed_ms = (time.perf_counter() - start) * 1000
+        elapsed_s = time.perf_counter() - start
+        elapsed_ms = elapsed_s * 1000
+        get_request_lifecycle_metrics().record_resource_release(
+            item.role,
+            "timeout" if last_timeout else "failed",
+            elapsed_s,
+            retries=retries_done,
+        )
         self.logger.error(
             "Release workload failed stage=%s elapsed_ms=%.2f instance_id=%s endpoint_id=%s role=%s action=%s req_id=%s",
             item.stage,
@@ -2113,8 +3544,7 @@ class UnifiedPDRouter(BaseRouter):
         info.setdefault("cached_prompt_token_ids", self.req_info.token_ids)
         p_id = attempt.prefill_resource.instance.id
         d_id = attempt.decode_resource.instance.id
-        if await self._sampling_manager.confirm_sample((p_id, d_id), time.time()):
-            await self._submit_token_sample(p_id, d_id, info, attempt.decode_resource)
+        await self._submit_token_sample(p_id, d_id, info, attempt.decode_resource)
 
     @staticmethod
     async def _cancel_task_quietly(task: asyncio.Task | None) -> None:

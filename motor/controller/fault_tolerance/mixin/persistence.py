@@ -19,6 +19,8 @@ import threading
 from motor.common.logger import get_logger
 from motor.common.etcd.persistent_state import PersistentState
 from motor.controller.fault_tolerance.fault_types import InstanceMetadata, NodeMetadata
+from motor.controller.fault_tolerance.engine_recovery.runtime import get_ft_runtime_store
+from motor.controller.fault_tolerance.engine_recovery.contracts import legacy_recovery_result
 
 logger = get_logger(__name__)
 
@@ -46,11 +48,12 @@ class _PersistenceMixin:
                 current_time = time.time()
                 next_version = self._get_next_version()
 
-                fault_data = {"nodes": {}, "instances": {}}
+                fault_data = {"nodes": {}, "instances": {}, "ft_runtime": {}}
                 for node_name, node_metadata in self.nodes.items():
                     fault_data["nodes"][node_name] = node_metadata.model_dump(mode="json")
                 for ins_id, ins_metadata in self.instances.items():
                     fault_data["instances"][str(ins_id)] = ins_metadata.model_dump(mode="json")
+                fault_data["ft_runtime"] = get_ft_runtime_store().persistent_data()
                 logger.debug("Persisting fault manager data - full data: %s", fault_data)
 
                 persistent_state = PersistentState(
@@ -142,12 +145,37 @@ class _PersistenceMixin:
                 nodes_data = persistent_state.data.get("nodes", {})
                 for node_name, node_dict in nodes_data.items():
                     self.nodes[node_name] = NodeMetadata.model_validate(node_dict)
-
                 instances_data = persistent_state.data.get("instances", {})
                 for ins_id_str, ins_dict in instances_data.items():
                     ins_metadata = InstanceMetadata.model_validate(ins_dict)
+                    # Migrate name-only records once at the persistence boundary.
+                    if ins_metadata.prev_recovery_result is None:
+                        ins_metadata.prev_recovery_result = ins_metadata.failure_result
                     self.instances[ins_metadata.instance_id] = ins_metadata
                     logger.debug("Restored instance %s", ins_id_str)
+
+                interrupted = get_ft_runtime_store().restore_persistent_data(
+                    persistent_state.data.get("ft_runtime", {})
+                )
+                for instance_id, fallback in interrupted.items():
+                    metadata = self.instances.get(instance_id)
+                    if metadata is None:
+                        continue
+                    metadata.prev_strategy_failed = True
+                    raw_runtime = persistent_state.data.get("ft_runtime", {}).get(str(instance_id), {})
+                    metadata.prev_strategy_name = (
+                        "EngineRelaunchStrategy"
+                        if raw_runtime.get("action") == "RELAUNCH" or raw_runtime.get("phase") == "RELAUNCHING"
+                        else "EngineFastRecoveryStrategy"
+                        if raw_runtime.get("action") == "FAST_RECOVERY" or raw_runtime.get("phase") == "FAST_RECOVERING"
+                        else "DpScaleDownStrategy"
+                    )
+                    metadata.prev_strategy_fallback = fallback
+                    metadata.prev_recovery_result = legacy_recovery_result(metadata.prev_strategy_name, fallback)
+                    if raw_runtime.get("phase") in {"SCALING_DOWN", "FAST_RECOVERING", "WARMING_UP", "RECONFIGURING"}:
+                        metadata.prev_recovery_result = metadata.prev_recovery_result.model_copy(
+                            update={"requires_reconfiguration": True, "evaluate_without_fault": True}
+                        )
 
             logger.info(
                 "Successfully restored fault manager data: %d nodes, %d instances",
