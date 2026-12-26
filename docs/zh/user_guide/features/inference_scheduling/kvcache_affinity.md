@@ -15,7 +15,7 @@ KV Cache 亲和性调度结合缓存前缀命中和当前负载，为请求选�
 | `unified`（默认） | 对所有可用候选融合加权缓存收益与负载，选择综合成本最低的Endpoint。 |
 | `load_gated` | 先保留负载最低的 N 个 Endpoint，再按加权前缀匹配长度择优，并列时优先低负载。 |
 
-两种策略均支持 `hit_rate_threshold`，配置方法见[参数说明](#note001)。调度评分、回退及并发分配的实现原理见 [KV Conductor 设计](../../../design/kv_conductor.md#coordinator-调度集成)。
+两种策略均支持 `hit_rate_threshold`，配置方法见[参数说明](#note001)。调度评分、回退及并发分配的实现原理见 [KV Conductor 设计](../../../design/kv_conductor.md#coordinator-调度集成)。持续按生产轨迹搜索亲和参数见 [ShadowSched 持续调度寻优](shadow_sched.md)。
 
 ## 特性使用
 
